@@ -54,6 +54,9 @@ export class CallControl extends EventEmitter implements CallControlState {
   /** Audio elements that re-mute themselves while deafened when the call unmutes them (#225). */
   private guardedAudio = new WeakSet<HTMLMediaElement>();
 
+  /** Media elements whose volume changes get the output volume applied (#142). */
+  private watchedVolume = new WeakSet<HTMLMediaElement>();
+
   private get document(): Document | undefined {
     return this.iframe.contentDocument ?? this.iframe.contentWindow?.document;
   }
@@ -281,6 +284,7 @@ export class CallControl extends EventEmitter implements CallControlState {
       records.forEach((record) => {
         record.addedNodes.forEach((node) => {
           CallControl.mediaElementsIn(node).forEach((el) => {
+            this.watchVolume(el);
             if (el.tagName === 'AUDIO') this.guardAudio(el);
             if (deafened) this.applyDeafen(el, true);
           });
@@ -338,6 +342,20 @@ export class CallControl extends EventEmitter implements CallControlState {
     callDocument?.querySelectorAll<HTMLMediaElement>('audio, video').forEach((el) => {
       this.applyDeafen(el, deafened);
       applyAudioOutput(el, deafened);
+      this.watchVolume(el);
+    });
+  }
+
+  /**
+   * The call sets a person's level on the element (their volume slider, a returning person). The
+   * output volume is applied to it at once, not only at the next layout change (#142).
+   */
+  private watchVolume(el: HTMLMediaElement): void {
+    if (this.watchedVolume.has(el)) return;
+    this.watchedVolume.add(el);
+    el.addEventListener('volumechange', () => {
+      if (this.disposed) return;
+      applyAudioOutput(el, !this.sound);
     });
   }
 

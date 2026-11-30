@@ -24,6 +24,7 @@ vm.runInNewContext(guardSource, { exports: deafenGuard });
 
 function setup({ missing = false, disabled = false, contentWindow = true, call = {}, state = {}, ptt = false } = {}) {
   const calls = [];
+  const outputs = [];
   const diagnostics = [];
   let focused = false;
   const button = {
@@ -67,7 +68,10 @@ function setup({ missing = false, disabled = false, contentWindow = true, call =
     },
     '../../state/pushToTalk': { isPushToTalkMode: () => ptt },
     '../diagnostics': { diag: (message) => diagnostics.push(message) },
-    './audioDevices': { subscribeAudioPrefs: () => () => {}, applyAudioOutput() {} },
+    './audioDevices': {
+      subscribeAudioPrefs: () => () => {},
+      applyAudioOutput: (el, deafened) => outputs.push([el, deafened]),
+    },
     './screenShareAudio': { screenShareAudio: {} },
     './types': { ElementWidgetActions: { DeviceMute: 'io.element.device_mute' } },
     './deafenGuard': deafenGuard,
@@ -92,6 +96,7 @@ function setup({ missing = false, disabled = false, contentWindow = true, call =
   return {
     control: new exports.CallControl(state, call, iframe),
     calls,
+    outputs,
     diagnostics,
   };
 }
@@ -360,4 +365,21 @@ test('a microphone restart of an ended call does nothing', async () => {
   );
   await control.restartMicrophone();
   assert.equal(sent.length, 1);
+});
+
+test('a volume the call sets on an element gets the output volume at once (#142)', () => {
+  const { control, outputs } = setup({
+    state: { microphone: true, video: false, sound: true, screenshare: false, spotlight: false },
+  });
+  const audio = fakeAudio();
+  control.onMediaMutation([{ addedNodes: [audio] }]);
+  outputs.length = 0;
+  audio.volume = 0.8; // Element Call: the person's slider
+  audio.fire('volumechange');
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0][0], audio);
+  assert.equal(outputs[0][1], false);
+  control.dispose();
+  audio.fire('volumechange');
+  assert.equal(outputs.length, 1, 'nothing after the call ended');
 });

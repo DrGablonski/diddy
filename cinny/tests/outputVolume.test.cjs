@@ -37,10 +37,15 @@ test('changing the output volume keeps the person level', () => {
 test('a change of the person slider is taken over as the new level', () => {
   const first = nextElementVolume(undefined, 1, 0.5);
   assert.equal(first.write, 0.5);
-  // the call sets 0.8 (slider); then the output volume changes to 100 %
-  const unchanged = nextElementVolume(first.record, 0.8, 0.5);
-  assert.equal(unchanged.write, undefined);
-  const raised = nextElementVolume(unchanged.record, 0.8, 1);
+  // the call sets 0.8 (slider): the output volume applies to it at once
+  const slid = nextElementVolume(first.record, 0.8, 0.5);
+  assert.equal(slid.write, 0.4);
+  assert.equal(slid.record.user, 0.8);
+  // our own value is not taken as a new level
+  const again = nextElementVolume(slid.record, 0.4, 0.5);
+  assert.equal(again.write, undefined);
+  // then the output volume changes to 100 %
+  const raised = nextElementVolume(again.record, 0.4, 1);
   assert.equal(raised.write, 0.8);
 });
 
@@ -61,4 +66,23 @@ test('output volume 0 then back restores the level', () => {
 test('values are clamped to 0..1', () => {
   assert.equal(nextElementVolume(undefined, 2, 0.5).write, 0.5);
   assert.equal(nextElementVolume(undefined, 0.5, -1).write, 0);
+});
+
+test('output volume 0: a person level the call sets later stays silent', () => {
+  const first = nextElementVolume(undefined, 1, 0);
+  assert.equal(first.write, 0);
+  // Element Call sets the person to 0.8
+  const slid = nextElementVolume(first.record, 0.8, 0);
+  assert.equal(slid.write, 0);
+  // back to full output volume: the person's 0.8 is kept
+  const back = nextElementVolume(slid.record, 0, 1);
+  assert.equal(back.write, 0.8);
+});
+
+test('output volume 100 %: a level the call sets is never rewritten', () => {
+  const first = nextElementVolume(undefined, 1, 1);
+  const slid = nextElementVolume(first.record, 0.8, 1);
+  assert.equal(slid.write, undefined);
+  assert.equal(slid.record.user, 0.8);
+  assert.equal(slid.record.written, 0.8);
 });
