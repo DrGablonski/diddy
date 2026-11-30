@@ -267,3 +267,38 @@ test('broken or foreign stored data never breaks a call', () => {
   });
   assert.deepEqual({ ...mod.readStreamVolumes(undefined) }, {});
 });
+
+test('every remote share in the call gets its owner\'s remembered volume, also off the stage', () => {
+  const storage = memoryStorage({ '@gho:x.org': { volume: 0.25, muted: true } });
+  const remote = shareVm();
+  const own = shareVm({ id: '@me:x.org:MAC:screen-share', local: true });
+  const unknownOwner = shareVm({ id: '@who:x.org:PC:screen-share' });
+  const tiles = [
+    tileWith(remote),
+    tileWith(own, { dataId: '@me:x.org:MAC:screen-share' }),
+    tileWith(unknownOwner, { dataId: '@who:x.org:PC:screen-share' }),
+  ];
+  const owners = new Map([[tiles[0], '@gho:x.org'], [tiles[1], '@me:x.org']]);
+  const selectors = [];
+  const doc = {
+    querySelectorAll: (selector) => {
+      selectors.push(selector);
+      return tiles;
+    },
+  };
+  mod.restoreShareVolumes(doc, (tile) => owners.get(tile), storage);
+  assert.match(selectors[0], /data-id\$=":screen-share"/);
+  // muted for me comes back muted; your own share and a share without a known owner stay as they are
+  assert.equal(mod.readShareVolume(remote).volume, 0);
+  assert.equal(mod.readShareVolume(own).volume, 1);
+  assert.equal(mod.readShareVolume(unknownOwner).volume, 1);
+  // a later pass never overrides what you changed meanwhile
+  remote.togglePlaybackMuted();
+  mod.restoreShareVolumes(doc, (tile) => owners.get(tile), storage);
+  assert.equal(mod.readShareVolume(remote).volume, 0.25);
+  // the owner becomes known later: restored then
+  owners.set(tiles[2], '@gho:x.org');
+  mod.restoreShareVolumes(doc, (tile) => owners.get(tile), storage);
+  assert.equal(mod.readShareVolume(unknownOwner).volume, 0);
+  mod.restoreShareVolumes(undefined, () => undefined, storage);
+});

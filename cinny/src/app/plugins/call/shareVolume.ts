@@ -165,6 +165,28 @@ export const restoreStreamVolume = (
   if (entry.muted) vm.togglePlaybackMuted();
 };
 
+type ShareTileDoc = { querySelectorAll: (selector: string) => ArrayLike<object> };
+
+/**
+ * Every remote share in the call document gets the volume remembered for its owner (once per
+ * share). Runs with the watch choices for the whole call, so a person you turned down is quiet
+ * also when their share starts while the stage is not shown (another room open).
+ */
+export const restoreShareVolumes = (
+  doc: ShareTileDoc | null | undefined,
+  userOfTile: (tile: object) => string | undefined,
+  storage: KeyValueStore | undefined
+): void => {
+  if (!doc) return;
+  Array.from(doc.querySelectorAll('[data-testid="videoTile"][data-id$=":screen-share"]')).forEach(
+    (tile) => {
+      const vm = shareVmOfTile(tile);
+      const userId = vm ? userOfTile(tile) : undefined;
+      if (vm && userId) restoreStreamVolume(vm, userId, storage);
+    }
+  );
+};
+
 /** End of a drag: Element Call takes the level, and it is remembered for `userId`. */
 export const commitAndRemember = (
   vm: ShareVolumeVm,

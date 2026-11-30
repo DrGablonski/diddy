@@ -202,3 +202,121 @@ test('the call document hides only the picture of tiles that are switched off', 
   assert.match(mod.SHARE_WATCH_CSS, /\[data-diddy-share-off\] video/);
   assert.match(mod.SHARE_WATCH_CSS, /display: none !important/);
 });
+
+// #206: the choices hold for the whole call, not only while the stage (the call's room) is shown.
+const eventRoom = (participants) => {
+  const listeners = new Map();
+  return {
+    ...room(participants),
+    on(event, fn) {
+      listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+    },
+    off(event, fn) {
+      listeners.set(event, (listeners.get(event) ?? []).filter((l) => l !== fn));
+    },
+    fire(event) {
+      (listeners.get(event) ?? []).forEach((fn) => fn());
+    },
+    listening: () => [...listeners.values()].reduce((n, l) => n + l.length, 0),
+  };
+};
+const syncHarness = ({ tiles = [], participants = [], doc: docOverride } = {}) => {
+  const watch = new mod.ShareWatch();
+  const lkRoom = eventRoom(participants);
+  const doc = docOverride === undefined ? fakeDoc(tiles) : docOverride;
+  const deferred = [];
+  const timers = [];
+  const passes = [];
+  const stop = mod.startShareWatchSync({
+    getDoc: () => doc,
+    getRooms: () => [lkRoom],
+    myUserId: '@me:example.org',
+    watch,
+    onPass: (d) => passes.push(d),
+    setTimer: (fn, ms) => {
+      timers.push({ fn, ms, cleared: false });
+      return timers.length - 1;
+    },
+    clearTimer: (handle) => {
+      timers[handle].cleared = true;
+    },
+    defer: (fn) => deferred.push(fn),
+  });
+  const runDeferred = () => deferred.splice(0).forEach((fn) => fn());
+  return { watch, lkRoom, doc, timers, passes, stop, runDeferred };
+};
+
+test('the screen shares in the call document are listed once each', () => {
+  const doc = fakeDoc([tile(ALEX), tile(ALEX), tile(SAM), tile(':screen-share')]);
+  assert.deepEqual([...mod.liveShareIds(doc)], [ALEX, SAM]);
+  assert.deepEqual([...mod.liveShareIds(undefined)], []);
+});
+
+test('the call keeps unopened shares silent, also while the stage is not shown', () => {
+  const alexAudio = audioPub(true);
+  const h = syncHarness({
+    tiles: [tile(ALEX)],
+    participants: [participant('@alex:example.org:PHONE', alexAudio)],
+  });
+  // the first pass runs at once and then every second
+  assert.deepEqual(alexAudio.calls, [false]);
+  assert.equal(h.timers[0].ms, mod.SHARE_WATCH_INTERVAL_MS);
+  assert.equal(h.passes.length, 1);
+  // Watch: the choice applies right away (deferred to the same turn), sound comes back
+  h.watch.watch(ALEX);
+  h.runDeferred();
+  assert.deepEqual(alexAudio.calls, [false, true]);
+  // the interval pass sends nothing that is already right
+  h.timers[0].fn();
+  assert.deepEqual(alexAudio.calls, [false, true]);
+  h.stop();
+});
+
+test('a share sound that LiveKit announces is switched off before the next interval', () => {
+  const pubs = new Map();
+  const participants = [];
+  const h = syncHarness({ tiles: [], participants });
+  assert.equal(h.lkRoom.listening(), mod.SHARE_ROOM_EVENTS.length);
+  // Sam starts sharing: the audio publication arrives before Element Call draws the tile
+  const samAudio = audioPub(true);
+  pubs.set('sam', samAudio);
+  h.lkRoom.remoteParticipants.set(
+    '@sam:example.org:LAPTOP',
+    participant('@sam:example.org:LAPTOP', samAudio)
+  );
+  h.lkRoom.fire('trackPublished');
+  h.lkRoom.fire('trackSubscribed');
+  h.runDeferred();
+  assert.deepEqual(samAudio.calls, [false]);
+  h.stop();
+});
+
+test('leaving the call shows every share again, forgets the choices and stops listening', () => {
+  const alexAudio = audioPub(true);
+  const alex = tile(ALEX);
+  const h = syncHarness({
+    tiles: [alex],
+    participants: [participant('@alex:example.org:PHONE', alexAudio)],
+  });
+  h.watch.watch(SAM);
+  h.runDeferred();
+  assert.equal(alex.hasAttribute(mod.SHARE_OFF_ATTR), true);
+  h.stop();
+  assert.equal(alex.hasAttribute(mod.SHARE_OFF_ATTR), false);
+  assert.deepEqual(alexAudio.calls, [false, true]);
+  assert.equal(h.watch.getSnapshot().size, 0);
+  assert.equal(h.timers[0].cleared, true);
+  assert.equal(h.lkRoom.listening(), 0);
+  // late events and a second stop do nothing
+  h.lkRoom.fire('trackPublished');
+  h.runDeferred();
+  h.stop();
+  assert.deepEqual(alexAudio.calls, [false, true]);
+});
+
+test('a call page that is not there yet is waited for, not an error', () => {
+  const h = syncHarness({ doc: null });
+  assert.equal(h.passes.length, 0);
+  h.timers[0].fn();
+  h.stop();
+});

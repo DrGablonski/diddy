@@ -9,6 +9,8 @@
  *     `setEnabled(false)`, so the server stops forwarding it. Adaptive stream does not cover audio.
  * Your own share always shows (it is local, nothing is received). Each choice is local to you and
  * lasts while that share runs: a share that ends and starts again begins as a card again.
+ * The choices hold for as long as you are in the call (startShareWatchSync), also while another
+ * room is open and the stage is not shown.
  *
  * Stable hooks (Element Call 0.20.1, see callStage.ts and callMute.ts):
  *   - tile `[data-testid="videoTile"][data-id="<matrix user>:<device>:<index>:screen-share"]`
@@ -248,8 +250,115 @@ export const installShareWatchStyle = (doc: Document | null | undefined): void =
   }
 };
 
-/** Shows every share again (the stage went away; Element Call's own view takes over). */
+/** Shows every share again (you left the call: nothing decides about its shares any more). */
 export const releaseShareWatch = (
   doc: ShareDoc | null | undefined,
   rooms: readonly object[]
 ): void => applyShareWatch(doc, rooms, () => true);
+
+/** The screen shares in the call document now (Element Call's tile ids, each once). */
+export const liveShareIds = (doc: ShareDoc | null | undefined): string[] => {
+  if (!doc) return [];
+  const ids = new Set<string>();
+  Array.from(
+    doc.querySelectorAll(`[data-testid="videoTile"][data-id$="${SCREEN_SHARE_SUFFIX}"]`)
+  ).forEach((tile) => {
+    const id = tile.getAttribute('data-id');
+    if (id && shareIdentity(id)) ids.add(id);
+  });
+  return Array.from(ids);
+};
+
+/** LiveKit room events after which a new share's sound has to be switched off at once. */
+export const SHARE_ROOM_EVENTS = ['trackPublished', 'trackSubscribed'];
+
+/** How often the choices are applied again (tiles that Element Call draws later, ended shares). */
+export const SHARE_WATCH_INTERVAL_MS = 1000;
+
+type EventRoom = {
+  on?: (event: string, listener: () => void) => unknown;
+  off?: (event: string, listener: () => void) => unknown;
+};
+
+export type ShareWatchSyncOptions<D extends ShareDoc> = {
+  /** the call document now (a new one when the call page reloads) */
+  getDoc: () => D | null | undefined;
+  /** the LiveKit rooms of that document */
+  getRooms: (doc: D | null | undefined) => readonly object[];
+  /** your Matrix user id: your own shares while no LiveKit room is reachable */
+  myUserId?: string;
+  /** puts the CSS that hides switched-off pictures into the document */
+  installStyle?: (doc: D) => void;
+  /** after every pass, e.g. to give new shares the volume remembered for their owner */
+  onPass?: (doc: D) => void;
+  watch?: ShareWatch;
+  intervalMs?: number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  defer?: (fn: () => void) => void;
+};
+
+/**
+ * Keeps Element Call in step with the watch choices for as long as you are in the call. The stage
+ * shows only while the call's room is open; when it alone applied the choices, opening another
+ * room switched every share on (their sound played, their pictures were downloaded) and forgot
+ * what you watched. Runs every second and right after LiveKit announces a track, so the sound of
+ * a share you did not open is switched off before it plays. The returned function ends it and
+ * shows every share again.
+ */
+export const startShareWatchSync = <D extends ShareDoc>(
+  options: ShareWatchSyncOptions<D>
+): (() => void) => {
+  const watch = options.watch ?? shareWatch;
+  const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
+  const clearTimer =
+    options.clearTimer ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
+  const defer = options.defer ?? ((fn: () => void) => queueMicrotask(fn));
+  const attached = new Set<EventRoom>();
+  let stopped = false;
+  let queued = false;
+  let pass: () => void = () => undefined;
+
+  const schedule = () => {
+    if (queued || stopped) return;
+    queued = true;
+    defer(() => {
+      queued = false;
+      pass();
+    });
+  };
+
+  pass = () => {
+    if (stopped) return;
+    const doc = options.getDoc();
+    const rooms = options.getRooms(doc);
+    rooms.forEach((room) => {
+      const events = room as EventRoom;
+      if (attached.has(events) || typeof events.on !== 'function') return;
+      attached.add(events);
+      SHARE_ROOM_EVENTS.forEach((event) => events.on?.(event, schedule));
+    });
+    if (!doc) return;
+    const local = localIdentities(rooms as readonly { localParticipant?: unknown }[]);
+    watch.update(liveShareIds(doc));
+    options.installStyle?.(doc);
+    applyShareWatch(doc, rooms, (id) => isOwnShare(id, local, options.myUserId) || watch.isWatched(id));
+    options.onPass?.(doc);
+  };
+
+  const unsubscribe = watch.subscribe(schedule);
+  const timer = setTimer(pass, options.intervalMs ?? SHARE_WATCH_INTERVAL_MS);
+  pass();
+
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimer(timer);
+    unsubscribe();
+    attached.forEach((room) => SHARE_ROOM_EVENTS.forEach((event) => room.off?.(event, schedule)));
+    attached.clear();
+    const doc = options.getDoc();
+    releaseShareWatch(doc, options.getRooms(doc));
+    watch.clear();
+  };
+};

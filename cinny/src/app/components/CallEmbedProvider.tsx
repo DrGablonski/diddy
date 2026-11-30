@@ -25,6 +25,7 @@ import {
 import { callChatAtom, callEmbedAtom } from '../state/callEmbed';
 import { CompanionSync } from './CompanionSync';
 import { PushToTalkSync } from './PushToTalkSync';
+import { CallShareWatchSync } from './CallShareWatchSync';
 import { CallEmbed, ElementWidgetActions, useClientWidgetApiEvent } from '../plugins/call';
 import { useSelectedRoom } from '../hooks/router/useSelectedRoom';
 import { ScreenSize, useScreenSizeContext } from '../hooks/useScreenSize';
@@ -476,6 +477,7 @@ export function CallEmbedProvider({ children }: CallEmbedProviderProps) {
       {callEmbed && joined && <CallRingback embed={callEmbed} />}
       {callEmbed && joined && <CallConnectionSounds embed={callEmbed} />}
       {callEmbed && joined && <CallSpeakingSync embed={callEmbed} />}
+      {callEmbed && joined && <CallShareWatchSync embed={callEmbed} />}
       <AgentVoiceSync />
       <SoundboardHotkeysSync joined={!!joined} />
       <CompanionSync />

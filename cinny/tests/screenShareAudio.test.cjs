@@ -85,7 +85,7 @@ function setup({ bridge = true, worklet, native, unavailable } = {}) {
     },
   };
   vm.runInNewContext(compiled, {
-    exports, window, AudioContext, WebSocket, DOMException, Error, Blob,
+    exports, window, AudioContext, WebSocket, DOMException, Error, Blob, Event,
     AudioWorkletNode: class {
       constructor() { nodes += 1; this.port = { postMessage() {} }; }
       connect() {}
@@ -336,4 +336,58 @@ test('share menu option: toggle with a bridge, nothing without bridge or reason'
   assert.equal(browser.shareAudioOption({ ...browser.screenShareAudio.getSnapshot(), toggle }), null);
   const blank = setup({ bridge: false, unavailable: '' });
   assert.equal(blank.shareAudioOption({ ...blank.screenShareAudio.getSnapshot(), toggle }), null);
+});
+
+// LiveKit unpublishes a screen-share audio track only on its "ended" event, which stop() never fires.
+const endedEvents = (track) => {
+  const seen = [];
+  track.addEventListener('ended', () => seen.push('ended'));
+  return seen;
+};
+test('a capture that ends by itself ends the published track for LiveKit', async () => {
+  const native = nativeBridge(), env = setup({ native });
+  const capture = env.capture(); env.acquisitions[0].resolve(new Stream()); await flush();
+  native.starts[0].resolve('linux-1'); const stream = await capture;
+  const ended = endedEvents(stream.audio[0]);
+  native.emit({ id: 'linux-1', error: 'Audio server disconnected' });
+  assert.deepEqual(ended, ['ended']);
+  assert.equal(stream.audio[0].readyState, 'ended');
+  stream.video.stop();
+  assert.deepEqual(ended, ['ended']);
+});
+test('the picture ending also ends the share sound for LiveKit', async () => {
+  const env = setup();
+  const stream = await env.complete(env.capture());
+  const ended = endedEvents(stream.audio[0]);
+  stream.video.stop();
+  assert.deepEqual(ended, ['ended']);
+});
+test('LiveKit stopping the track itself gets no extra ended event', async () => {
+  const env = setup();
+  const stream = await env.complete(env.capture());
+  const ended = endedEvents(stream.audio[0]);
+  stream.audio[0].stop();
+  assert.deepEqual(ended, []);
+  assert.equal(env.sockets[0].closed, true);
+  assert.equal(env.screenShareAudio.getSnapshot().active, false);
+  stream.video.stop();
+  assert.deepEqual(ended, []);
+});
+test('leaving the call while sharing ends the share sound for LiveKit', async () => {
+  const env = setup();
+  const stream = await env.complete(env.capture());
+  const ended = endedEvents(stream.audio[0]);
+  env.screenShareAudio.stop();
+  assert.deepEqual(ended, ['ended']);
+  stream.video.stop();
+});
+test('an unpublished track of a canceled handshake gets no ended event', async () => {
+  const env = setup();
+  const pending = env.screenShareAudio.begin();
+  const finished = pending.finish(), rejected = assert.rejects(finished, { name: 'AbortError' });
+  await flush();
+  const ended = endedEvents(env.contexts[0].destinations[0]);
+  pending.cancel();
+  await rejected;
+  assert.deepEqual(ended, []);
 });

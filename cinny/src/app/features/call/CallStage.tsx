@@ -39,14 +39,7 @@ import {
 } from './useStreamView';
 import { isZoomed, ZOOM_MAX, zoomPercent, zoomTransform } from '../../plugins/call/streamZoom';
 import { cachedLiveKitRooms } from '../../plugins/call/callMute';
-import {
-  applyShareWatch,
-  installShareWatchStyle,
-  isOwnShare,
-  localIdentities,
-  releaseShareWatch,
-  shareWatch,
-} from '../../plugins/call/shareWatch';
+import { isOwnShare, localIdentities, shareWatch } from '../../plugins/call/shareWatch';
 import * as css from './styles.css';
 import { useTranslation } from 'react-i18next';
 
@@ -547,34 +540,9 @@ export function CallStage({ callEmbed }: { callEmbed: CallEmbed }) {
 
   useEffect(() => enableCallStage(callEmbed.iframe), [callEmbed]);
 
-  // somebody else's share is received only after Watch (#206): keep Element Call in step with
-  // the choices, also for sound tracks that arrive after their tile
-  const shareIds = model.shares.map((share) => share.id).join('|');
-  useEffect(() => {
-    const apply = () => {
-      const doc = callEmbed.document;
-      const rooms = cachedLiveKitRooms(doc);
-      const local = localIdentities(rooms);
-      shareWatch.update(shareIds ? shareIds.split('|') : []);
-      installShareWatchStyle(doc);
-      applyShareWatch(
-        doc,
-        rooms,
-        (id) => isOwnShare(id, local, myUserId) || shareWatch.isWatched(id)
-      );
-    };
-    apply();
-    const timer = window.setInterval(apply, 1000);
-    return () => window.clearInterval(timer);
-  }, [callEmbed, shareIds, watched, myUserId]);
-  useEffect(
-    () => () => {
-      const doc = callEmbed.document;
-      releaseShareWatch(doc, cachedLiveKitRooms(doc));
-      shareWatch.clear();
-    },
-    [callEmbed]
-  );
+  // somebody else's share is received only after Watch (#206). Element Call is kept in step with
+  // the choices for the whole call by CallShareWatchSync (CallEmbedProvider), not here: the stage
+  // goes away whenever another room is open, and that must not switch every share on.
   const shareWatching = (share: StageShare): boolean => {
     if (watched.has(share.id)) return true;
     const rooms = cachedLiveKitRooms(callEmbed.document);

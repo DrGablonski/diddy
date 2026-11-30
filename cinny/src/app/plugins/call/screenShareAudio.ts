@@ -105,6 +105,8 @@ type Session = {
   stopTrack?: () => void;
   cancelConnect?: () => void;
   stopNative?: () => void;
+  /** LiveKit itself stopped the published track (it unpublishes it then, no event needed). */
+  stoppedByCall?: boolean;
 };
 
 export type ScreenShareAudioSnapshot = {
@@ -269,6 +271,7 @@ class ScreenShareAudio {
         await waitFor(starting);
         ensureCurrent();
         track.stop = () => {
+          session.stoppedByCall = true;
           nativeStop();
           if (this.session === session) this.stop();
         };
@@ -309,6 +312,7 @@ class ScreenShareAudio {
 
       // LiveKit calls track.stop() when the share ends; tear the capture down with it.
       track.stop = () => {
+        session.stoppedByCall = true;
         nativeStop();
         if (this.session === session) this.stop();
       };
@@ -346,6 +350,16 @@ class ScreenShareAudio {
       session.node?.disconnect();
       session.gain?.disconnect();
       session.stopTrack?.();
+      // The capture ended by itself (helper error, the picture's own stop, leaving the call), not
+      // through LiveKit. MediaStreamTrack.stop() fires no "ended", and LiveKit unpublishes a
+      // screen-share audio track only on that event: without it the others kept a silent track.
+      if (session.track && !session.stoppedByCall) {
+        try {
+          session.track.dispatchEvent(new Event('ended'));
+        } catch {
+          // a track of a torn-down call page
+        }
+      }
     } finally {
       // WebKit limits the number of live AudioContexts: always release ours.
       session.ctx.close().catch(() => {});
