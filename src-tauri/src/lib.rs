@@ -169,6 +169,10 @@ pub(crate) fn build_client_window(
         // Stay hidden until the page has loaded; a small movable startup window covers the wait (#25).
         .visible(false)
         .on_page_load(move |window, payload| {
+            // a page that loads anew (reload) binds its soundboard shortcuts again during a call
+            if payload.event() == PageLoadEvent::Started {
+                soundboard_hotkeys::forget_window(window.label());
+            }
             if payload.event() == PageLoadEvent::Finished {
                 reveal_window(window);
             }
@@ -247,6 +251,15 @@ pub(crate) fn build_client_window(
         reveal_window(fallback);
     });
     keep_window_on_screen(&window);
+    // A closed window's soundboard shortcuts must not keep a key from the other windows.
+    {
+        let closed = label.to_string();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                soundboard_hotkeys::forget_window(&closed);
+            }
+        });
+    }
     // Dragging must never leave a collapsed window behind: repair it after size changes. A drag
     // sends many Resized events; the check runs once they stop for 300 ms.
     {

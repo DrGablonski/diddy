@@ -120,6 +120,7 @@ export function SoundboardHotkeysSync({ joined }: Props) {
     run();
     return () => {
       stopped = true;
+      // The shells keep the bindings per window: this clears only this window's shortcuts.
       invoke('soundboard_hotkeys_bind', { hotkeys: [] }).catch(() => undefined);
     };
   }, [active, hotkeysGlobal, hotkeysJson, order, agentPrefs.enabled, agentPrefs.hotkey]);
