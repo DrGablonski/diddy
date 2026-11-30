@@ -48,3 +48,25 @@ export const pageMicDecision = (
   if (!deafened || reportedOn !== true) return 'accept';
   return requestedOn === true ? 'undeafen' : 'remute';
 };
+
+/** What a microphone restart (off, wait, on) sees before it switches the microphone on again. */
+export type RestartCheck = {
+  /** the call ended in between */
+  disposed: boolean;
+  /** sound is on (not deafened) */
+  sound: boolean;
+  /** media state requests sent since the restart switched the microphone off */
+  requestsSince: number;
+};
+
+/**
+ * Why a microphone restart must not switch the microphone on again, or undefined when it may.
+ * Re-enabling after a deafen would be taken as your own unmute and lift the full mute; after any
+ * other request (mute key, push-to-talk, agent voice) it would override that newer wish.
+ */
+export const restartAbortReason = (check: RestartCheck): string | undefined => {
+  if (check.disposed) return 'the call ended';
+  if (!check.sound) return 'fully muted in between';
+  if (check.requestsSince > 0) return 'the microphone was switched in between';
+  return undefined;
+};

@@ -5,7 +5,7 @@ import { CallControlState } from './CallControlState';
 import { diag } from '../diagnostics';
 import { applyAudioOutput, subscribeAudioPrefs } from './audioDevices';
 import { screenShareAudio } from './screenShareAudio';
-import { audioMuteStep, pageMicDecision } from './deafenGuard';
+import { audioMuteStep, pageMicDecision, restartAbortReason } from './deafenGuard';
 import { ElementMediaStateDetail, ElementMediaStatePayload, ElementWidgetActions } from './types';
 import { isPushToTalkMode } from '../../state/pushToTalk';
 
@@ -39,6 +39,9 @@ export class CallControl extends EventEmitter implements CallControlState {
   private deafMutedVideos = new WeakSet<HTMLMediaElement>();
 
   private restarting = false;
+
+  /** Counts the media state requests sent to the call page (a restart aborts on a newer one). */
+  private mediaRequests = 0;
 
   private disposed = false;
 
@@ -161,7 +164,7 @@ export class CallControl extends EventEmitter implements CallControlState {
     if (!this.document) return;
 
     this.mediaObserver?.disconnect();
-    this.mediaObserver = new MutationObserver(() => this.scheduleApplyOutput());
+    this.mediaObserver = new MutationObserver((records) => this.onMediaMutation(records));
     this.mediaObserver.observe(this.document, { childList: true, subtree: true });
     this.scheduleApplyOutput();
 
@@ -219,6 +222,7 @@ export class CallControl extends EventEmitter implements CallControlState {
    */
   private async setMediaState(state: ElementMediaStatePayload): Promise<boolean> {
     this.requestedMicrophone = state.audio_enabled;
+    this.mediaRequests += 1;
     try {
       await this.call.transport.send(ElementWidgetActions.DeviceMute, state);
     } catch (e) {
@@ -266,6 +270,62 @@ export class CallControl extends EventEmitter implements CallControlState {
     return stream.getAudioTracks().some((track) => screenShareAudio.isCurrent(track));
   }
 
+  /**
+   * New media elements must not play while you are fully muted. The device and volume work is
+   * debounced (250 ms, restarted by every DOM change while tiles are built), so the deafen mute and
+   * the guard are applied to added elements here at once.
+   */
+  private onMediaMutation(records: MutationRecord[]): void {
+    if (!this.disposed) {
+      const deafened = !this.sound;
+      records.forEach((record) => {
+        record.addedNodes.forEach((node) => {
+          CallControl.mediaElementsIn(node).forEach((el) => {
+            if (el.tagName === 'AUDIO') this.guardAudio(el);
+            if (deafened) this.applyDeafen(el, true);
+          });
+        });
+      });
+    }
+    this.scheduleApplyOutput();
+  }
+
+  /** The node itself when it is an <audio>/<video>, plus all such elements inside it. */
+  private static mediaElementsIn(node: Node): HTMLMediaElement[] {
+    if (node.nodeType !== 1) return [];
+    const el = node as Element;
+    const found: HTMLMediaElement[] = [];
+    if (el.tagName === 'AUDIO' || el.tagName === 'VIDEO') found.push(el as HTMLMediaElement);
+    if (typeof el.querySelectorAll === 'function') {
+      el.querySelectorAll<HTMLMediaElement>('audio, video').forEach((child) => found.push(child));
+    }
+    return found;
+  }
+
+  /** The deafen part of the output state for one element (mute, and the guard for audio). */
+  private applyDeafen(el: HTMLMediaElement, deafened: boolean): void {
+    const target = el;
+    if (target.tagName === 'AUDIO') {
+      // Deafened: muted, also when the call unmuted it since (#225). Otherwise only undo our own
+      // deafen mute, never the per-user mute of the call (#38).
+      const step = audioMuteStep(deafened, this.appliedDeafened.get(target), target.muted);
+      this.appliedDeafened.set(target, step.applied);
+      if (step.muted !== undefined) target.muted = step.muted;
+      this.guardAudio(target);
+    } else if (CallControl.carriesLocalShareAudio(target)) {
+      // Never replay our own captured system audio locally (would echo / feed back).
+      if (!target.muted) target.muted = true;
+    } else if (deafened) {
+      if (!target.muted) {
+        target.muted = true;
+        this.deafMutedVideos.add(target);
+      }
+    } else if (this.deafMutedVideos.has(target)) {
+      this.deafMutedVideos.delete(target);
+      target.muted = false;
+    }
+  }
+
   /** Applies the chosen output device and output volume to the media elements of the call. */
   public applyOutput(): void {
     let callDocument: Document | undefined | null;
@@ -276,27 +336,8 @@ export class CallControl extends EventEmitter implements CallControlState {
     }
     const deafened = !this.sound;
     callDocument?.querySelectorAll<HTMLMediaElement>('audio, video').forEach((el) => {
-      const target = el;
-      if (target.tagName === 'AUDIO') {
-        // Deafened: muted, also when the call unmuted it since (#225). Otherwise only undo our own
-        // deafen mute, never the per-user mute of the call (#38).
-        const step = audioMuteStep(deafened, this.appliedDeafened.get(target), target.muted);
-        this.appliedDeafened.set(target, step.applied);
-        if (step.muted !== undefined) target.muted = step.muted;
-        this.guardAudio(target);
-      } else if (CallControl.carriesLocalShareAudio(target)) {
-        // Never replay our own captured system audio locally (would echo / feed back).
-        if (!target.muted) target.muted = true;
-      } else if (deafened) {
-        if (!target.muted) {
-          target.muted = true;
-          this.deafMutedVideos.add(target);
-        }
-      } else if (this.deafMutedVideos.has(target)) {
-        this.deafMutedVideos.delete(target);
-        target.muted = false;
-      }
-      applyAudioOutput(target, deafened);
+      this.applyDeafen(el, deafened);
+      applyAudioOutput(el, deafened);
     });
   }
 
@@ -319,9 +360,14 @@ export class CallControl extends EventEmitter implements CallControlState {
   /**
    * Fallback to make Element Call re-acquire the microphone (used when the live swap in the
    * soundboard mixer is not available): turn the microphone off and on again.
+   *
+   * The microphone is switched on again only when nothing changed in between: the call is still
+   * running, you did not (un)deafen, and nobody asked for another microphone state (mute key,
+   * push-to-talk, agent voice). An on-request after a deafen would count as your own unmute and
+   * lift the full mute (pageMicDecision in deafenGuard.ts).
    */
   public async restartMicrophone(): Promise<void> {
-    if (this.restarting || !this.microphone) return;
+    if (this.restarting || this.disposed || !this.microphone || !this.sound) return;
     this.restarting = true;
     const wait = (ms: number) =>
       new Promise<void>((resolve) => {
@@ -329,9 +375,20 @@ export class CallControl extends EventEmitter implements CallControlState {
       });
     const withTimeout = (promise: Promise<unknown>) => Promise.race([promise, wait(2000)]);
     try {
-      await withTimeout(this.toggleMicrophone(true));
+      const off = this.setMicrophone(false);
+      const ticket = this.mediaRequests;
+      await withTimeout(off);
       await wait(250);
-      if (!this.microphone) await withTimeout(this.toggleMicrophone(true));
+      const reason = restartAbortReason({
+        disposed: this.disposed,
+        sound: this.sound,
+        requestsSince: this.mediaRequests - ticket,
+      });
+      if (reason) {
+        diag(`call: microphone restart not finished (${reason})`);
+        return;
+      }
+      await withTimeout(this.setMicrophone(true));
     } finally {
       this.restarting = false;
     }

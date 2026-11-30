@@ -35,3 +35,10 @@ test('only a microphone you asked for lifts the deafen', () => {
   assert.equal(mod.pageMicDecision(false, true, false), 'accept');
   assert.equal(mod.pageMicDecision(true, undefined, false), 'accept');
 });
+
+test('a microphone restart switches back on only when nothing changed in between', () => {
+  assert.equal(mod.restartAbortReason({ disposed: false, sound: true, requestsSince: 0 }), undefined);
+  assert.match(mod.restartAbortReason({ disposed: true, sound: true, requestsSince: 0 }), /ended/);
+  assert.match(mod.restartAbortReason({ disposed: false, sound: false, requestsSince: 0 }), /fully muted/);
+  assert.match(mod.restartAbortReason({ disposed: false, sound: true, requestsSince: 1 }), /switched/);
+});
