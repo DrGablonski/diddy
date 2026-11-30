@@ -7,7 +7,8 @@ import Network
 /// The app side of `DiddyBroadcast`: listens on 127.0.0.1 while you share the whole screen,
 /// takes one connection, tells the extension how to record (`config`) and turns its JPEG pictures
 /// into pixel buffers and its sound into PCM buffers for the call (BroadcastWire.swift).
-/// Everything runs on its own queue; `onEvent` and the sinks are called there too.
+/// Everything runs on its own queue; `onEvent` and the sinks are called there too. `onEvent`
+/// gets the receiver along, so the call can ignore events of a receiver it has replaced.
 final class BroadcastReceiver: @unchecked Sendable {
     enum Event {
         case connected
@@ -26,7 +27,7 @@ final class BroadcastReceiver: @unchecked Sendable {
     private var audioSink: ((AVAudioPCMBuffer) -> Void)?
     private var finished = false
     private var config: BroadcastWire.Config
-    private let onEvent: (Event) -> Void
+    private let onEvent: (BroadcastReceiver, Event) -> Void
     private var stats = Stats()
 
     /// What arrived from the extension since the last `takeStats()` (the call logs it every 10 s).
@@ -36,7 +37,7 @@ final class BroadcastReceiver: @unchecked Sendable {
         var sounds = 0
     }
 
-    init(config: BroadcastWire.Config, onEvent: @escaping (Event) -> Void) {
+    init(config: BroadcastWire.Config, onEvent: @escaping (BroadcastReceiver, Event) -> Void) {
         self.config = config
         self.onEvent = onEvent
     }
@@ -84,10 +85,19 @@ final class BroadcastReceiver: @unchecked Sendable {
         lock.withLock { audioSink = sink }
     }
 
-    /// Closes everything; the extension sees the connection go and ends the broadcast.
+    /// Closes everything; the extension sees the connection go and ends the broadcast. The call
+    /// stopped it, so no `.ended` follows (it would end whatever share runs by then), and no
+    /// picture or sound goes to the sinks any more.
     func stop() {
-        lock.withLock { finished = true }
-        let (listener, connection) = lock.withLock { (self.listener, self.connection) }
+        let (listener, connection) = lock.withLock { () -> (NWListener?, NWConnection?) in
+            finished = true
+            let taken = (self.listener, self.connection)
+            self.listener = nil
+            self.connection = nil
+            frameSink = nil
+            audioSink = nil
+            return taken
+        }
         listener?.cancel()
         connection?.cancel()
     }
@@ -133,7 +143,8 @@ final class BroadcastReceiver: @unchecked Sendable {
     private func handle(_ message: BroadcastWire.Message) {
         switch message.kind {
         case .hello:
-            onEvent(.connected)
+            guard !lock.withLock({ finished }) else { return }
+            onEvent(self, .connected)
         case .frame:
             let sink = lock.withLock { () -> ((CVPixelBuffer) -> Void)? in
                 stats.frames += 1
@@ -195,10 +206,12 @@ final class BroadcastReceiver: @unchecked Sendable {
         return buffer
     }
 
-    /// The broadcast is over (ended in the extension, connection lost or stopped here).
+    /// The broadcast is over (ended in the extension or connection lost). After `stop()` nothing
+    /// is left to close and nothing is reported (BroadcastEndRule).
     private func finish() {
         let first = lock.withLock { () -> Bool in
-            let wasRunning = listener != nil || connection != nil
+            let report = BroadcastEndRule.reportsEnd(stoppedHere: finished, wasRunning: listener != nil || connection != nil)
+            finished = true
             let (listener, connection) = (self.listener, self.connection)
             self.listener = nil
             self.connection = nil
@@ -206,8 +219,8 @@ final class BroadcastReceiver: @unchecked Sendable {
             audioSink = nil
             listener?.cancel()
             connection?.cancel()
-            return wasRunning
+            return report
         }
-        if first { onEvent(.ended) }
+        if first { onEvent(self, .ended) }
     }
 }
