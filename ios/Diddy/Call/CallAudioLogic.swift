@@ -134,3 +134,16 @@ enum CustomSoundRules {
         return nil
     }
 }
+
+/// When the call's audio engine has to be started again. LiveKit 2.19 does not react to audio
+/// interruptions itself: after a phone call, Siri or another app's sound (also something you show
+/// with sound while sharing your screen) the engine stayed off and you heard nobody until you
+/// joined again. Diddy halts it for the interruption and releases it afterwards; when you come
+/// back to the app, an engine that stopped without telling is restarted too.
+enum AudioEngineRecovery {
+    /// `held`: Diddy halted the engine for an interruption. `running`: LiveKit says it runs.
+    /// `wantsAudio`: something should play or record (others' sound, your microphone, app sound).
+    static func shouldRestart(held: Bool, running: Bool, wantsAudio: Bool) -> Bool {
+        held || (!running && wantsAudio)
+    }
+}

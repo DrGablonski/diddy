@@ -168,3 +168,38 @@ enum CallKeyLogic {
         }
     }
 }
+
+/// Notices people whose media key does not arrive: you neither hear nor see them until it does,
+/// and nothing asks for it again (a rejoin made the others send it anew). Logged once per device
+/// after `delay`, with the identities whose keys did arrive, so a lost key message and an identity
+/// that does not match the key's sender can be told apart in the diagnostics log.
+struct MissingKeyWatch {
+    static let defaultDelay: TimeInterval = 10
+
+    let delay: TimeInterval
+    private var since: [String: TimeInterval] = [:]
+    private var reported: Set<String> = []
+
+    init(delay: TimeInterval = MissingKeyWatch.defaultDelay) { self.delay = delay }
+
+    /// `remote` are the LiveKit identities in the call now, `keysFrom` those whose key arrived.
+    /// Returns the identities missing a key for `delay` (each once) and reported ones whose key
+    /// has arrived since.
+    mutating func update(remote: Set<String>, keysFrom: Set<String>, now: TimeInterval) -> (missing: [String], arrived: [String]) {
+        let waiting = remote.subtracting(keysFrom)
+        since = since.filter { waiting.contains($0.key) }
+        var missing: [String] = []
+        for identity in waiting.sorted() {
+            let start = since[identity] ?? now
+            since[identity] = start
+            if now - start >= delay, !reported.contains(identity) {
+                reported.insert(identity)
+                missing.append(identity)
+            }
+        }
+        let arrived = reported.intersection(keysFrom).sorted()
+        // Left the call: a later return is watched afresh.
+        reported = reported.subtracting(keysFrom).intersection(remote)
+        return (missing, arrived)
+    }
+}

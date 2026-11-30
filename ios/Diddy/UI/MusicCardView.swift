@@ -177,9 +177,10 @@ final class MusicPreviewPlayer: ObservableObject {
         isLoading = true
         isPlaying = true
         progress.value = 0
-        // A running call keeps its own audio setup (play and record); otherwise play even when muted.
+        // A running call keeps its own audio setup (with your microphone off that is .playback, not
+        // play and record); otherwise play even when muted.
         let session = AVAudioSession.sharedInstance()
-        if session.category != .playAndRecord { try? session.setCategory(.playback, options: [.mixWithOthers]) }
+        if !Sounds.shared.inCall && session.category != .playAndRecord { try? session.setCategory(.playback, options: [.mixWithOthers]) }
         statusObserver = item.observe(\.status) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.current == url else { return }

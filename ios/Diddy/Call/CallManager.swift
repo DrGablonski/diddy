@@ -353,6 +353,12 @@ final class CallSession: NSObject, ObservableObject {
     private var broadcastTimeout: Task<Void, Never>?
     /// Settings > Calls > Screen Sharing when the share started.
     private var broadcastConfig = BroadcastWire.Config.standard
+    /// While the whole screen is shared: how many pictures and sounds arrive, logged every 10 s.
+    private var broadcastStats: Task<Void, Never>?
+    /// Diddy halted LiveKit's audio engine for an interruption and releases it afterwards.
+    private var audioHeldForInterruption = false
+    /// Whose media key does not arrive (CallKeyLogic.swift), for the diagnostics log.
+    private var missingKeys = MissingKeyWatch()
     /// The sound of other apps goes out: it travels in the microphone track (LiveKit's mixer), so
     /// the track stays on and "muted" turns only the microphone's own channel down.
     private var sharingAppSound = false
@@ -533,6 +539,7 @@ final class CallSession: NSObject, ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in Task { await self?.pushToTalkSettingChanged() } }
             .store(in: &observers)
+        watchAudioInterruptions()
         watchTogether.start()
         extras.startMeter { [weak self] in self?.microphoneOn ?? false }
         extras.startPing(room: liveKitRoom)
@@ -590,6 +597,15 @@ final class CallSession: NSObject, ObservableObject {
         _ = try? await local.setCamera(enabled: false)
         liveKitRoom.remove(delegate: self)
         await liveKitRoom.disconnect()
+        // Never leave LiveKit's audio engine halted for the next call (watchAudioInterruptions).
+        if audioHeldForInterruption {
+            audioHeldForInterruption = false
+            do {
+                try LiveKit.AudioManager.shared.setEngineAvailability(LiveKit.AudioEngineAvailability.default)
+            } catch {
+                DiagLog.shared.write("call audio: engine not released after leaving: \(error.friendlyMessage)")
+            }
+        }
         // The audio session is LiveKit's: it deactivates it itself once the audio engine has stopped.
         // Deactivating it here raced with the running engine.
     }
@@ -786,7 +802,14 @@ final class CallSession: NSObject, ObservableObject {
                 lastError = "Screen sharing did not start."
             }
             screenSharing = sharing
-            if sharing { await applyShareSystemSound() }
+            if sharing {
+                // "Only Diddy" pauses as soon as you leave the app: say in the log which way it went.
+                let way = Self.sharesWholeScreen
+                    ? "the whole screen (ScreenCaptureKit)"
+                    : "only Diddy (in-app capture, pauses in other apps\(BroadcastPicker.isAvailable ? "" : "; the broadcast extension is missing from this install"))"
+                DiagLog.shared.write("call: sharing \(way)")
+                await applyShareSystemSound()
+            }
         } catch { lastError = "Screen sharing did not start: \(error.friendlyMessage)" }
         refreshMembers()
     }
@@ -799,6 +822,101 @@ final class CallSession: NSObject, ObservableObject {
             return
         }
         await toggleScreenShare()
+    }
+
+    // MARK: Audio interruptions
+
+    /// LiveKit 2.19 does not react to audio interruptions itself (no observer in the SDK). After a
+    /// phone call, Siri or another app's sound (also something you show with sound while sharing
+    /// your screen) its engine stayed off, and you heard nobody until you joined again. The engine
+    /// is halted for the interruption and released afterwards, the way LiveKit's CallKit flow does
+    /// it (AudioManager.setEngineAvailability); coming back to Diddy releases it as well, because
+    /// iOS does not always send the end of an interruption.
+    private func watchAudioInterruptions() {
+        let center = NotificationCenter.default
+        center.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in self?.audioInterrupted(note) }
+            .store(in: &observers)
+        center.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                DiagLog.shared.write("call audio: the system's media services were reset")
+                self?.resumeAudioEngine(reason: "media services reset")
+            }
+            .store(in: &observers)
+        center.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.resumeAudioEngine(reason: "back in Diddy") }
+            .store(in: &observers)
+    }
+
+    private func audioInterrupted(_ note: Notification) {
+        guard connected, !closed,
+              let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        let manager = LiveKit.AudioManager.shared
+        switch type {
+        case .began:
+            DiagLog.shared.write("call audio: interrupted by the system or another app (engine \(manager.isEngineRunning ? "on" : "off"))")
+            do {
+                try manager.setEngineAvailability(LiveKit.AudioEngineAvailability.none)
+                audioHeldForInterruption = true
+            } catch {
+                DiagLog.shared.write("call audio: could not halt the engine: \(error.friendlyMessage)")
+            }
+        case .ended:
+            let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
+                .map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
+            DiagLog.shared.write("call audio: interruption ended (should resume: \(options.contains(.shouldResume)))")
+            // Also without "should resume": the call has to come back, not wait for a rejoin.
+            resumeAudioEngine(reason: "interruption ended")
+        @unknown default:
+            break
+        }
+    }
+
+    /// Something should play or record: the others' sound, your microphone, or app sound you share.
+    private var wantsAudioEngine: Bool {
+        microphoneOn || sharingAppSound || liveKitRoom.remoteParticipants.values.contains { participant in
+            participant.audioTracks.contains { $0.track != nil }
+        }
+    }
+
+    private func resumeAudioEngine(reason: String) {
+        guard connected, !closed else { return }
+        let manager = LiveKit.AudioManager.shared
+        let running = manager.isEngineRunning
+        guard AudioEngineRecovery.shouldRestart(held: audioHeldForInterruption, running: running, wantsAudio: wantsAudioEngine) else { return }
+        do {
+            // An engine that stopped without telling is halted first, so that releasing it starts it.
+            if !audioHeldForInterruption { try manager.setEngineAvailability(LiveKit.AudioEngineAvailability.none) }
+            try manager.setEngineAvailability(LiveKit.AudioEngineAvailability.default)
+            audioHeldForInterruption = false
+            DiagLog.shared.write("call audio: engine released again (\(reason); was \(running ? "on" : "off"))")
+        } catch {
+            DiagLog.shared.write("call audio: engine could not start with the microphone (\(reason)): \(error.friendlyMessage)")
+            // At least the others' sound: the microphone may lack permission now.
+            do {
+                try manager.setEngineAvailability(LiveKit.AudioEngineAvailability(isInputAvailable: false, isOutputAvailable: true))
+                audioHeldForInterruption = false
+            } catch {
+                DiagLog.shared.write("call audio: engine could not start at all: \(error.friendlyMessage)")
+            }
+        }
+    }
+
+    /// Logs whose media key does not arrive (you neither hear nor see them), and late arrivals.
+    private func noteMissingKeys() {
+        guard encrypted, connected else { return }
+        let remote = Set(liveKitRoom.remoteParticipants.values.compactMap { $0.identity?.stringValue })
+        let seen = missingKeys.update(remote: remote, keysFrom: keysFrom, now: Date().timeIntervalSince1970)
+        for identity in seen.missing {
+            DiagLog.shared.write("call: no media key from \(identity) after \(Int(missingKeys.delay)) s; keys arrived from: \(keysFrom.sorted().joined(separator: ", "))")
+        }
+        for identity in seen.arrived {
+            DiagLog.shared.write("call: media key from \(identity) arrived late")
+        }
     }
 
     // MARK: Whole screen through the broadcast extension
@@ -874,7 +992,25 @@ final class CallSession: NSObject, ObservableObject {
         Sounds.shared.play(.screenShareStarted)
         DiagLog.shared.write("call: sharing the whole screen through the broadcast extension (\(config.maxPixels == 0 ? "full size" : "\(config.maxPixels) px"), \(config.fps) fps, sound \(config.audio ? "on" : "off"))")
         if config.audio { await startAppSound() }
+        startBroadcastStats(receiver)
         refreshMembers()
+    }
+
+    /// Every 10 s while the whole screen is shared: pictures and sounds from the extension, and
+    /// whether Diddy is open. A gap in these lines means iOS paused Diddy in the background (then
+    /// the others see a frozen picture); pictures in but not to the call point at the decoding.
+    private func startBroadcastStats(_ receiver: BroadcastReceiver) {
+        broadcastStats?.cancel()
+        broadcastStats = Task { [weak self, weak receiver] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard !Task.isCancelled, let self, let receiver else { return }
+                let stats = receiver.takeStats()
+                let app = UIApplication.shared.applicationState == .active ? "open" : "in the background"
+                let engine = LiveKit.AudioManager.shared.isEngineRunning ? "on" : "off"
+                DiagLog.shared.write("call: whole screen, last 10 s: \(stats.frames) pictures in, \(stats.delivered) to the call, \(stats.sounds) sound buffers; Diddy \(app), audio engine \(engine)\(self.sharingAppSound ? ", sharing app sound" : "")")
+            }
+        }
     }
 
     /// The sound of other apps into the call: through LiveKit's mixer into the microphone track,
@@ -916,6 +1052,8 @@ final class CallSession: NSObject, ObservableObject {
     private func endBroadcast(announce: Bool) async {
         broadcastTimeout?.cancel()
         broadcastTimeout = nil
+        broadcastStats?.cancel()
+        broadcastStats = nil
         awaitingBroadcast = false
         await stopAppSound()
         let receiver = broadcastReceiver
@@ -1498,6 +1636,7 @@ final class CallSession: NSObject, ObservableObject {
     fileprivate func refreshMembers() {
         guard !closed else { return }
         pruneWatchedShares()
+        noteMissingKeys()
         var result: [CallMember] = []
         let local = liveKitRoom.localParticipant
         // Speaking is held for 0.6 s after the server stops saying so (no flicker between words).

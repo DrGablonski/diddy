@@ -183,4 +183,12 @@ check(talkers.prune(members: ["@a:x"], now: start.addingTimeInterval(AgentVoice.
 _ = talkers.receive(sender: "@a:x", payload: AgentVoicePayload(roomId: "!r:x", active: true, ts: 40), roomId: "!r:x", now: start)
 check(talkers.prune(members: [], now: start) && talkers.users.isEmpty, "someone who left the call stops talking")
 
+// MARK: AudioEngineRecovery
+
+check(AudioEngineRecovery.shouldRestart(held: true, running: false, wantsAudio: false), "held for an interruption: always released")
+check(AudioEngineRecovery.shouldRestart(held: true, running: true, wantsAudio: true), "held also when it claims to run")
+check(AudioEngineRecovery.shouldRestart(held: false, running: false, wantsAudio: true), "stopped without telling while others are heard")
+check(!AudioEngineRecovery.shouldRestart(held: false, running: true, wantsAudio: true), "a running engine is left alone")
+check(!AudioEngineRecovery.shouldRestart(held: false, running: false, wantsAudio: false), "nothing to hear or send: stays off")
+
 if failures == 0 { print("call audio checks passed") } else { print("\(failures) check(s) failed"); exit(1) }
