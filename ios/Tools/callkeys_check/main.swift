@@ -128,5 +128,33 @@ check(K.encryption(roomEncrypted: true, remote: ["@a:hs:A", "@b:hs:B", "@b:hs:B"
 check(K.title(.off) == "Not encrypted" && K.title(.on) == "End-to-end encrypted", "titles")
 check(K.detail(.waiting(1)).contains("1 device;") && K.detail(.waiting(2)).contains("2 devices"), "detail counts devices")
 
+// MARK: Keys that do not arrive
+
+var keyWatch = MissingKeyWatch(delay: 10)
+var seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A"], now: 0)
+check(seen.missing.isEmpty && seen.arrived.isEmpty, "nothing reported at once")
+seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A"], now: 9.9)
+check(seen.missing.isEmpty, "not before the delay")
+seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A"], now: 10)
+check(seen.missing == ["@b:hs:B"], "missing after the delay")
+seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A"], now: 30)
+check(seen.missing.isEmpty, "reported once only")
+seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A", "@b:hs:B"], now: 31)
+check(seen.arrived == ["@b:hs:B"] && seen.missing.isEmpty, "a late key is reported as arrived")
+seen = keyWatch.update(remote: ["@a:hs:A", "@b:hs:B"], keysFrom: ["@a:hs:A", "@b:hs:B"], now: 32)
+check(seen.arrived.isEmpty, "arrived once only")
+// somebody leaves before the delay and comes back: the wait starts again
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 40)
+seen = keyWatch.update(remote: [], keysFrom: [], now: 45)
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 46)
+check(seen.missing.isEmpty, "a return waits afresh")
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 56)
+check(seen.missing == ["@c:hs:C"], "then reported")
+// reported, left, came back without a key: reported again after the delay
+seen = keyWatch.update(remote: [], keysFrom: [], now: 60)
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 61)
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 71)
+check(seen.missing == ["@c:hs:C"], "reported again after leaving and returning")
+
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }
 print("call key checks passed")

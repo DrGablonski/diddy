@@ -27,6 +27,14 @@ final class BroadcastReceiver: @unchecked Sendable {
     private var finished = false
     private var config: BroadcastWire.Config
     private let onEvent: (Event) -> Void
+    private var stats = Stats()
+
+    /// What arrived from the extension since the last `takeStats()` (the call logs it every 10 s).
+    struct Stats {
+        var frames = 0
+        var delivered = 0
+        var sounds = 0
+    }
 
     init(config: BroadcastWire.Config, onEvent: @escaping (Event) -> Void) {
         self.config = config
@@ -60,6 +68,15 @@ final class BroadcastReceiver: @unchecked Sendable {
             return self.connection
         }
         connection?.send(content: BroadcastWire.encode(.config, config.encoded()), completion: .contentProcessed { _ in })
+    }
+
+    /// The counts since the last call, then starts counting afresh.
+    func takeStats() -> Stats {
+        lock.withLock {
+            let taken = stats
+            stats = Stats()
+            return taken
+        }
     }
 
     /// Where the sound of other apps goes; nil drops it.
@@ -118,11 +135,17 @@ final class BroadcastReceiver: @unchecked Sendable {
         case .hello:
             onEvent(.connected)
         case .frame:
-            guard let sink = lock.withLock({ frameSink }), let buffer = pixelBuffer(fromJPEG: message.payload) else { return }
+            let sink = lock.withLock { () -> ((CVPixelBuffer) -> Void)? in
+                stats.frames += 1
+                return frameSink
+            }
+            guard let sink, let buffer = pixelBuffer(fromJPEG: message.payload) else { return }
             sink(buffer)
+            lock.withLock { stats.delivered += 1 }
         case .audio:
             guard let sink = lock.withLock({ audioSink }), let buffer = Self.pcmBuffer(fromAudio: message.payload) else { return }
             sink(buffer)
+            lock.withLock { stats.sounds += 1 }
         case .bye:
             finish()
         case .config:

@@ -287,8 +287,9 @@ struct VideoMessageView: View {
             return
         }
         let session = AVAudioSession.sharedInstance()
-        // Not during a call, which owns the audio session; the silent switch should not mute a video.
-        if session.category != .playAndRecord {
+        // Not during a call, which owns the audio session (with your microphone off LiveKit uses
+        // .playback, so the category alone does not tell); the silent switch should not mute a video.
+        if !Sounds.shared.inCall && session.category != .playAndRecord {
             try? session.setCategory(.playback, mode: .moviePlayback)
             try? session.setActive(true)
         }

@@ -21,6 +21,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var sending = false
     private var ended = false
     private var lastSent: CFTimeInterval = 0
+    /// Sound messages handed to the connection and not sent yet. Pictures wait for the previous
+    /// one; sound had no limit, so a slow app piled it up towards the extension's ~50 MB.
+    private var soundsInFlight = 0
+    private static let maxSoundsInFlight = 16
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         guard let port = NWEndpoint.Port(rawValue: BroadcastWire.port) else { return }
@@ -118,18 +122,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
               let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
               basic.mFormatID == kAudioFormatLinearPCM,
               let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var length = 0
-        var pointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
-                                          dataPointerOut: &pointer) == kCMBlockBufferNoErr, let pointer, length > 0 else { return }
+        // A block buffer can consist of several memory blocks: copy all of it. Reading the total
+        // length through the first block's pointer went past that block.
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return }
+        var samples = Data(count: length)
+        let copied = samples.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: base)
+        }
+        guard copied == kCMBlockBufferNoErr else { return }
         let header = BroadcastWire.AudioHeader(
             sampleRate: basic.mSampleRate, formatID: basic.mFormatID, formatFlags: basic.mFormatFlags,
             bytesPerPacket: basic.mBytesPerPacket, framesPerPacket: basic.mFramesPerPacket,
             bytesPerFrame: basic.mBytesPerFrame, channelsPerFrame: basic.mChannelsPerFrame,
             bitsPerChannel: basic.mBitsPerChannel, frameCount: UInt32(CMSampleBufferGetNumSamples(sampleBuffer))
         )
-        let payload = header.encoded() + Data(bytes: pointer, count: length)
-        connection.send(content: BroadcastWire.encode(.audio, payload), completion: .contentProcessed { _ in })
+        let admitted = lock.withLock { () -> Bool in
+            guard soundsInFlight < Self.maxSoundsInFlight else { return false }
+            soundsInFlight += 1
+            return true
+        }
+        // the app does not keep up: drop this piece of sound instead of queueing it
+        guard admitted else { return }
+        let payload = header.encoded() + samples
+        connection.send(content: BroadcastWire.encode(.audio, payload), completion: .contentProcessed { [weak self] _ in
+            self?.lock.withLock { self?.soundsInFlight -= 1 }
+        })
     }
 
     // MARK: Connection
