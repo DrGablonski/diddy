@@ -26,6 +26,7 @@ import {
 import { createNoiseSuppressor, releaseNoiseSuppressor } from './noiseSuppression';
 import { isNativeMic, nativeMicAvailable, openNativeMic, preferredNativeMic } from './nativeMic';
 import { PreviewContext, SoundPreview } from './soundPreview';
+import { MicSwitchGate, MicSwitchTicket } from './micSwitch';
 import { hotkeyToString, normalizeHotkeyMap, SoundHotkey } from './soundboardHotkeys';
 
 export type Clip = {
@@ -157,6 +158,9 @@ class Soundboard {
   private micConstraints?: true | MediaTrackConstraints;
 
   private mixes = new Set<MicMix>();
+
+  /** Binds a live microphone switch to the mixes (the call) it started for. */
+  private micSwitches = new MicSwitchGate<MicMix>();
 
   private buffers = new Map<string, AudioBuffer>();
 
@@ -502,22 +506,36 @@ class Soundboard {
     return this.mixes.size > 0;
   }
 
-  /** Swaps the microphone of every running mix. Returns false when no mix is running. */
-  public replaceMic(track: MediaStreamTrack): boolean {
-    if (this.mixes.size === 0) return false;
-    Array.from(this.mixes).forEach((mix, i) => mix.replaceMic(i === 0 ? track : track.clone()));
+  /** Starts a live microphone switch bound to the mixes running now (micSwitch.ts). */
+  public beginMicSwitch(): MicSwitchTicket<MicMix> {
+    return this.micSwitches.begin(this.mixes);
+  }
+
+  /** False once a newer switch started or the mixes of the switch's call are gone. */
+  public isMicSwitchCurrent(ticket: MicSwitchTicket<MicMix>): boolean {
+    return this.micSwitches.targets(ticket, this.mixes).length > 0;
+  }
+
+  /**
+   * Swaps the microphone of the mixes the switch started with. Returns false when none of them
+   * runs anymore or a newer switch started; the caller then stops the track.
+   */
+  public replaceMic(track: MediaStreamTrack, ticket: MicSwitchTicket<MicMix>): boolean {
+    const targets = this.micSwitches.targets(ticket, this.mixes);
+    if (targets.length === 0) return false;
+    targets.forEach((mix, i) => mix.replaceMic(i === 0 ? track : track.clone()));
     return true;
   }
 
-  /** True when the microphone under the mix is the native one (voice processing off). */
-  public isNativeMicInMix(): boolean {
-    const [mix] = Array.from(this.mixes);
+  /** True when the microphone under the switch's mix is the native one (voice processing off). */
+  public isNativeMicInMix(ticket: MicSwitchTicket<MicMix>): boolean {
+    const [mix] = this.micSwitches.targets(ticket, this.mixes);
     return isNativeMic(mix?.getMic());
   }
 
-  /** deviceId of the microphone under the first mix, if any. */
-  public getMicDeviceId(): string | undefined {
-    const [mix] = Array.from(this.mixes);
+  /** deviceId of the microphone under the switch's first mix, if any. */
+  public getMicDeviceId(ticket: MicSwitchTicket<MicMix>): string | undefined {
+    const [mix] = this.micSwitches.targets(ticket, this.mixes);
     return mix?.getMic().getSettings?.().deviceId;
   }
 
@@ -535,9 +553,13 @@ class Soundboard {
    * Tries to switch the running microphone to `deviceId` without re-opening it. Only possible with
    * a single mix. Resolves true when the track really reports the new device afterwards.
    */
-  public async applyMicDevice(deviceId: string): Promise<boolean> {
-    if (this.mixes.size !== 1) return false;
-    const [mix] = Array.from(this.mixes);
+  public async applyMicDevice(
+    deviceId: string,
+    ticket: MicSwitchTicket<MicMix>
+  ): Promise<boolean> {
+    const targets = this.micSwitches.targets(ticket, this.mixes);
+    if (this.mixes.size !== 1 || targets.length !== 1) return false;
+    const [mix] = targets;
     const track = mix.getMic();
     const audio = forceProcessingOff({ deviceId: { exact: deviceId } });
     try {
@@ -727,16 +749,28 @@ export const installSoundboard = (win: Window | null | undefined) => {
   const original = devices.getUserMedia.bind(devices);
   liveSwitch = async () => {
     if (!soundboard.hasMix()) return false;
+    // Bound to the call running now: when it ends (or a newer switch starts) while we wait for a
+    // device, the new microphone is dropped instead of replacing another call's microphone.
+    const ticket = soundboard.beginMicSwitch();
+    const superseded = (track?: MediaStreamTrack): boolean => {
+      if (soundboard.isMicSwitchCurrent(ticket)) return false;
+      track?.stop();
+      diag('live microphone switch dropped: its call ended or a newer switch started');
+      return true;
+    };
     const deviceId = await getPreferredInputId(devices);
+    // The call that asked is gone: a new call opens the preferred microphone by itself.
+    if (superseded()) return true;
     // Already on the wanted microphone: nothing to do (re-opening would glitch other apps' audio).
-    if (deviceId !== undefined && soundboard.getMicDeviceId() === deviceId) return true;
+    if (deviceId !== undefined && soundboard.getMicDeviceId(ticket) === deviceId) return true;
     const base = soundboard.getMicConstraints() ?? true;
     const audio = mergeAudioConstraints(deviceId ? base : withoutDevice(base), deviceId);
     // Native microphone: open the new device natively too, never via WebKit (that would bring
     // back voice processing and its ducking of other apps).
-    if (soundboard.isNativeMicInMix() && !getCallPrefs().echoCancellation) {
+    if (soundboard.isNativeMicInMix(ticket) && !getCallPrefs().echoCancellation) {
       const track = await openNativeMic(await preferredNativeMic(devices, deviceId));
-      if (!soundboard.replaceMic(track)) {
+      if (superseded(track)) return true;
+      if (!soundboard.replaceMic(track, ticket)) {
         track.stop();
         return false;
       }
@@ -745,14 +779,16 @@ export const installSoundboard = (win: Window | null | undefined) => {
       return true;
     }
     // Cheapest first: ask the running track to change device.
-    if (deviceId !== undefined && (await soundboard.applyMicDevice(deviceId))) {
-      soundboard.setMicConstraints(audio);
+    if (deviceId !== undefined && (await soundboard.applyMicDevice(deviceId, ticket))) {
+      if (!superseded()) soundboard.setMicConstraints(audio);
       return true;
     }
+    if (superseded()) return true;
     const raw = await original({ audio, video: false });
     const [track] = raw.getAudioTracks();
     if (!track) return false;
-    if (!soundboard.replaceMic(track)) {
+    if (superseded(track)) return true;
+    if (!soundboard.replaceMic(track, ticket)) {
       track.stop();
       return false;
     }
