@@ -383,3 +383,16 @@ test('a volume the call sets on an element gets the output volume at once (#142)
   audio.fire('volumechange');
   assert.equal(outputs.length, 1, 'nothing after the call ended');
 });
+
+test('the wanted microphone follows the request at once, before the echo', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  assert.equal(control.wantedMicrophone, true, 'nothing asked yet: the reported state');
+  control.setMicrophone(false);
+  assert.equal(control.microphone, true, 'no echo yet');
+  assert.equal(control.wantedMicrophone, false);
+  control.setMicrophone(true);
+  assert.equal(control.wantedMicrophone, true);
+  await wait(10);
+});

@@ -133,6 +133,14 @@ export class CallControl extends EventEmitter implements CallControlState {
     return this.state.microphone;
   }
 
+  /**
+   * The microphone state Diddy asked the call page for last, or the reported one when nothing was
+   * asked yet. Unlike `microphone` it changes at once, not only with the page's echo.
+   */
+  public get wantedMicrophone(): boolean {
+    return this.requestedMicrophone ?? this.state.microphone;
+  }
+
   public get video(): boolean {
     return this.state.video;
   }
