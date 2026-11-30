@@ -25,6 +25,10 @@
 //! Helper wire format (helper stdout -> app): frames of `[kind: u8][len: u32 LE][payload]`,
 //! kind 0 = capture running, 1 = error (UTF-8 text), 2 = interleaved f32 PCM. The helper stops
 //! when its stdin is closed (the app ends the share or exits).
+//!
+//! A capture that ends on its own (helper died, device unplugged, output device switch that could
+//! not be followed) sends `{"type":"error","message":...}` and closes the socket, so the page
+//! stops the shared audio track or reopens the microphone.
 
 use std::{
     fs::OpenOptions,
@@ -33,7 +37,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
         Arc,
     },
     thread,
@@ -143,6 +147,23 @@ fn claim(counter: &AtomicUsize, max: usize) -> Option<BusyGuard<'_>> {
     Some(BusyGuard(counter))
 }
 
+/// How long a new session waits for a slot that a closing session is about to free (the page
+/// stops a share and starts the next one before the old socket's close has been noticed).
+const CLAIM_WAIT: Duration = Duration::from_millis(750);
+
+fn claim_within(counter: &AtomicUsize, max: usize, wait: Duration) -> Option<BusyGuard<'_>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(guard) = claim(counter, max) {
+            return Some(guard);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum SessionKind {
     /// system audio of other apps (screen sharing)
@@ -229,6 +250,31 @@ impl Capture {
             Capture::Mic(mic) => mic.stop(),
         }
     }
+
+    /// Why the capture ended on its own, if it did.
+    fn end_reason(&self) -> Option<String> {
+        match self {
+            Capture::Screen(helper) => helper.end.reason(),
+            Capture::Mic(mic) => mic.end_reason(),
+        }
+    }
+}
+
+/// What the capture delivered since the last look, and whether its sender is gone (the helper's
+/// reader thread ends with the helper process).
+fn take_ready(rx: &Receiver<Vec<u8>>) -> (Vec<Vec<u8>>, bool) {
+    let mut ready = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(buf) => ready.push(buf),
+            Err(TryRecvError::Empty) => return (ready, false),
+            Err(TryRecvError::Disconnected) => return (ready, true),
+        }
+    }
+}
+
+fn error_message(message: &str) -> String {
+    serde_json::json!({ "type": "error", "message": message }).to_string()
 }
 
 fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Result<(), String> {
@@ -267,11 +313,11 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
     }
 
     let guard = match request.kind {
-        SessionKind::Screen => claim(&busy.screen, MAX_SCREEN_SESSIONS),
-        SessionKind::Mic { .. } => claim(&busy.mic, MAX_MIC_SESSIONS),
+        SessionKind::Screen => claim_within(&busy.screen, MAX_SCREEN_SESSIONS, CLAIM_WAIT),
+        SessionKind::Mic { .. } => claim_within(&busy.mic, MAX_MIC_SESSIONS, CLAIM_WAIT),
         SessionKind::Devices => None,
     };
-    let Some(_guard) = guard else {
+    let Some(guard) = guard else {
         let _ = ws.send(Message::text(r#"{"type":"error","message":"busy"}"#));
         let _ = ws.close(None);
         return Ok(());
@@ -297,11 +343,7 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
         Ok(c) => c,
         Err(e) => {
             log(&format!("capture failed to start: {e}"));
-            let msg = format!(
-                r#"{{"type":"error","message":{}}}"#,
-                serde_json::Value::String(e)
-            );
-            let _ = ws.send(Message::text(msg));
+            let _ = ws.send(Message::text(error_message(&e)));
             let _ = ws.close(None);
             return Ok(());
         }
@@ -314,7 +356,7 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
         request.rate
     ))) {
         // Don't leave the native capture running when the page is already gone.
-        return finish(capture, Err(e.to_string()));
+        return finish(capture, guard, Err(e.to_string()));
     }
 
     let result = loop {
@@ -326,7 +368,8 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
             Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break Ok(()),
             Err(e) => break Err(e.to_string()),
         }
-        while let Ok(buf) = rx.try_recv() {
+        let (ready, disconnected) = take_ready(&rx);
+        for buf in ready {
             let buf = resampler.process(&buf);
             if buf.is_empty() {
                 continue;
@@ -335,16 +378,29 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
                 match e {
                     WsError::Io(ref io)
                         if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                    other => return finish(capture, Err(other.to_string())),
+                    other => return finish(capture, guard, Err(other.to_string())),
                 }
             }
         }
+        // The capture ended by itself: tell the page, which then stops the track or reopens it.
+        let ended = capture
+            .end_reason()
+            .or_else(|| disconnected.then(|| "capture ended".to_string()));
+        if let Some(reason) = ended {
+            log(&format!("capture ended: {reason}"));
+            let _ = ws.send(Message::text(error_message(&reason)));
+            break Ok(());
+        }
     };
     let _ = ws.close(None);
-    finish(capture, result)
+    finish(capture, guard, result)
 }
 
-fn finish(capture: Capture, result: Result<(), String>) -> Result<(), String> {
+fn finish(capture: Capture, guard: BusyGuard<'_>, result: Result<(), String>) -> Result<(), String> {
+    // Free the slot before stopping: a helper may take up to 1.5 s to exit, and a share started in
+    // that window must not be refused as "busy". Overlapping helpers do not fight: each makes its
+    // own tap (random UUID) and an aggregate with a UID unique per helper process and rebuild.
+    drop(guard);
     capture.stop();
     log("capture stopped");
     result
@@ -354,6 +410,8 @@ fn finish(capture: Capture, result: Result<(), String>) -> Result<(), String> {
 struct Helper {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// set by the reader thread when the helper reports an error or exits
+    end: crate::audio_tap::EndSignal,
 }
 
 impl Helper {
@@ -410,6 +468,8 @@ fn spawn_helper(tx: SyncSender<Vec<u8>>) -> Result<Helper, String> {
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("helper output missing")?;
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let end = crate::audio_tap::EndSignal::default();
+    let reader_end = end.clone();
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut ready = Some(ready_tx);
@@ -426,7 +486,10 @@ fn spawn_helper(tx: SyncSender<Vec<u8>>) -> Result<Helper, String> {
                         Some(r) => {
                             let _ = r.send(Err(message));
                         }
-                        None => log(&format!("helper error: {message}")),
+                        None => {
+                            log(&format!("helper error: {message}"));
+                            reader_end.set(&message);
+                        }
                     }
                 }
                 Ok((FRAME_PCM, pcm)) => {
@@ -435,15 +498,21 @@ fn spawn_helper(tx: SyncSender<Vec<u8>>) -> Result<Helper, String> {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    if let Some(r) = ready.take() {
-                        let _ = r.send(Err("helper ended before the capture started".into()));
+                    match ready.take() {
+                        Some(r) => {
+                            let _ = r.send(Err("helper ended before the capture started".into()));
+                        }
+                        // set before `tx` is dropped, so the session sees the reason first
+                        None => {
+                            reader_end.set("system audio helper ended");
+                        }
                     }
                     return;
                 }
             }
         }
     });
-    let mut helper = Helper { child, stdin };
+    let mut helper = Helper { child, stdin, end };
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(())) => Ok(helper),
         Ok(Err(e)) => {
@@ -468,7 +537,7 @@ pub fn helper_main(args: &[String]) -> Option<i32> {
     let app_pid = args.get(2).and_then(|p| p.parse::<i32>().ok())?;
     let mut out = std::io::stdout().lock();
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
-    let capture = match crate::audio_tap::TapCapture::start(tx, app_pid) {
+    let mut capture = match crate::audio_tap::TapCapture::start(tx.clone(), app_pid) {
         Ok(c) => c,
         Err(e) => {
             log(&format!("tap failed: {e}"));
@@ -491,6 +560,10 @@ pub fn helper_main(args: &[String]) -> Option<i32> {
         while matches!(input.read(&mut sink), Ok(n) if n > 0) {}
         stop_flag.store(true, Ordering::SeqCst);
     });
+    // Core Audio sends bursts of notifications (AirPods connecting: new default, rate, format),
+    // so act once things have settled.
+    let mut processes_settle = Settle::new(Duration::from_millis(200));
+    let mut output_settle = Settle::new(Duration::from_millis(400));
     while !stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(pcm) => {
@@ -502,9 +575,97 @@ pub fn helper_main(args: &[String]) -> Option<i32> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        let now = Instant::now();
+        let changes = capture.take_changes();
+        if changes.processes {
+            processes_settle.note(now);
+        }
+        if changes.output {
+            output_settle.note(now);
+        }
+        let mut rebuild = None;
+        if output_settle.due(now) && capture.output_moved() {
+            rebuild = Some("output device changed".to_string());
+        } else if processes_settle.due(now) {
+            // a WebKit process of ours started audio or came back with a new pid
+            if let Err(e) = capture.update_exclusions(app_pid) {
+                rebuild = Some(format!("excluded processes not updated live ({e})"));
+            }
+        }
+        if let Some(why) = rebuild {
+            log(&format!("rebuilding the tap: {why}"));
+            capture = match rebuild_tap(capture, &tx, app_pid) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&e);
+                    let _ = write_frame(&mut out, FRAME_ERROR, e.as_bytes());
+                    return Some(1);
+                }
+            };
+            resampler = crate::audio_tap::Resampler::new(capture.sample_rate, SAMPLE_RATE as f64);
+            // the new tap took a fresh snapshot of everything
+            let _ = capture.take_changes();
+            processes_settle.clear();
+            output_settle.clear();
+        }
     }
     capture.stop();
     Some(0)
+}
+
+/// Replaces tap and aggregate (new output device, rate, or processes the live tap could not take).
+/// A device that is just connecting may not be ready yet, so a few attempts are made.
+fn rebuild_tap(
+    old: crate::audio_tap::TapCapture,
+    tx: &SyncSender<Vec<u8>>,
+    app_pid: i32,
+) -> Result<crate::audio_tap::TapCapture, String> {
+    old.stop();
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(300));
+        }
+        match crate::audio_tap::TapCapture::start(tx.clone(), app_pid) {
+            Ok(capture) => {
+                log(&format!("tap rebuilt rate={}", capture.sample_rate));
+                return Ok(capture);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("system audio stopped after an audio device change: {last}"))
+}
+
+/// Fires once `delay` has passed since the last noted change.
+struct Settle {
+    delay: Duration,
+    since: Option<Instant>,
+}
+
+impl Settle {
+    fn new(delay: Duration) -> Self {
+        Settle { delay, since: None }
+    }
+
+    fn note(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    fn clear(&mut self) {
+        self.since = None;
+    }
+
+    /// True once per settled burst.
+    fn due(&mut self, now: Instant) -> bool {
+        match self.since {
+            Some(t) if now.duration_since(t) >= self.delay => {
+                self.since = None;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -575,5 +736,59 @@ mod tests {
         // the flag without a valid app pid does not start a capture either
         let bad: Vec<String> = vec!["diddy".into(), HELPER_FLAG.into(), "nope".into()];
         assert_eq!(helper_main(&bad), None);
+    }
+
+    #[test]
+    fn a_capture_whose_sender_is_gone_is_noticed_after_its_last_chunks() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        assert_eq!(take_ready(&rx), (vec![], false));
+        tx.send(vec![1]).unwrap();
+        tx.send(vec![2]).unwrap();
+        assert_eq!(take_ready(&rx), (vec![vec![1], vec![2]], false));
+        // the helper died: its reader thread drops the sender
+        tx.send(vec![3]).unwrap();
+        drop(tx);
+        assert_eq!(take_ready(&rx), (vec![vec![3]], true));
+        assert_eq!(take_ready(&rx), (vec![], true));
+    }
+
+    #[test]
+    fn end_messages_are_valid_json_for_the_page() {
+        let msg: serde_json::Value = serde_json::from_str(&error_message("helper \"x\" ended")).unwrap();
+        assert_eq!(msg["type"], "error");
+        assert_eq!(msg["message"], "helper \"x\" ended");
+    }
+
+    #[test]
+    fn a_new_session_waits_briefly_for_a_slot_that_is_being_freed() {
+        let busy = Busy::default();
+        let held = claim(&busy.screen, MAX_SCREEN_SESSIONS).unwrap();
+        // nobody frees it: "busy" after the wait
+        let start = Instant::now();
+        assert!(claim_within(&busy.screen, MAX_SCREEN_SESSIONS, Duration::from_millis(60)).is_none());
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                drop(held);
+            });
+            assert!(claim_within(&busy.screen, MAX_SCREEN_SESSIONS, Duration::from_secs(2)).is_some());
+        });
+    }
+
+    #[test]
+    fn settle_fires_once_after_the_last_change_of_a_burst() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut settle = Settle::new(ms(400));
+        assert!(!settle.due(t0 + ms(1000)));
+        settle.note(t0);
+        settle.note(t0 + ms(300));
+        assert!(!settle.due(t0 + ms(500)));
+        assert!(settle.due(t0 + ms(700)));
+        assert!(!settle.due(t0 + ms(800)));
+        settle.note(t0 + ms(900));
+        settle.clear();
+        assert!(!settle.due(t0 + ms(2000)));
     }
 }
