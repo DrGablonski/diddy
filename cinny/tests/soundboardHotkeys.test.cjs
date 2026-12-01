@@ -49,3 +49,29 @@ test('keydown respects text inputs, AltGr, exact modifiers and repeat', () => {
   assert.equal(isEditableTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
   assert.equal(matchesHotkey(parseHotkeyString('Ctrl+Alt+A'), { ...event, ctrlKey: true, altKey: true, altGraph: true }), false);
 });
+
+test('keys the shell handles are left to the shell, also in the focused window (S10)', () => {
+  const bindings = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  // window A lost the shared key "a" to window B, but the shell still watches it
+  const info = hotkeys.parseBindInfo({
+    generation: 3,
+    seq: 0,
+    path: 'poll',
+    consumes: false,
+    bound: [false, true, false],
+    native: [true, true, false],
+  });
+  assert.deepEqual([...hotkeys.nativeHandledClips(bindings, info)], ['a', 'b']);
+  // the shell's presses (only for keys this window owns) always play, focused or not
+  assert.equal(hotkeys.acceptNativePress(info), true);
+  // nothing global: the window keeps every key
+  const none = hotkeys.parseBindInfo({ generation: 1, seq: 0, path: 'window', bound: [], native: [] });
+  assert.equal(hotkeys.nativeHandledClips(bindings, none).size, 0);
+  assert.equal(hotkeys.acceptNativePress(none), false);
+  // an older shell without `native`: the keys bound for this window
+  const old = hotkeys.parseBindInfo({ generation: 1, seq: 0, path: 'x11', consumes: true, bound: [true, false, true] });
+  assert.deepEqual([...hotkeys.nativeHandledClips(bindings, old)], ['a', 'c']);
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/SoundboardHotkeysSync.tsx'), 'utf8');
+  assert.match(sync, /if \(shellClips\.current\.has\(id\)\) \{/);
+  assert.match(sync, /acceptNativePress\(info\)\)/);
+});

@@ -64,6 +64,12 @@ export type EndedMicRecovery = {
    * new microphone at once when unmuted, or at the next unmute: it re-acquires an ended track.
    */
   fail: () => void;
+  /**
+   * True once this recovery is no longer needed: something else already put a microphone under
+   * the mix (a switch from the device menu), or the mix is gone. Checked before every failure,
+   * so an old recovery never ends a mix that works again.
+   */
+  settled: () => boolean;
   log: (line: string) => void;
 };
 
@@ -80,11 +86,18 @@ export type EndedMicRecovery = {
 export const recoverEndedMic = async (
   recovery: EndedMicRecovery,
   budget: ReopenBudget
-): Promise<'reopened' | 'failed'> => {
-  if (!budget.take()) {
-    recovery.log('mic mixer: the microphone keeps ending; handing it back to the call');
+): Promise<'reopened' | 'failed' | 'settled'> => {
+  const failUnlessSettled = (why: string): 'failed' | 'settled' => {
+    if (recovery.settled()) {
+      recovery.log('mic mixer: the microphone was replaced meanwhile; nothing to recover');
+      return 'settled';
+    }
+    recovery.log(why);
     recovery.fail();
     return 'failed';
+  };
+  if (!budget.take()) {
+    return failUnlessSettled('mic mixer: the microphone keeps ending; handing it back to the call');
   }
   let ok = false;
   try {
@@ -95,7 +108,5 @@ export const recoverEndedMic = async (
     );
   }
   if (ok) return 'reopened';
-  recovery.log('mic mixer: no microphone to reopen; handing it back to the call');
-  recovery.fail();
-  return 'failed';
+  return failUnlessSettled('mic mixer: no microphone to reopen; handing it back to the call');
 };

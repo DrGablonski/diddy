@@ -111,3 +111,29 @@ test('a closed or reloaded window drops its bindings', () => {
   assert.equal(callbacks.size, 0);
   assert.equal(one.listenerCount('did-navigate'), 1);
 });
+
+test('a window whose renderer died drops its bindings, also when it is not reloaded (S18)', () => {
+  const { EventEmitter } = require('node:events');
+  const { callbacks, globalShortcut } = fakeShortcuts();
+  const shell = createSoundboardHotkeys({ env: { XDG_SESSION_TYPE: 'x11' }, globalShortcut });
+  const crashed = Object.assign(new EventEmitter(), { id: 7 });
+  const other = Object.assign(new EventEmitter(), { id: 8 });
+  shell.bind([key('KeyA', { ctrl: true })], shell.ownerFor(crashed));
+  const info = shell.bind([key('KeyA', { ctrl: true })], shell.ownerFor(other));
+  shell.bind([key('KeyA', { ctrl: true })], shell.ownerFor(crashed)); // re-bind keeps its rank
+  assert.deepEqual(info.bound, [true]);
+  other.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(shell.info(shell.ownerFor(crashed)).bound[0], true, 'the key goes to the live window');
+  crashed.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(callbacks.size, 0, 'no key stays grabbed');
+});
+
+test('a key lost to another window is still reported as handled by the shell (S10)', () => {
+  const { globalShortcut } = fakeShortcuts();
+  const shell = createSoundboardHotkeys({ env: { XDG_SESSION_TYPE: 'x11' }, globalShortcut });
+  shell.bind([key('KeyA', { ctrl: true })], 'wc1');
+  shell.bind([key('KeyA', { ctrl: true })], 'wc2');
+  const first = shell.info('wc1');
+  assert.deepEqual(first.bound, [false]);
+  assert.deepEqual(first.native, [true]);
+});

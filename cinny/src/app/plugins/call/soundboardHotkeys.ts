@@ -512,7 +512,13 @@ export type SoundboardBindInfo = {
   path: 'x11' | 'poll' | 'window';
   /** the shell takes the key from the focused window as well (the page never sees it) */
   consumes: boolean;
+  /** this window gets the presses of the key (another window in a call may own a shared key) */
   bound: boolean[];
+  /**
+   * the shell watches or grabs the key for some window: its presses are handled only through the
+   * shell, which also decides which window owns a key two calls share
+   */
+  native: boolean[];
   reason?: string;
 };
 
@@ -528,12 +534,15 @@ export const parseBindInfo = (raw: unknown): SoundboardBindInfo | undefined => {
   const seq = num(v.seq);
   if (generation === undefined || seq === undefined) return undefined;
   const path = v.path === 'x11' || v.path === 'poll' ? v.path : 'window';
+  const bound = Array.isArray(v.bound) ? v.bound.map((b) => b === true) : [];
   return {
     generation,
     seq,
     path,
     consumes: v.consumes === true,
-    bound: Array.isArray(v.bound) ? v.bound.map((b) => b === true) : [],
+    bound,
+    // older shells do not report it: the keys bound for this window
+    native: Array.isArray(v.native) ? v.native.map((b) => b === true) : bound,
     reason: typeof v.reason === 'string' ? v.reason : undefined,
   };
 };
@@ -551,8 +560,25 @@ export const parseWaitAnswer = (raw: unknown): SoundboardWaitAnswer | undefined 
 };
 
 /**
- * Whether a press the shell reported should play a clip. When the shell does not take the key
- * from the window (macOS reads the key state only), a focused Diddy already got the keydown.
+ * The clips whose keys the shell handles (see `native`). The window's own keydown skips them, also
+ * when the window is focused: otherwise a focused window played the clip from its keydown while
+ * another window in a call, which owns the shared key, played it from the shell too (macOS reads
+ * the key state and does not take the key away from the focused window).
  */
-export const acceptNativePress = (info: SoundboardBindInfo, windowFocused: boolean): boolean =>
-  info.consumes || !windowFocused;
+export const nativeHandledClips = (
+  bindings: { id: string }[],
+  info: SoundboardBindInfo
+): Set<string> => {
+  const ids = new Set<string>();
+  if (info.path === 'window') return ids;
+  bindings.forEach((binding, index) => {
+    if (info.native[index]) ids.add(binding.id);
+  });
+  return ids;
+};
+
+/**
+ * Whether a press the shell reported should play a clip: always, the shell reports only keys this
+ * window owns, and the keydown path leaves those keys to the shell (nativeHandledClips).
+ */
+export const acceptNativePress = (info: SoundboardBindInfo): boolean => info.path !== 'window';

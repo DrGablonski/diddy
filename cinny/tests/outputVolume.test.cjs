@@ -86,3 +86,65 @@ test('output volume 100 %: a level the call sets is never rewritten', () => {
   assert.equal(slid.record.user, 0.8);
   assert.equal(slid.record.written, 0.8);
 });
+
+/** A media element with the native volume accessor on its prototype, recording what it plays. */
+class FakeMedia {
+  constructor(volume = 1) {
+    this.played = volume;
+    this.writes = [];
+  }
+
+  get volume() {
+    return this.played;
+  }
+
+  set volume(value) {
+    if (!Number.isFinite(value)) throw new TypeError('not finite');
+    if (value < 0 || value > 1) throw new RangeError('IndexSizeError');
+    this.writes.push(value);
+    this.played = value;
+  }
+}
+
+test('a person level equal to the value playing now is still scaled by the output volume (S17)', () => {
+  let output = 0.5;
+  const el = new FakeMedia(1);
+  assert.equal(mod.hookElementVolume(el, () => output), true);
+  assert.equal(mod.applyHookedVolume(el, output), true);
+  assert.equal(el.played, 0.5, 'first sight: the person level 1 at 50 %');
+  // the call sets the person to 80 %: plays 0.4
+  el.volume = 0.8;
+  assert.equal(el.played, 0.4);
+  // the call sets the person to 40 %, which is the value playing now: plays 0.2, not 0.4
+  el.volume = 0.4;
+  assert.equal(el.played, 0.2);
+  assert.equal(el.volume, 0.4, 'the call reads its own level back');
+  assert.equal(mod.personVolume(el), 0.4);
+  // the output volume changes: the person level is kept
+  output = 1;
+  mod.applyHookedVolume(el, output);
+  assert.equal(el.played, 0.4);
+  output = 0;
+  mod.applyHookedVolume(el, output);
+  assert.equal(el.played, 0);
+  el.volume = 0.9; // output 0: silent whatever the call sets
+  assert.equal(el.played, 0);
+});
+
+test('the volume hook keeps the element rules and is installed once', () => {
+  const el = new FakeMedia(0.6);
+  mod.hookElementVolume(el, () => 1);
+  assert.equal(mod.hookElementVolume(el, () => 0), true, 'second call keeps the first hook');
+  el.volume = 0.3;
+  assert.equal(el.played, 0.3);
+  assert.throws(() => {
+    el.volume = Number.NaN;
+  });
+  el.volume = 1.5; // clamped instead of an error
+  assert.equal(el.played, 1);
+  // nothing to wrap: the read-back path stays
+  assert.equal(mod.hookElementVolume({ volume: 1 }, () => 1), false);
+  assert.equal(mod.applyHookedVolume({ volume: 1 }, 1), false);
+  const devices = fs.readFileSync(path.join(__dirname, '../src/app/plugins/call/audioDevices.ts'), 'utf8');
+  assert.match(devices, /hookElementVolume\(el, \(\) => current\.outputVolume\)/);
+});
