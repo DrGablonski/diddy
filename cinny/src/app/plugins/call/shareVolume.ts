@@ -97,6 +97,45 @@ export const findShareVolumeVm = (
   return shareVmOfTile(tile);
 };
 
+type ObservedDoc = TileDoc & { body?: unknown; documentElement?: unknown };
+type ObserverClass = new (callback: () => void) => {
+  observe: (target: never, options: MutationObserverInit) => void;
+  disconnect: () => void;
+};
+
+/**
+ * Follows the view model of the share `shareId`: Element Call can create a new model for the same
+ * share (reconnect, a re-render, the same share restarting while its tile stays), and a slider
+ * bound to the old one would control a dead model. Calls `onChange` with the current model (or
+ * undefined) whenever the tiles change and it is another one. Returns a function that stops.
+ */
+export const followShareVolumeVm = (
+  doc: ObservedDoc | null | undefined,
+  shareId: string | undefined,
+  current: ShareVolumeVm | undefined,
+  onChange: (vm: ShareVolumeVm | undefined) => void,
+  Observer: ObserverClass | undefined
+): (() => void) => {
+  const root = doc?.documentElement ?? doc?.body;
+  if (!doc || !shareId || !Observer || !root) return () => undefined;
+  let known = current;
+  const check = () => {
+    const fresh = findShareVolumeVm(doc, shareId);
+    if (fresh === known) return;
+    known = fresh;
+    onChange(fresh);
+  };
+  const observer = new Observer(check);
+  observer.observe(root as never, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['data-id'],
+  });
+  check();
+  return () => observer.disconnect();
+};
+
 export type ShareVolumeState = {
   /** the share sends sound (otherwise there is nothing to turn down) */
   hasAudio: boolean;
@@ -187,12 +226,21 @@ export const restoreShareVolumes = (
   );
 };
 
+/** An unmute waiting for the level Element Call returns to (cancelled by the next toggle). */
+const pendingUnmute = new WeakMap<object, Subscription>();
+
+const cancelPendingUnmute = (vm: ShareVolumeVm): void => {
+  pendingUnmute.get(vm)?.unsubscribe();
+  pendingUnmute.delete(vm);
+};
+
 /** End of a drag: Element Call takes the level, and it is remembered for `userId`. */
 export const commitAndRemember = (
   vm: ShareVolumeVm,
   userId: string,
   storage: KeyValueStore | undefined
 ): void => {
+  cancelPendingUnmute(vm);
   vm.commitPlaybackVolume();
   const { volume } = readShareVolume(vm);
   if (volume > 0) {
@@ -204,21 +252,42 @@ export const commitAndRemember = (
   rememberStreamVolume(storage, userId, { volume: before, muted: true });
 };
 
-/** The mute button: Element Call mutes or returns to the level, and that is remembered. */
+/**
+ * The mute button: Element Call mutes or returns to the level, and that is remembered.
+ *
+ * The result is derived from the state before the toggle, not read right after it: Element Call
+ * may update its behaviour later. Muting remembers the level from before. Unmuting returns to a
+ * level only Element Call knows (its committed volume): the remembered level stands in until the
+ * share's volume reports a level above 0.
+ */
 export const toggleAndRemember = (
   vm: ShareVolumeVm,
   userId: string,
   storage: KeyValueStore | undefined
 ): void => {
+  cancelPendingUnmute(vm);
   const before = readShareVolume(vm).volume;
   vm.togglePlaybackMuted();
-  const after = readShareVolume(vm).volume;
-  if (after === 0) {
-    rememberStreamVolume(storage, userId, {
-      volume: before > 0 ? before : rememberedStreamVolume(storage, userId)?.volume ?? 1,
-      muted: true,
-    });
-  } else {
-    rememberStreamVolume(storage, userId, { volume: after, muted: false });
+  if (before > 0) {
+    rememberStreamVolume(storage, userId, { volume: before, muted: true });
+    return;
   }
+  rememberStreamVolume(storage, userId, {
+    volume: rememberedStreamVolume(storage, userId)?.volume ?? 1,
+    muted: false,
+  });
+  let done = false;
+  let subscription: Subscription | undefined;
+  const take = (value: number) => {
+    const volume = Math.min(1, Math.max(0, Number(value) || 0));
+    if (done || volume === 0) return;
+    done = true;
+    rememberStreamVolume(storage, userId, { volume, muted: false });
+    subscription?.unsubscribe();
+    if (subscription && pendingUnmute.get(vm) === subscription) pendingUnmute.delete(vm);
+  };
+  // a behaviour answers at once with its value: already the new level when Element Call is quick
+  subscription = vm.playbackVolume$.subscribe(take);
+  if (done) subscription.unsubscribe();
+  else pendingUnmute.set(vm, subscription);
 };
