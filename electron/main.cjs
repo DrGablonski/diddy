@@ -498,10 +498,11 @@ const audioFor = (contents) => {
   }
   return audioCaptures.get(contents.id);
 };
-ipcMain.handle('diddy:audio-start', (event) => {
+ipcMain.handle('diddy:audio-start', (event, id) => {
   if (!trusted(event)) throw new Error('not allowed');
   if (!audioSupportInfo().available) throw new Error(audioSupportInfo().reason ?? 'System audio is not available');
-  return audioFor(event.sender).start();
+  // The page's id (validated in lib/systemAudio.cjs) or a fresh one.
+  return audioFor(event.sender).start(id);
 });
 ipcMain.handle('diddy:audio-stop', (event, id) => {
   if (trusted(event)) audioCaptures.get(event.sender.id)?.stop(id);

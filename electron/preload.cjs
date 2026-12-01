@@ -27,7 +27,8 @@ if (!audioSupport.available && typeof audioSupport.reason === 'string') {
 }
 if (audioSupport.available) {
   contextBridge.exposeInMainWorld('__DIDDY_SYS_AUDIO__', {
-    start: () => ipcRenderer.invoke('diddy:audio-start'),
+    // The page passes its own capture id (errors may arrive before this answer).
+    start: (id) => ipcRenderer.invoke('diddy:audio-start', typeof id === 'string' ? id : undefined),
     stop: (id) => ipcRenderer.invoke('diddy:audio-stop', id),
     // Errors of the capture; the PCM itself never passes through here (see below).
     subscribe: (listener) => {

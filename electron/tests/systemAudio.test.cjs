@@ -210,3 +210,32 @@ test('the helper starts without a console window', () => {
   assert.equal(options.windowsHide, true);
   capture.close();
 });
+// S5: READY and the helper's first ERROR in one stderr chunk.
+test('READY followed by an ERROR in the same chunk fails the start instead of resolving it', async () => {
+  const env = setup();
+  const pending = env.capture.start('page-chosen-id-1');
+  const rejected = assert.rejects(pending, /driver disconnected/);
+  env.children[0].stderr.emit('data', Buffer.from('READY\nERROR driver disconnected\n'));
+  await rejected;
+  assert.deepEqual(env.sent, [{ id: 'page-chosen-id-1', error: 'driver disconnected' }]);
+  assert.equal(env.channels[0].port1.closed, true);
+  assert.equal(env.children[0].killed[0], 'SIGTERM');
+});
+test('the page\'s capture id is used for the port and every error; bad ids get a fresh one', async () => {
+  const env = setup();
+  const pending = env.capture.start('page-chosen-id-2');
+  assert.equal(env.delivered[0].id, 'page-chosen-id-2');
+  env.children[0].stderr.emit('data', Buffer.from('READY\n'));
+  assert.equal(await pending, 'page-chosen-id-2');
+  env.children[0].stderr.emit('data', Buffer.from('ERROR gone\n'));
+  assert.deepEqual(env.sent.at(-1), { id: 'page-chosen-id-2', error: 'gone' });
+  for (const bad of ['short', 'x'.repeat(65), 'with space in it', '../../etc', 42, null]) {
+    const again = setup();
+    const start = again.capture.start(bad);
+    assert.notEqual(again.delivered[0].id, bad);
+    assert.match(again.delivered[0].id, /^[0-9a-f-]{36}$/);
+    again.children[0].stderr.emit('data', Buffer.from('READY\n'));
+    assert.equal(await start, again.delivered[0].id);
+    again.capture.close();
+  }
+});

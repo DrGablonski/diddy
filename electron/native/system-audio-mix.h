@@ -114,6 +114,12 @@ typedef struct {
 /** The same facts about Diddy, as seen by the helper (Diddy's own namespace). */
 typedef struct {
     const char *binary, *machine_id, *host;
+    /**
+     * Whether credential PIDs (pipewire.sec.pid, from the server's namespace) can be looked up
+     * here: 1 when the helper runs in the top PID namespace like the sound server, 0 when it runs
+     * in a nested one (a sandboxed Diddy: those numbers mean other processes here), -1 unknown.
+     */
+    int credentials;
 } Self;
 
 static long parse_pid(const char *text) {
@@ -121,6 +127,17 @@ static long parse_pid(const char *text) {
     char *end;
     long pid = strtol(text, &end, 10);
     return *end || pid <= 0 ? 0 : pid;
+}
+
+/** Entries of an "NSpid:" value (after the colon): how many PID namespaces a process is in. */
+static int nspid_levels(const char *value) {
+    int levels = 0, in_number = 0;
+    for (const char *c = value; *c && *c != '\n'; c++) {
+        int digit = *c >= '0' && *c <= '9';
+        if (digit && !in_number) levels++;
+        in_number = digit;
+    }
+    return levels;
 }
 
 static int differs(const char *a, const char *b) { return a && *a && b && *b && strcmp(a, b) != 0; }
@@ -131,16 +148,25 @@ static int differs(const char *a, const char *b) { return a && *a && b && *b && 
  * Diddy sees none of the host's) no longer excludes a stream unless nothing else tells it apart.
  */
 static const char *exclusion(const Owner *o, const Self *self, PidLookup where, void *context) {
+    static const char *tree = "part of Diddy's process tree";
     if (o->app_id && !strncmp(o->app_id, "app.diddy.desktop", 17)) return "Diddy's own stream";
-    long candidates[2] = { parse_pid(o->sec_pid), parse_pid(o->pid) };
-    int outside = 0;
-    for (int i = 0; i < 2; i++) {
-        if (!candidates[i]) continue;
-        PidPlace place = where(candidates[i], context);
-        if (place == PID_IN_TREE) return "part of Diddy's process tree";
-        if (place == PID_OUTSIDE) outside = 1;
+    long credential = parse_pid(o->sec_pid), reported = parse_pid(o->pid);
+    if (credential && self->credentials == 1) {
+        // The kernel's word, in this very namespace: it decides when it resolves. The PID a
+        // sandboxed app reports for itself belongs to its own namespace and may collide with one
+        // of Diddy's (it must not exclude a foreign app the credentials place elsewhere).
+        PidPlace place = where(credential, context);
+        if (place == PID_IN_TREE) return tree;
+        if (place == PID_OUTSIDE) return NULL;
+    } else if (credential && self->credentials < 0) {
+        // Namespace unknown: either PID in the tree excludes (fail closed).
+        if (where(credential, context) == PID_IN_TREE) return tree;
     }
-    if (outside) return NULL;
+    if (reported) {
+        PidPlace place = where(reported, context);
+        if (place == PID_IN_TREE) return tree;
+        if (place == PID_OUTSIDE) return NULL;
+    }
     // Not visible here. A stream of another machine or container cannot be Diddy's.
     if (differs(o->machine_id, self->machine_id) || differs(o->host, self->host)) return NULL;
     if (!o->binary || !*o->binary || !self->binary || !*self->binary)
