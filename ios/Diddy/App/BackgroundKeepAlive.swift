@@ -18,7 +18,13 @@ final class BackgroundKeepAlive {
     private let log = Logger(subsystem: "app.diddy.ios", category: "keepalive")
     private var engine: AVAudioEngine?
     private var observers: [NSObjectProtocol] = []
-    private(set) var isRunning = false
+    /// `AVAudioEngineConfigurationChange` of the running engine.
+    private var engineObserver: NSObjectProtocol?
+    /// Looks again shortly after a start (`scheduleRecheck`).
+    private var recheck: Task<Void, Never>?
+    /// The silence plays right now. Read from the engine: a route or sample rate change, or a call
+    /// releasing the audio session, stops it without asking, and then it has to start again.
+    var isRunning: Bool { engine?.isRunning ?? false }
 
     private init() {}
 
@@ -46,8 +52,15 @@ final class BackgroundKeepAlive {
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.engine = nil
-                    self.isRunning = false
+                    self.teardown()
+                    self.refresh()
+                }
+            },
+            // headphones in or out, AirPlay: the engine may have stopped with it
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.engine != nil, !self.isRunning else { return }
+                    self.log.info("engine stopped after a route change, starting again")
                     self.refresh()
                 }
             },
@@ -65,13 +78,15 @@ final class BackgroundKeepAlive {
     func refresh() {
         if shouldRun {
             start()
-        } else if isRunning {
+        } else if engine != nil {
             stop(deactivate: !Sounds.shared.inCall)
         }
     }
 
     private func start() {
         guard !isRunning else { return }
+        // an engine iOS stopped is built anew: its old format may not fit the new route
+        teardown()
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -91,7 +106,17 @@ final class BackgroundKeepAlive {
             try engine.start()
             player.play()
             self.engine = engine
-            isRunning = true
+            engineObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+            ) { [weak self, weak engine] _ in
+                Task { @MainActor in
+                    guard let self, let engine, self.engine === engine else { return }
+                    self.log.info("audio configuration changed, starting again")
+                    self.teardown()
+                    self.refresh()
+                }
+            }
+            scheduleRecheck()
             log.info("running in the background")
         } catch {
             log.error("could not keep running: \(error.localizedDescription, privacy: .public)")
@@ -100,13 +125,38 @@ final class BackgroundKeepAlive {
 
     /// - Parameter deactivate: false when someone else (a call) takes the session over.
     func stop(deactivate: Bool) {
-        guard isRunning else { return }
-        engine?.stop()
-        engine = nil
-        isRunning = false
+        recheck?.cancel()
+        recheck = nil
+        guard engine != nil else { return }
+        teardown()
         if deactivate {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         log.info("stopped")
+    }
+
+    private func teardown() {
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+        engineObserver = nil
+        engine?.stop()
+        engine = nil
+    }
+
+    /// Not everything that stops the engine says so: LiveKit releases the audio session a moment
+    /// after a call ended in the background, right after this started. Looks again a few times;
+    /// a stopped engine would let iOS suspend the app, and notifications would stop.
+    private func scheduleRecheck() {
+        recheck?.cancel()
+        recheck = Task { [weak self] in
+            for delay in [1, 2, 5] as [UInt64] {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.shouldRun, !self.isRunning {
+                    self.log.info("engine stopped right after the start, starting again")
+                    self.refresh()
+                    return
+                }
+            }
+        }
     }
 }
