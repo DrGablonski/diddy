@@ -33,9 +33,9 @@ enum AppSoundEnd {
     enum Plan: Equatable {
         /// Hanging up: the microphone channel stays silent until LiveKit is gone.
         case silence
-        /// The microphone is on: its channel comes back up.
+        /// The microphone is on: its channel stays up (MicChannel).
         case raiseChannel
-        /// Muted: the track goes off first; the channel comes up only once that worked.
+        /// Muted: the track goes off; the channel follows the wish afterwards (MicChannel).
         case trackOffThenRaise
     }
 
@@ -43,10 +43,6 @@ enum AppSoundEnd {
         if closed { return .silence }
         return microphoneOn ? .raiseChannel : .trackOffThenRaise
     }
-
-    /// The channel's volume after switching the track off: a track that is still on keeps it at
-    /// 0, or the room would hear a muted person.
-    static func volumeAfterTrackOff(succeeded: Bool) -> Float { succeeded ? 1 : 0 }
 }
 
 /// When the whole-screen share's receiver reports that the broadcast ended.
@@ -132,15 +128,40 @@ struct MembershipRetraction {
     }
 }
 
-/// The microphone's own channel in LiveKit's mixer while the sound of other apps is shared in
-/// the microphone track. Read again after every await: what is wanted may have changed meanwhile.
+/// What the person wants from the microphone (mute, deafen, push-to-talk, the join's start), apart
+/// from what LiveKit has done so far. Set at once, before anything is awaited; every queued switch
+/// applies the wish as it is when its turn comes, so an older unmute still running cannot leave
+/// the microphone open after a newer mute or deafen.
+struct MicWish {
+    private(set) var wanted: Bool
+    private(set) var generation = 0
+
+    init(wanted: Bool = true) { self.wanted = wanted }
+
+    /// A new wish; returns its token.
+    @discardableResult
+    mutating func set(_ on: Bool) -> Int {
+        wanted = on
+        generation += 1
+        return generation
+    }
+
+    /// The switch for `token` failed: when nothing newer was wished, the wish falls back to what
+    /// is in effect (so the channel does not stay open for a track that is off, or the other way).
+    mutating func failed(token: Int, inEffect: Bool) {
+        if token == generation { wanted = inEffect }
+    }
+}
+
+/// The microphone's own channel in LiveKit's mixer (`micVolume`). It is lowered at once when the
+/// wish turns off (outside the queue of switches), and raised only after a LiveKit call returned,
+/// from the wish as it is then. The sound of other apps shares the microphone track, so this
+/// channel is what keeps a muted microphone out while that sound goes on.
 enum MicChannel {
-    /// nil: hanging up, the teardown owns the channel. Muted with the track running for app
-    /// sound: silent. Otherwise up.
-    static func volume(closed: Bool, microphoneOn: Bool, trackRunsForAppSound: Bool) -> Float? {
+    /// nil: hanging up, the teardown owns the channel. Otherwise open only while wanted.
+    static func volume(closed: Bool, wanted: Bool) -> Float? {
         if closed { return nil }
-        if microphoneOn { return 1 }
-        return trackRunsForAppSound ? 0 : 1
+        return wanted ? 1 : 0
     }
 }
 

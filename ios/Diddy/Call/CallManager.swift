@@ -509,6 +509,9 @@ final class CallSession: NSObject, ObservableObject {
     private var membershipCreatedTs: UInt64?
     private var transport: (serviceUrl: String, alias: String)?
     private var mutedBeforeDeafen = false
+    /// What the person wants from the microphone, set before anything is awaited (MicWish). Each
+    /// queued switch applies it as it is when its turn comes; `microphoneOn` is what LiveKit did.
+    private var micWish = MicWish(wanted: true)
     private var leaving = false
     /// Stopping the capture and leaving LiveKit (beginClosing); runs once, everyone waits for it.
     private var mediaRelease: Task<Void, Never>?
@@ -625,8 +628,8 @@ final class CallSession: NSObject, ObservableObject {
             e2eeOptions: encrypted ? LiveKit.E2EEOptions(keyProvider: keyProvider) : nil
         )
         state = "Connecting…"
-        // The mixer is shared by all calls: a new one starts with the microphone's channel open.
-        LiveKit.AudioManager.shared.mixer.micVolume = 1
+        // The mixer is shared by all calls: a new one starts with the channel the wish asks for.
+        LiveKit.AudioManager.shared.mixer.micVolume = MicChannel.volume(closed: false, wanted: micWish.wanted) ?? 1
         NoiseSuppression.apply()
         try await liveKitRoom.connect(url: sfu.url, token: sfu.jwt, roomOptions: roomOptions)
         // Left while still connecting: disconnect() already ran, so undo the late connect and stop.
@@ -645,12 +648,16 @@ final class CallSession: NSObject, ObservableObject {
             // Too late for the computer (it stopped waiting or called it off): nothing starts, the
             // join leaves once connected.
             if let companion = self.companion, !companion.media.microphone || !companion.mayStartMedia {
+                self.micWish.set(false)
                 self.microphoneOn = false
+                self.applyMicChannel()
                 return
             }
             // Push-to-talk: closed until Talk is held; the first press publishes the microphone.
             if self.usesPushToTalk {
+                self.micWish.set(false)
                 self.microphoneOn = false
+                self.applyMicChannel()
                 return
             }
             await self.startMicrophone(allowed: await micPermission.value)
@@ -814,7 +821,8 @@ final class CallSession: NSObject, ObservableObject {
             lastError = "Push to talk is on: hold Talk to speak."
             return
         }
-        let enable = !microphoneOn
+        // From the wish, not from LiveKit's state: a second tap while the first switch runs undoes it.
+        let enable = !micWish.wanted
         if enable {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
                 lastError = "Microphone access is off. Turn it on under Settings > Diddy."
@@ -824,45 +832,65 @@ final class CallSession: NSObject, ObservableObject {
         }
         do {
             try await switchMicrophone(enable)
-            microphoneOn = enable
             Sounds.shared.play(enable ? .unmute : .mute)
         } catch { lastError = error.friendlyMessage }
         refreshMembers()
     }
 
-    /// The microphone on or off for the others. While the sound of other apps is shared, only the
-    /// microphone's channel in the mixer: the track has to keep carrying that sound.
-    /// One switch at a time with the app sound's start and stop (audioSwitches); sets
-    /// `microphoneOn` itself, so the next step in line sees what is wanted now.
+    /// The microphone on or off for the others (R1): the wish changes at once, and turning it off
+    /// silences the microphone's channel in the mixer at once, outside the queue, so an older
+    /// unmute that is still waiting for LiveKit cannot make it heard. The queued step then
+    /// applies the wish as it is in its turn and opens the channel only after LiveKit returned.
     private func switchMicrophone(_ enable: Bool) async throws {
+        let token = requestMicrophone(enable)
+        try await confirmMicrophone(token)
+    }
+
+    /// The part that awaits nothing: the wish, and silence at once when it is off.
+    @discardableResult
+    private func requestMicrophone(_ enable: Bool) -> Int {
+        let token = micWish.set(enable)
+        if !enable { applyMicChannel() }
+        return token
+    }
+
+    /// The queued part (audioSwitches, one at a time with the app sound's start and stop).
+    private func confirmMicrophone(_ token: Int) async throws {
         let result: Result<Void, Error> = await audioSwitches.run { [self] () -> Result<Void, Error> in
             do {
-                try await self.switchMicrophoneNow(enable)
+                try await self.followMicWish()
                 return .success(())
             } catch {
                 return .failure(error)
             }
         }
+        if case .failure = result {
+            micWish.failed(token: token, inEffect: microphoneOn)
+            applyMicChannel()
+        }
         try result.get()
     }
 
-    private func switchMicrophoneNow(_ enable: Bool) async throws {
+    /// Brings the track to the wish as it is now. While the sound of other apps is shared the
+    /// track has to keep carrying it: then only the channel follows.
+    private func followMicWish() async throws {
         guard !closed else { throw CancellationError() }
+        let enable = micWish.wanted
         if sharingAppSound {
-            microphoneOn = enable
-            applyMicChannel()
-            return
+            if enable, !liveKitRoom.localParticipant.isMicrophoneEnabled() {
+                _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: true)
+            }
+        } else {
+            _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: enable)
         }
-        _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: enable)
         microphoneOn = enable
-        // A share's app sound that could not switch the track off left the channel silent.
-        if enable, !closed { LiveKit.AudioManager.shared.mixer.micVolume = 1 }
+        // Read after the await: a mute or deafen meanwhile keeps the channel silent.
+        applyMicChannel()
     }
 
-    /// The microphone's channel for what is wanted now (MicChannel); never while hanging up.
+    /// The microphone's channel for the wish now (MicChannel); never while hanging up.
     private func applyMicChannel() {
-        guard let volume = MicChannel.volume(closed: closed, microphoneOn: microphoneOn, trackRunsForAppSound: sharingAppSound)
-        else { return }
+        guard let volume = MicChannel.volume(closed: closed, wanted: micWish.wanted) else { return }
         LiveKit.AudioManager.shared.mixer.micVolume = volume
     }
 
@@ -873,20 +901,22 @@ final class CallSession: NSObject, ObservableObject {
         // button opens it again), it never brings back the state from before.
         if usesPushToTalk {
             deafened.toggle()
+            if deafened { requestMicrophone(false) }
             applyDeafen()
             Sounds.shared.play(deafened ? .deafen : .undeafen)
             handlePushToTalk(pushToTalkGate.setDeafened(deafened), sound: false)
             await followPushToTalk()
             return
         }
-        if !deafened { mutedBeforeDeafen = !microphoneOn }
+        if !deafened { mutedBeforeDeafen = !micWish.wanted }
         deafened.toggle()
+        let enable = !deafened && !mutedBeforeDeafen
+        // The wish and the silence first, before anything else can run.
+        let token = requestMicrophone(enable)
         applyDeafen()
         Sounds.shared.play(deafened ? .deafen : .undeafen)
-        let enable = !deafened && !mutedBeforeDeafen
         do {
-            try await switchMicrophone(enable)
-            microphoneOn = enable
+            try await confirmMicrophone(token)
         } catch { lastError = error.friendlyMessage }
         refreshMembers()
     }
@@ -920,25 +950,27 @@ final class CallSession: NSObject, ObservableObject {
             pushToTalkRelease?.cancel()
             pushToTalkRelease = nil
             if sound { Sounds.shared.play(step == .open ? .pttOn : .pttOff) }
-            Task { await followPushToTalk() }
+            // The wish (and on release the silence) at once; the switch waits its turn.
+            let token = requestMicrophone(step == .open)
+            Task {
+                do { try await confirmMicrophone(token) } catch { lastError = error.friendlyMessage }
+                refreshMembers()
+            }
         }
     }
 
-    /// Brings the microphone to what push-to-talk wants, one switch at a time: a quick press and
-    /// release while the first switch still runs ends closed, not open.
+    /// Brings the microphone to what push-to-talk wants. Every switch waits its turn in
+    /// audioSwitches and applies the wish as it is then, so a quick press and release while the
+    /// first switch still runs ends closed, not open.
     private func followPushToTalk() async {
-        guard !pushToTalkSwitching else { return }
-        pushToTalkSwitching = true
-        defer { pushToTalkSwitching = false }
-        while !closed, usesPushToTalk, microphoneOn != pushToTalkGate.open {
-            let enable = pushToTalkGate.open
-            do {
-                try await switchMicrophone(enable)
-                microphoneOn = enable
-            } catch {
-                lastError = error.friendlyMessage
-                break
-            }
+        guard !closed, usesPushToTalk, micWish.wanted != pushToTalkGate.open else {
+            refreshMembers()
+            return
+        }
+        do {
+            try await switchMicrophone(pushToTalkGate.open)
+        } catch {
+            lastError = error.friendlyMessage
         }
         refreshMembers()
     }
@@ -953,7 +985,7 @@ final class CallSession: NSObject, ObservableObject {
         _ = pushToTalkGate.setDeafened(deafened)
         pushToTalkHeld = false
         // Switched on during the call: closed until Talk is held. Switched off: stays as it is.
-        if usesPushToTalk, microphoneOn { await followPushToTalk() }
+        if usesPushToTalk, micWish.wanted { await followPushToTalk() }
     }
 
     func toggleSpeaker() {
@@ -1340,9 +1372,9 @@ final class CallSession: NSObject, ObservableObject {
 
     private func startAppSoundNow() async {
         guard let receiver = broadcastReceiver, appSoundWanted(receiver), !sharingAppSound, !closed else { return }
-        if !microphoneOn {
-            // Muted: the channel goes silent before the track opens for the app sound.
-            LiveKit.AudioManager.shared.mixer.micVolume = 0
+        if !liveKitRoom.localParticipant.isMicrophoneEnabled() {
+            // The track opens for the app sound: muted, the channel is silent before it does.
+            applyMicChannel()
             do {
                 _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: true)
             } catch {
@@ -1354,7 +1386,7 @@ final class CallSession: NSObject, ObservableObject {
             // The share ended, the setting went off or the call was hung up meanwhile: the track
             // opened for the app sound goes off again.
             guard appSoundWanted(receiver), !closed else {
-                if !microphoneOn { await closeMicrophoneTrackAfterAppSound() } else { applyMicChannel() }
+                if !micWish.wanted { await closeMicrophoneTrackAfterAppSound() } else { applyMicChannel() }
                 return
             }
         }
@@ -1378,7 +1410,7 @@ final class CallSession: NSObject, ObservableObject {
         }
         await audioSwitches.run { [self] () -> Void in
             guard self.stopAppSoundNow(receiver: target) else { return }
-            switch AppSoundEnd.plan(closed: self.closed, microphoneOn: self.microphoneOn) {
+            switch AppSoundEnd.plan(closed: self.closed, microphoneOn: self.micWish.wanted) {
             case .silence:
                 // Hanging up: beginClosing silenced the channel and releaseMedia brings it back once
                 // LiveKit is left; touching it here could undo that for the next call.
@@ -1408,11 +1440,13 @@ final class CallSession: NSObject, ObservableObject {
         LiveKit.AudioManager.shared.mixer.micVolume = 0
         do {
             _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: false)
-            if !closed { LiveKit.AudioManager.shared.mixer.micVolume = AppSoundEnd.volumeAfterTrackOff(succeeded: true) }
+            microphoneOn = false
         } catch {
-            LiveKit.AudioManager.shared.mixer.micVolume = AppSoundEnd.volumeAfterTrackOff(succeeded: false)
             DiagLog.shared.write("call: microphone track not switched off after the app sound: \(error.friendlyMessage)")
         }
+        // The wish now: still muted keeps it silent (also over a track that did not go off); an
+        // unmute meanwhile is in line after this step and opens the track again.
+        applyMicChannel()
     }
 
     /// Ends the whole-screen share: from the sharing menu, from the extension (Control Center's
@@ -1579,7 +1613,7 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The computer switched the microphone or camera (its buttons work the phone now).
     func applyCompanionControl(_ control: CompanionProtocol.Control) async {
-        if let wanted = control.microphone, wanted != microphoneOn { await toggleMicrophone() }
+        if let wanted = control.microphone, wanted != micWish.wanted { await toggleMicrophone() }
         if let wanted = control.camera, wanted != cameraOn { await toggleCamera() }
     }
 
@@ -1691,17 +1725,28 @@ final class CallSession: NSObject, ObservableObject {
     }
 
     /// Without microphone access you still join and listen, as on Discord.
+    /// The join's microphone start goes through the same wish and queue as every switch (R1): a
+    /// mute or deafen tapped while the call connects wins.
     private func startMicrophone(allowed: Bool) async {
         guard !closed else { return }
         guard allowed else {
+            micWish.set(false)
             microphoneOn = false
+            applyMicChannel()
             lastError = "Microphone access is off. You can listen, and turn it on under Settings > Diddy."
             return
         }
+        let token = micWish.generation
         do {
-            _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: true)
+            try await confirmMicrophone(token)
         } catch {
-            microphoneOn = false
+            guard !closed else { return }
+            // Nothing newer wished: the microphone counts as off (it was never on).
+            if micWish.generation == token {
+                micWish.set(false)
+                microphoneOn = false
+                applyMicChannel()
+            }
             lastError = "The microphone could not be started: \(error.friendlyMessage)"
         }
     }
