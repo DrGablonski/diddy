@@ -380,7 +380,7 @@ test('an input that ends while the mix is built is recovered, not published live
   assert.equal(call.published.readyState, 'live');
 });
 
-test('an input that ends while the mix is built and cannot be reopened ends the mixed track (S7)', async () => {
+test('an input that ends while the mix is built and cannot be reopened fails the start (S7, Q5)', async () => {
   let env;
   env = setup({
     native: true,
@@ -390,9 +390,15 @@ test('an input that ends while the mix is built and cannot be reopened ends the 
       return { connect() {}, disconnect() {} };
     },
   });
-  const call = await joinCall(env);
-  await flush();
-  assert.equal(call.published.readyState, 'ended', 'LiveKit re-acquires it (at once, or at unmute)');
+  const started = Date.now();
+  // not an audio track that ended before LiveKit listened: the start fails, LiveKit reopens
+  await assert.rejects(
+    env.win.navigator.mediaDevices.getUserMedia({ audio: true }),
+    (e) => e.name === 'NotReadableError'
+  );
+  assert.ok(Date.now() - started < 2000, 'without waiting for the full setup wait');
+  assert.equal(env.sb.soundboard.hasMix(), false);
+  assert.ok(env.diag.some((l) => /could not be opened again/.test(l)));
 });
 
 test('an old recovery that fails first does not end the mix a newer switch is still opening (R4)', async () => {
@@ -515,4 +521,95 @@ test('an input that ends during setup and comes back in time is handed out live 
   assert.equal(env.nativeOpened.length, 2);
   assert.equal(env.sources[env.sources.length - 1].track, env.nativeOpened[1]);
   assert.equal(published.readyState, 'live');
+});
+
+test('camera and microphone together: a failed microphone setup hands over the camera alone (Q3)', async () => {
+  let env;
+  let mic;
+  const camera = new FakeTrack('camera', 'video');
+  env = setup({
+    suppressor: async () => {
+      mic.unplug(); // the microphone goes away while RNNoise loads
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  env.sb.soundboard.setupRecoveryWaitMs = 30;
+  env.plugged.delete('usb');
+  // the call asks for both at once; the reopen of the microphone then hangs
+  env.gumHooks.push(() => {
+    mic = new FakeTrack('builtin');
+    return new FakeStream([mic, camera]);
+  });
+  env.gumHooks.push(() => new Promise(() => {}));
+  const stream = await env.win.navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+  assert.deepEqual(stream.getTracks().map((t) => t.kind), ['video'], 'the camera goes on alone');
+  assert.equal(stream.getVideoTracks()[0], camera);
+  assert.equal(camera.readyState, 'live');
+  assert.equal(mic.readyState, 'ended');
+  assert.equal(env.sb.soundboard.hasMix(), false, 'no silent mix is left running');
+});
+
+test('a failed microphone setup without a live camera stops every track and fails (Q3)', async () => {
+  let env;
+  let mic;
+  const camera = new FakeTrack('camera', 'video');
+  env = setup({
+    suppressor: async () => {
+      mic.unplug();
+      camera.stop(); // the camera went away as well
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  env.sb.soundboard.setupRecoveryWaitMs = 30;
+  env.plugged.delete('usb');
+  env.gumHooks.push(() => {
+    mic = new FakeTrack('builtin');
+    return new FakeStream([mic, camera]);
+  });
+  env.gumHooks.push(() => new Promise(() => {}));
+  await assert.rejects(
+    env.win.navigator.mediaDevices.getUserMedia({ audio: true, video: true }),
+    (e) => e.name === 'NotReadableError'
+  );
+  assert.equal(mic.readyState, 'ended');
+  assert.equal(camera.readyState, 'ended');
+});
+
+test('an older manual switch that fails does not end the mix a newer switch is opening (Q4)', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  let rejectFirst;
+  let resolveSecond;
+  // the recovery after the unplug hangs; the two switches you pick wait for the system too
+  env.gumHooks.push(() => new Promise(() => {}));
+  env.gumHooks.push(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+      })
+  );
+  env.gumHooks.push(
+    () =>
+      new Promise((resolve) => {
+        resolveSecond = resolve;
+      })
+  );
+  env.plugged.delete('usb');
+  env.opened[0].unplug();
+  await flush();
+  const first = env.sb.switchLiveMicrophone().catch(() => false);
+  await flush();
+  const second = env.sb.switchLiveMicrophone();
+  await flush();
+  assert.ok(rejectFirst && resolveSecond, 'both switches wait for getUserMedia');
+  rejectFirst(new Error('NotReadableError')); // the older switch fails first
+  assert.equal(await first, false);
+  await flush();
+  assert.equal(call.published.readyState, 'live', 'the newer switch still decides');
+  const fresh = new env.FakeTrack('builtin');
+  resolveSecond(new env.FakeStream([fresh]));
+  assert.equal(await second, true);
+  assert.equal(fresh.readyState, 'live', 'the new microphone is not dropped');
+  assert.equal(env.sources[env.sources.length - 1].track, fresh);
+  assert.equal(call.published.readyState, 'live');
 });

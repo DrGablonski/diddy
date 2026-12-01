@@ -68,6 +68,9 @@ export class CallControl extends EventEmitter implements CallControlState {
    */
   private requestIsAutomatic = false;
 
+  /** The camera state Diddy last asked the call page for (undefined: never asked). */
+  private requestedVideo: boolean | undefined;
+
   /** Audio elements that re-mute themselves while deafened when the call unmutes them (#225). */
   private guardedAudio = new WeakSet<HTMLMediaElement>();
 
@@ -170,6 +173,11 @@ export class CallControl extends EventEmitter implements CallControlState {
     return this.state.video;
   }
 
+  /** The camera state asked for last, else the reported one (a request may still be on its way). */
+  private get wantedVideo(): boolean {
+    return this.requestedVideo ?? this.state.video;
+  }
+
   public get sound(): boolean {
     return this.state.sound;
   }
@@ -258,12 +266,17 @@ export class CallControl extends EventEmitter implements CallControlState {
    */
   private async setMediaState(
     state: ElementMediaStatePayload,
-    automatic = false
+    kind: 'user' | 'automatic' | 'camera' = 'user'
   ): Promise<boolean> {
     this.requestedMicrophone = state.audio_enabled;
-    this.requestIsAutomatic = automatic;
-    if (!automatic) this.userMicrophone = state.audio_enabled;
-    this.mediaRequests += 1;
+    this.requestedVideo = state.video_enabled;
+    // A camera change only carries the microphone along as it is asked for now: it is neither
+    // your microphone wish nor a microphone switch that would stop a running restart (Q2).
+    if (kind !== 'camera') {
+      this.requestIsAutomatic = kind === 'automatic';
+      if (kind === 'user') this.userMicrophone = state.audio_enabled;
+      this.mediaRequests += 1;
+    }
     try {
       await this.call.transport.send(ElementWidgetActions.DeviceMute, state);
     } catch (e) {
@@ -433,7 +446,10 @@ export class CallControl extends EventEmitter implements CallControlState {
       });
     const withTimeout = (promise: Promise<unknown>) => Promise.race([promise, wait(2000)]);
     try {
-      const off = this.setMediaState({ audio_enabled: false, video_enabled: this.video }, true);
+      const off = this.setMediaState(
+        { audio_enabled: false, video_enabled: this.wantedVideo },
+        'automatic'
+      );
       const ticket = this.mediaRequests;
       await withTimeout(off);
       await wait(250);
@@ -450,7 +466,7 @@ export class CallControl extends EventEmitter implements CallControlState {
       }
       // automatic: its echo must never count as your own unmute (it would lift a full mute)
       await withTimeout(
-        this.setMediaState({ audio_enabled: true, video_enabled: this.video }, true)
+        this.setMediaState({ audio_enabled: true, video_enabled: this.wantedVideo }, 'automatic')
       );
     } finally {
       this.restarting = false;
@@ -472,7 +488,7 @@ export class CallControl extends EventEmitter implements CallControlState {
       }
       this.setMediaState(
         { audio_enabled: false, video_enabled: data.video_enabled ?? this.video },
-        true
+        'automatic'
       );
       return;
     }
@@ -519,7 +535,7 @@ export class CallControl extends EventEmitter implements CallControlState {
     if (!silent) playCallSound(this.microphone ? 'mute' : 'unmute');
     const payload: ElementMediaStatePayload = {
       audio_enabled: !this.microphone,
-      video_enabled: this.video,
+      video_enabled: this.wantedVideo,
     };
     return this.setMediaState(payload);
   }
@@ -529,16 +545,18 @@ export class CallControl extends EventEmitter implements CallControlState {
    * still on its way cannot be undone by the next one (push-to-talk, PushToTalkSync.tsx).
    */
   public setMicrophone(enabled: boolean): Promise<boolean> {
-    return this.setMediaState({ audio_enabled: enabled, video_enabled: this.video });
+    return this.setMediaState({ audio_enabled: enabled, video_enabled: this.wantedVideo });
   }
 
   public toggleVideo() {
     playCallSound(this.video ? 'cameraOff' : 'cameraOn');
+    // The microphone as it is asked for now (a restart's temporary off included), not as the
+    // page last confirmed it, and not as a new wish of yours (Q2).
     const payload: ElementMediaStatePayload = {
-      audio_enabled: this.microphone,
+      audio_enabled: this.requestedMicrophone ?? this.microphone,
       video_enabled: !this.video,
     };
-    return this.setMediaState(payload);
+    return this.setMediaState(payload, 'camera');
   }
 
   public toggleSound(silent = false) {

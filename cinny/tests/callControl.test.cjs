@@ -536,3 +536,21 @@ test('deafen after the restart off-echo: undeafen brings the microphone back (R1
   assert.equal(control.sound, true);
   assert.equal(sent[sent.length - 1].audio_enabled, true, 'the microphone you had on is back');
 });
+
+test('turning the camera on during a microphone restart neither mutes you nor stops the restart (Q2)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (audio, video) =>
+    control.onMediaState({ detail: { data: { audio_enabled: audio, video_enabled: video } } });
+  const restart = control.restartMicrophone();
+  await until(() => sent.length === 1);
+  echo(false, false); // the page confirms the restart's temporary off
+  control.toggleVideo(); // camera on while the restart waits
+  assert.deepEqual(sent[1], { audio_enabled: false, video_enabled: true }, 'the mic as asked for now');
+  assert.equal(control.wantedMicrophone, true, 'the camera does not change your microphone wish');
+  await restart;
+  await wait(10);
+  // the restart switches the microphone on again and keeps the camera you asked for
+  assert.deepEqual(sent[sent.length - 1], { audio_enabled: true, video_enabled: true });
+});

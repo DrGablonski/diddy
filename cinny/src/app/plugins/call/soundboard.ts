@@ -562,9 +562,15 @@ class Soundboard {
     return mix?.getMic().readyState === 'ended';
   }
 
-  /** Ends every mix whose microphone ended, so the call re-acquires its microphone (micSwitch.ts). */
-  public failEndedMixes(): void {
-    Array.from(this.mixes)
+  /**
+   * Ends the mixes of this switch whose microphone ended, so the call re-acquires its microphone
+   * (micSwitch.ts). Only while the switch is still the newest one: a newer switch decides about
+   * the mixes, and ending them now would make it drop its new microphone (Q4).
+   */
+  public failEndedMixes(ticket: MicSwitchTicket<MicMix> | undefined): void {
+    if (!ticket) return;
+    this.micSwitches
+      .targets(ticket, this.mixes)
       .filter((mix) => mix.getMic().readyState === 'ended')
       .forEach((mix) => mix.fail());
   }
@@ -802,20 +808,29 @@ class Soundboard {
     // again instead of publishing a live, silent track (R5).
     if (endedWhileBuilding || mic.readyState === 'ended') {
       const recovery = onMicEnded();
+      let finished = true;
       if (recovery) {
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const finished = await Promise.race([
+        finished = await Promise.race([
           recovery.then(() => true),
           new Promise<boolean>((resolve) => {
             timer = setTimeout(() => resolve(false), this.setupRecoveryWaitMs);
           }),
         ]);
         clearTimeout(timer);
-        if (!finished) {
-          diag('mic mixer: the microphone ended during setup and did not come back in time');
-          mixed.stop();
-          throw new MicSetupError('the microphone ended while the call mixer was set up');
-        }
+      }
+      // The reopen may also have failed before the wait was over: then the mixed track ended
+      // already, and its "ended" fired before anybody listened. Hand out only a live mix over a
+      // live input, else fail the start so the call opens the microphone again (Q5).
+      const live = !stopped && currentMic.readyState !== 'ended' && mixed.readyState !== 'ended';
+      if (!finished || !live) {
+        diag(
+          `mic mixer: the microphone ended during setup and ${
+            finished ? 'could not be opened again' : 'did not come back in time'
+          }`
+        );
+        if (!stopped) mixed.stop();
+        throw new MicSetupError('the microphone ended while the call mixer was set up');
       }
     }
 
@@ -826,6 +841,23 @@ class Soundboard {
 }
 
 export const soundboard = new Soundboard();
+
+/**
+ * The microphone of a getUserMedia() answer failed while its mix was set up (MicSetupError). The
+ * camera opened with it must not depend on that (Q3): its live video tracks go to the call alone,
+ * and the call opens the microphone again by itself. Without video the start fails. Every track
+ * that is not handed over is stopped, so no camera keeps running unseen.
+ */
+export const withoutFailedMic = (stream: MediaStream, error: MicSetupError): MediaStream => {
+  stream.getAudioTracks().forEach((track) => track.stop());
+  const video = stream.getVideoTracks().filter((track) => track.readyState !== 'ended');
+  if (video.length === 0) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw error;
+  }
+  diag('getUserMedia: the microphone failed during setup; handing over the camera alone');
+  return new MediaStream(video);
+};
 
 /** The preferred microphone, but only while that device is still plugged in. */
 const getPreferredInputId = async (devices: MediaDevices): Promise<string | undefined> => {
@@ -870,9 +902,13 @@ export const installSoundboard = (win: Window | null | undefined) => {
    * (or a newer switch starts) while we wait for a device, the new microphone is dropped instead
    * of replacing another call's microphone.
    */
-  const switchMic = async (endedMix?: MicMix): Promise<boolean> => {
+  const switchMic = async (
+    endedMix?: MicMix,
+    started?: (ticket: MicSwitchTicket<MicMix>) => void
+  ): Promise<boolean> => {
     if (!soundboard.hasMix()) return false;
     const ticket = soundboard.beginMicSwitch(endedMix);
+    started?.(ticket);
     // a dead microphone cannot be reconfigured and is never "already the wanted one"
     const reopen = endedMix !== undefined || soundboard.isMicEnded(ticket);
     const what = endedMix ? 'reopening the ended microphone' : 'live microphone switch';
@@ -939,14 +975,21 @@ export const installSoundboard = (win: Window | null | undefined) => {
     return true;
   };
   liveSwitch = async () => {
+    // bound to this switch's ticket: an older switch that fails never ends what a newer one runs
+    let ticket: MicSwitchTicket<MicMix> | undefined;
     try {
-      if (await switchMic()) return true;
+      if (
+        await switchMic(undefined, (t) => {
+          ticket = t;
+        })
+      )
+        return true;
     } catch (e) {
-      soundboard.failEndedMixes();
+      soundboard.failEndedMixes(ticket);
       throw e;
     }
     // a switch that found the microphone already ended must not leave a silent mix behind
-    soundboard.failEndedMixes();
+    soundboard.failEndedMixes(ticket);
     return false;
   };
   soundboard.setMicReopener((mix) => switchMic(mix));
@@ -1001,8 +1044,8 @@ export const installSoundboard = (win: Window | null | undefined) => {
         try {
           return await soundboard.mixInto(nativeStream, usedAudio);
         } catch (e) {
-          // the plain microphone ended as well: let the call open it again
-          if (e instanceof MicSetupError) throw e;
+          // the plain microphone ended as well: the camera goes on alone, the call reopens the mic
+          if (e instanceof MicSetupError) return withoutFailedMic(nativeStream, e);
           // eslint-disable-next-line no-console
           console.warn('[soundboard] using the plain microphone:', e);
           return nativeStream;
@@ -1048,8 +1091,8 @@ export const installSoundboard = (win: Window | null | undefined) => {
     try {
       return await soundboard.mixInto(stream, usedAudio);
     } catch (e) {
-      // the plain microphone ended as well: let the call open it again
-      if (e instanceof MicSetupError) throw e;
+      // the plain microphone ended as well: the camera goes on alone, the call reopens the mic
+      if (e instanceof MicSetupError) return withoutFailedMic(stream, e);
       // Never break the call over the soundboard: fall back to the plain microphone.
       // eslint-disable-next-line no-console
       console.warn('[soundboard] using the plain microphone:', e);
