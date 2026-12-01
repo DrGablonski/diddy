@@ -17,6 +17,10 @@ final class IncomingCall: Identifiable {
     private var items: [TimelineItem] = []
     /// When the call membership made this device ring (ms since 1970), see RingLogic.
     private let ringStartedMs = UInt64(Date().timeIntervalSince1970 * 1000)
+    /// The callers' memberships that ring now, by user id (RingLogic.Generation); a notification
+    /// counts for this call only when it refers to one of them.
+    private var generations: [String: RingLogic.Generation] = [:]
+    private var rereading = false
 
     init(account: MatrixAccount, roomId: String, callerId: String) {
         self.account = account
@@ -30,11 +34,42 @@ final class IncomingCall: Identifiable {
     /// Room state says someone is in a call; the notification beside it, read from the timeline,
     /// says which event to decline and whether another of your devices already did.
     func watchTimeline() async {
-        guard let room = account.room(roomId), let timeline = try? await room.timeline() else { return }
+        guard let room = account.room(roomId) else { return }
+        await readGenerations(room)
+        guard let timeline = try? await room.timeline() else { return }
         self.timeline = timeline
         listener = await timeline.addListener(listener: TimelineUpdates { [weak self] diffs in
             Task { @MainActor in self?.apply(diffs) }
         })
+    }
+
+    /// Reads the live call memberships of the room: which membership events ring now, per caller.
+    private func readGenerations(_ room: MatrixRustSDK.Room) async {
+        guard let events = try? await room.stateEvents(eventType: .callMember) else { return }
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        var result: [String: RingLogic.Generation] = [:]
+        for event in events {
+            guard let member = CallKeyLogic.member(of: CallMemberEvent(sender: event.sender, stateKey: event.stateKey,
+                                                                        contentJson: event.contentJson, timestamp: event.timestamp),
+                                                   now: now) else { continue }
+            var generation = result[member.device.userId] ?? RingLogic.Generation(eventIds: [], createdMs: nil)
+            if let eventId = event.eventId { generation.eventIds.insert(eventId) }
+            generation.createdMs = max(generation.createdMs ?? 0, member.createdTs)
+            result[member.device.userId] = generation
+        }
+        generations = result
+    }
+
+    /// A notification from a caller whose membership was not there yet when ringing started: read
+    /// the memberships once more, then look at the timeline again.
+    private func rereadGenerations() {
+        guard !rereading, let room = account.room(roomId) else { return }
+        rereading = true
+        Task { [weak self] in
+            await self?.readGenerations(room)
+            guard let self, self.listener != nil else { return }
+            self.apply([])
+        }
     }
 
     func stopWatching() {
@@ -51,9 +86,15 @@ final class IncomingCall: Identifiable {
             guard let event = item.asEvent(), !event.isOwn,
                   case .rtcNotification(_, let declinedBy, _, _, _) = event.content,
                   case .eventId(let eventId) = event.eventOrTransactionId else { continue }
-            // an earlier call's notification (the new one may still be decrypting) ends nothing
+            let generation = generations[event.sender]
+            if generation == nil, callers.contains(event.sender) { rereadGenerations() }
+            // an earlier call's notification (the new one may still be decrypting, or the same
+            // person called again soon after you declined) ends nothing: it must refer to the
+            // membership that rings now
+            let reference = RingLogic.reference(originalJson: event.lazyProvider.debugInfo().originalJson)
             switch RingLogic.judge(sentMs: UInt64(event.timestamp), sender: event.sender, declinedBy: declinedBy,
-                                   ownUserId: account.userId, callers: Array(callers), ringStartedMs: ringStartedMs) {
+                                   ownUserId: account.userId, callers: Array(callers), ringStartedMs: ringStartedMs,
+                                   reference: reference, generation: generation) {
             case .ignore:
                 continue
             case .declined:

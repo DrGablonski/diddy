@@ -79,5 +79,22 @@ check(!watch.observe(present: false, at: 609), "within the grace")
 check(watch.observe(present: false, at: 610), "gone for the grace: leave")
 check(C.ComputerWatch.graceSeconds < 30, "a crashed computer is noticed faster than before")
 
+// S4: an expired request must not start camera or microphone, also when "Join" came in time
+do {
+    let request = C.Request(id: "r", roomId: "!a:hs", roomName: "", deviceId: "DESK",
+                            media: C.Media(camera: true, microphone: true, screen: false), sentAtMs: 1_000_000)
+    let deadline = C.deadline(request, receivedAt: 1_100)
+    check(deadline == 1_000 + C.answerSeconds + C.clockSlackSeconds, "sent_at decides when it is earlier: \(deadline)")
+    check(C.deadline(C.Request(id: "r", roomId: "!a:hs", roomName: "", deviceId: "D", media: request.media), receivedAt: 50) == 50 + C.answerSeconds,
+          "without sent_at: from the arrival")
+    check(C.mayStartMedia(deadline: deadline, cancelled: false, now: 1_100), "in time: media starts")
+    check(!C.mayStartMedia(deadline: deadline, cancelled: false, now: deadline), "the last call's teardown outlasted the deadline: nothing starts")
+    check(!C.mayStartMedia(deadline: deadline, cancelled: true, now: 1_100), "the computer called it off: nothing starts")
+    let end = C.Control(requestId: "r", microphone: nil, camera: nil, end: true)
+    check(C.endsRequest(end, requestId: "r"), "the computer's end for this request")
+    check(!C.endsRequest(end, requestId: "other"), "another request's end changes nothing")
+    check(!C.endsRequest(C.Control(requestId: "r", microphone: false, camera: nil, end: false), requestId: "r"), "a mute is no end")
+}
+
 if failures > 0 { print("\(failures) companion check(s) failed"); exit(1) }
 print("companion checks passed")

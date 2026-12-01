@@ -64,3 +64,91 @@ enum CallConnectRule {
     /// one and not closed.
     static func announcesJoin(isCurrent: Bool, closed: Bool) -> Bool { isCurrent && !closed }
 }
+
+/// Runs async operations one after another, in the order they came. Used for the call
+/// membership writes of one device in one room (`MembershipWrites`) and for the microphone and
+/// the shared app sound, whose steps each await LiveKit or the homeserver: without the queue an
+/// older step that returns late undoes a newer one (a muted microphone heard again, an old empty
+/// membership deleting a new join). An operation must never wait for one queued after it.
+@MainActor
+final class SerialTaskQueue {
+    private var tail: Task<Void, Never>?
+
+    init() {}
+
+    /// Runs `operation` once everything queued before it has finished, and returns its result.
+    func run<T>(_ operation: @escaping @MainActor () async -> T) async -> T {
+        let previous = tail
+        let task = Task { @MainActor () -> T in
+            await previous?.value
+            return await operation()
+        }
+        tail = Task { @MainActor in _ = await task.value }
+        return await task.value
+    }
+
+    /// Waits for everything queued so far.
+    func drain() async {
+        await tail?.value
+    }
+}
+
+/// The membership writes (`org.matrix.msc3401.call.member`) of one account, room and state key,
+/// across calls: the first write, the 3-hourly refresh, the fresh membership of the key
+/// recovery and the empty one of hanging up go out strictly in order. So a write of a call that
+/// ended can never land after the first write of the next call in the same room.
+@MainActor
+enum MembershipWrites {
+    private static var queues: [String: SerialTaskQueue] = [:]
+
+    static func key(accountId: String, roomId: String, stateKey: String) -> String {
+        "\(accountId)\n\(roomId)\n\(stateKey)"
+    }
+
+    static func queue(accountId: String, roomId: String, stateKey: String) -> SerialTaskQueue {
+        let key = key(accountId: accountId, roomId: roomId, stateKey: stateKey)
+        if let queue = queues[key] { return queue }
+        let queue = SerialTaskQueue()
+        queues[key] = queue
+        return queue
+    }
+}
+
+/// When a call's membership is taken back: once, after the media stopped and after every write
+/// that was started, and only if a write was started at all (it may have arrived even when it
+/// failed, e.g. a timeout).
+struct MembershipRetraction {
+    private(set) var written = false
+    private(set) var retracted = false
+
+    /// A write goes out now.
+    mutating func willWrite() { written = true }
+
+    /// True exactly once, when the empty membership is due.
+    mutating func takeRetraction() -> Bool {
+        guard written, !retracted else { return false }
+        retracted = true
+        return true
+    }
+}
+
+/// The microphone's own channel in LiveKit's mixer while the sound of other apps is shared in
+/// the microphone track. Read again after every await: what is wanted may have changed meanwhile.
+enum MicChannel {
+    /// nil: hanging up, the teardown owns the channel. Muted with the track running for app
+    /// sound: silent. Otherwise up.
+    static func volume(closed: Bool, microphoneOn: Bool, trackRunsForAppSound: Bool) -> Float? {
+        if closed { return nil }
+        if microphoneOn { return 1 }
+        return trackRunsForAppSound ? 0 : 1
+    }
+}
+
+/// The screen may go out: secrets (the recovery key) stay hidden. Raised before the capture
+/// starts (LiveKit starts it inside `setScreenShare` before the publish returns) and kept until
+/// the share stopped for sure or failed to start.
+enum ScreenShield {
+    static func raised(sharing: Bool, starting: Bool, stopping: Bool, broadcast: Bool) -> Bool {
+        sharing || starting || stopping || broadcast
+    }
+}

@@ -231,7 +231,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         if (encrypted) refreshKeys()
         // Read now, not at join time: the permission may have been granted meanwhile. As the
         // computer's camera only, the microphone stays off.
-        if (companion?.media?.microphone == false) microphoneOn = false
+        // Too late for the computer (it stopped waiting or called it off): nothing starts.
+        val role = companion
+        if (role?.media?.microphone == false || (role != null && !CompanionService.mayStartMedia(role))) microphoneOn = false
         else startMicrophone(CallManager.microphoneAllowed)
         ensureOpen()
         connected = true
@@ -604,6 +606,12 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         val role = companion ?: return
         DiagLog.write("companion: joined for another own device")
         runCatching { liveKitRoom.localParticipant.updateAttributes(mapOf(CompanionProtocol.ATTRIBUTE to role.deviceId)) }
+        // Right before the camera: the computer may have stopped waiting or called it off.
+        if (!CompanionService.mayStartMedia(role)) {
+            DiagLog.write("companion: the computer stopped waiting, nothing started")
+            companionComputerGone()
+            return
+        }
         applyVolumes()
         if (role.media.camera && !cameraOn) toggleCamera(CallManager.cameraAllowed)
         companionSent = CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing)

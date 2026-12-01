@@ -173,6 +173,16 @@ enum CallKeyLogic {
         return result
     }
 
+    /// The devices the SDK could not send to (`SendToDeviceOutcome.failures`, user id -> device
+    /// ids): unknown to it, or encrypting for them failed. The send itself did not throw.
+    static func failedDevices(_ failures: [String: [String]]) -> Set<CallDevice> {
+        var result = Set<CallDevice>()
+        for (userId, deviceIds) in failures {
+            for deviceId in deviceIds { result.insert(CallDevice(userId: userId, deviceId: deviceId)) }
+        }
+        return result
+    }
+
     /// The member devices behind LiveKit identities of the legacy kind (to send our key to them again).
     static func devices(for identities: [String], in members: [CallDevice]) -> [CallDevice] {
         let wanted = Set(identities)
@@ -252,6 +262,11 @@ struct ReceivedKeyStore {
         let index: Int32
         let key: Data
         var installedFor: Set<String> = []
+        /// Arrival order, to tell keys of an earlier membership of the device from newer ones.
+        var seq = 0
+        /// Sent for an earlier membership of its device (it left, or left and joined again): it
+        /// no longer counts as "their key arrived", or a lost new key would never be noticed.
+        var stale = false
     }
 
     struct Install: Equatable {
@@ -264,20 +279,45 @@ struct ReceivedKeyStore {
 
     let limit: Int
     private(set) var entries: [Entry] = []
+    private var nextSeq = 1
+    /// Per legacy member device seen in the call: the `created_ts` of its membership when it was
+    /// last looked at (nil: it was not in the call then), and the newest key that had arrived by
+    /// then (`seq`). Those keys belong to that membership, or to an earlier one.
+    private var generations: [CallDevice: (createdTs: UInt64?, seq: Int)] = [:]
 
     init(limit: Int = ReceivedKeyStore.defaultLimit) { self.limit = limit }
 
     /// A key arrived: replaces the one of the same device and slot, the oldest goes beyond `limit`.
     mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data) {
         entries.removeAll { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }
-        entries.append(Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key))
+        entries.append(Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key, seq: nextSeq))
+        nextSeq += 1
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
+    }
+
+    /// The legacy call memberships of the room as read now (device -> `created_ts`). When a
+    /// device's membership changed since the last look (it left, or left and joined again with
+    /// another `created_ts`), the keys that had arrived by that last look become stale: they
+    /// belong to the old membership. Keys that came after it may already be the new one's and stay.
+    mutating func observe(members: [CallDevice: UInt64]) {
+        let newest = nextSeq - 1
+        for device in Set(generations.keys).union(members.keys) {
+            let now = members[device]
+            if let seen = generations[device], seen.createdTs != now {
+                for position in entries.indices
+                    where entries[position].userId == device.userId && entries[position].deviceId == device.deviceId
+                    && entries[position].seq <= seen.seq {
+                    entries[position].stale = true
+                }
+            }
+            generations[device] = (now, newest)
+        }
     }
 
     /// The keys to set now (each identity once per key, oldest key first), marked as set.
     mutating func installs(legacyMembers: Set<CallDevice>, liveKit: Set<String>) -> [Install] {
         var result: [Install] = []
-        for position in entries.indices {
+        for position in entries.indices where !entries[position].stale {
             let entry = entries[position]
             let device = CallDevice(userId: entry.userId, deviceId: entry.deviceId)
             let identities = CallKeyLogic.keyIdentities(
@@ -292,8 +332,10 @@ struct ReceivedKeyStore {
         return result
     }
 
-    /// Every identity a key has been set for.
-    var keysFrom: Set<String> { entries.reduce(into: Set<String>()) { $0.formUnion($1.installedFor) } }
+    /// Every identity a key of its current membership has been set for.
+    var keysFrom: Set<String> {
+        entries.reduce(into: Set<String>()) { if !$1.stale { $0.formUnion($1.installedFor) } }
+    }
 
     /// Devices behind hashed identities that are in LiveKit now. Their membership (the newer kind)
     /// is not readable here, but the key they sent and the identity the voice server gave them
@@ -348,6 +390,12 @@ struct MissingKeyWatch {
         reported = reported.subtracting(keysFrom).intersection(remote)
         return (missing, waiting, arrived)
     }
+
+    /// Identities whose key is missing, but not yet for `delay`, with when they will be: the call
+    /// looks again then, also when nothing else happens in the call (no 30 s wait).
+    func pendingChecks(now: TimeInterval) -> [String: TimeInterval] {
+        since.compactMapValues { start in start + delay > now ? start + delay : nil }
+    }
 }
 
 /// What can be done about a key that does not arrive. Element Call cannot be asked for a key:
@@ -378,5 +426,49 @@ struct KeyRecovery {
         announces += 1
         last = now
         return true
+    }
+}
+
+/// Media keys that did not reach a device (the send threw, or the SDK listed the device under
+/// `SendToDeviceOutcome.failures`), kept with the key and slot that was meant for it, so the retry
+/// sends exactly that key. The normal distribution would skip a device that is already marked as
+/// served (the key recovery's resend goes to such devices).
+struct KeyResendQueue {
+    struct Pending: Hashable {
+        let key: Data
+        let index: Int32
+    }
+
+    struct Batch: Equatable {
+        let key: Data
+        let index: Int32
+        let devices: [CallDevice]
+    }
+
+    private(set) var pending: [CallDevice: Pending] = [:]
+
+    var isEmpty: Bool { pending.isEmpty }
+
+    /// Not delivered: try again with this key (a newer key for the device replaces an older one).
+    mutating func failed(_ devices: Set<CallDevice>, key: Data, index: Int32) {
+        for device in devices { pending[device] = Pending(key: key, index: index) }
+    }
+
+    /// Delivered: nothing to retry for these with this key.
+    mutating func served(_ devices: Set<CallDevice>, key: Data) {
+        for device in devices where pending[device]?.key == key { pending[device] = nil }
+    }
+
+    /// Takes what to send again now, one batch per key: only devices still in the call, only keys
+    /// still in use (`validKeys`: the current key, and one being rolled out). The rest is dropped:
+    /// a device that left needs nothing, and a newer key goes to everyone with its rollout.
+    mutating func take(members: Set<CallDevice>, validKeys: [Data]) -> [Batch] {
+        var groups: [Pending: [CallDevice]] = [:]
+        for (device, item) in pending where members.contains(device) && validKeys.contains(item.key) {
+            groups[item, default: []].append(device)
+        }
+        pending = [:]
+        return groups.map { Batch(key: $0.key.key, index: $0.key.index, devices: $0.value.sorted()) }
+            .sorted { $0.index < $1.index }
     }
 }

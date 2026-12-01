@@ -20,6 +20,7 @@ import {
   CompanionDevice,
   CompanionMedia,
   CompanionSnapshot,
+  companionAnswerNeedsEnd,
   companionLost,
   IDLE,
   makeCompanionControl,
@@ -246,6 +247,19 @@ export const receiveCompanionMessage = (
   if (!state) return;
   const before = snapshot;
   set(applyCompanionState(snapshot, state));
+  if (companionAnswerNeedsEnd(snapshot, state)) {
+    // A late or unknown "joined": this computer no longer waits for that phone. Tell it to leave
+    // (phones that do not know this answer still leave on their own when this computer is not there).
+    diag('companion: a phone joined for a request this computer no longer waits for, ending it');
+    sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: state.deviceId }],
+      makeCompanionControl(state.requestId, { end: true })
+    ).catch((e) =>
+      diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`)
+    );
+  }
   if (
     snapshot.phase === 'connected' &&
     snapshot.requestId === state.requestId &&

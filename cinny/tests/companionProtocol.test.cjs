@@ -111,3 +111,28 @@ test('the phones to pick from: own other devices with keys, newest first', () =>
   // a phone that is gone: ask all again
   assert.deepEqual(plain(mod.companionRecipients(found, 'GONE')), ['IPHONE', 'PIXEL', 'NONAME']);
 });
+
+test('a phone that joins too late, for an unknown request or as a second phone is told to leave', () => {
+  const joinedState = (requestId, deviceId) => ({
+    requestId, deviceId, joined: true, background: false, beats: true, media: { camera: true, microphone: true, screen: false },
+  });
+  // in time: connected, nothing to end
+  const answer = joinedState('r1', 'PHONE');
+  const connected = mod.applyCompanionState(waiting, answer);
+  assert.equal(mod.companionAnswerNeedsEnd(connected, answer), false);
+  // its heartbeat later: still fine
+  assert.equal(mod.companionAnswerNeedsEnd(mod.applyCompanionState(connected, answer), answer), false);
+  // the computer stopped waiting (timeout): the late "joined" gets an end
+  const timedOut = { ...waiting, phase: 'timeout' };
+  assert.equal(mod.applyCompanionState(timedOut, answer), timedOut, 'the late answer changes nothing');
+  assert.equal(mod.companionAnswerNeedsEnd(mod.applyCompanionState(timedOut, answer), answer), true);
+  // a request this computer does not know (another one runs, or none after a restart)
+  assert.equal(mod.companionAnswerNeedsEnd(connected, joinedState('old', 'PHONE')), true);
+  assert.equal(mod.companionAnswerNeedsEnd(mod.IDLE, answer), true);
+  // a second phone that joined after the first one took it
+  assert.equal(mod.companionAnswerNeedsEnd(connected, joinedState('r1', 'PHONE2')), true);
+  // the computer ended it, the phone still says it is there
+  assert.equal(mod.companionAnswerNeedsEnd({ ...connected, phase: 'ended', endReason: 'lost' }, answer), true);
+  // "not joined" never needs an answer
+  assert.equal(mod.companionAnswerNeedsEnd(timedOut, { ...answer, joined: false }), false);
+});

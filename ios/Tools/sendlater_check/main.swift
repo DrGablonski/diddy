@@ -136,6 +136,20 @@ do {
     check(failed[0].sendingSince == nil && failed[0].sendAt == now.addingTimeInterval(L.retryAfter), "failed: due again in a minute")
     check(L.afterAttempt([items[1]], id: "a", attempt: .failed, now: now).map(\.id) == ["b"], "cancelled meanwhile: not brought back")
 
+    // S5: the timer took a and b; while a is with the server, b is cancelled or edited
+    let batch = [item("a", .local, 100), item("b", .local, 100)]
+    let sending: Set<String> = ["a", "b"]
+    check(!L.canChange(batch[1], sending: sending), "a message being sent cannot be cancelled or edited")
+    check(L.canChange(item("c", .local, 100), sending: sending), "one that waits can")
+    check(L.canChange(item("s", .server, 100, delayId: "d"), sending: ["s"]), "the server's own ones go through the server")
+    check(L.handOver(batch[1], in: batch) == batch[1], "unchanged: handed over")
+    check(L.handOver(batch[1], in: [batch[0]]) == nil, "cancelled meanwhile: not sent")
+    var edited = batch[1]
+    edited.contentJSON = "{\"body\":\"changed\"}"
+    check(L.handOver(batch[1], in: [batch[0], edited]) == nil, "changed meanwhile: the old text is not sent")
+    check(L.handOver(batch[1], in: L.markSending(batch, ids: sending, now: now))?.sendingSince == now,
+          "being marked as sent is no change")
+
     // older saves without the field still load
     let old = #"[{"id":"x","accountId":"a","roomId":"!r","sendAt":0,"createdAt":0,"route":"local","reason":"chosen-local","contentJSON":"{}","draftText":""}]"#
     let loaded = try? JSONDecoder().decode([L.Scheduled].self, from: Data(old.utf8))

@@ -30,6 +30,11 @@ final class CompanionService: ObservableObject {
     weak var calls: CallManager?
     private var handles: [String: TaskHandle] = [:]
     private weak var model: AppModel?
+    /// Requests the computer called off (`end`), also before this phone joined for them: a join
+    /// that still waits for the last call to end must not start (CompanionProtocol.mayStartMedia).
+    private var cancelled: [String] = []
+
+    func isCancelled(_ requestId: String) -> Bool { cancelled.contains(requestId) }
 
     private init() {}
 
@@ -82,11 +87,23 @@ final class CompanionService: ObservableObject {
             }
         case CompanionProtocol.controlType:
             guard message.senderId == account.userId, message.encryptionInfo != nil,
-                  let control = CompanionProtocol.parseControl(message.content),
-                  let session = calls?.current, session.companion?.requestId == control.requestId else { return }
+                  let control = CompanionProtocol.parseControl(message.content) else { return }
+            if control.end {
+                // Also the computer's answer to a join it no longer waited for: remembered, so a
+                // join on its way does not start, and an open question closes.
+                cancelled.append(control.requestId)
+                if cancelled.count > 32 { cancelled.removeFirst(cancelled.count - 32) }
+                if let offer = pending, CompanionProtocol.endsRequest(control, requestId: offer.id) {
+                    DiagLog.shared.write("companion: the computer called the request off")
+                    pending = nil
+                    removeNotification(for: offer)
+                }
+            }
+            guard let session = calls?.current, session.companion?.requestId == control.requestId else { return }
             if control.end {
                 DiagLog.shared.write("companion: the computer ended it")
-                Task { await self.calls?.leave() }
+                // only this call: a newer join started meanwhile goes on
+                Task { await self.calls?.leave(only: session) }
                 return
             }
             Task { await session.applyCompanionControl(control) }
@@ -124,7 +141,9 @@ final class CompanionService: ObservableObject {
             removeNotification(for: pending)
             return
         }
-        let companion = CallSession.Companion(requestId: pending.request.id, deviceId: pending.request.deviceId, media: media)
+        // The deadline goes with the call: checked again right before camera and microphone start.
+        let companion = CallSession.Companion(requestId: pending.request.id, deviceId: pending.request.deviceId, media: media,
+                                              deadline: CompanionProtocol.deadline(pending.request, receivedAt: pending.receivedAt))
         let name = pending.request.roomName.isEmpty ? (account.summary(for: pending.request.roomId)?.name ?? "Call") : pending.request.roomName
         Task { await calls?.join(account: account, roomId: pending.request.roomId, roomName: name, showCallScreen: true, companion: companion) }
     }

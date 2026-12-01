@@ -9,6 +9,18 @@ enum RingLogic {
     /// Same as Element Call's upper limit for a notification's lifetime.
     static let maximumAgeMs: UInt64 = 120_000
 
+    /// A notification that does not name the membership it rings for counts as an earlier call's
+    /// when it was sent this long before that membership was created (clocks differ a little).
+    static let createdSlackMs: UInt64 = 10_000
+
+    /// The call that rings: the caller's live call memberships (`call.member` event ids) and when
+    /// the newest of them was created. A notification belongs to it when it refers to one of
+    /// those events (`m.relates_to` of type `m.reference`, as Element Call and Diddy send it).
+    struct Generation: Equatable {
+        var eventIds: Set<String>
+        var createdMs: UInt64?
+    }
+
     enum Verdict: Equatable {
         /// Not this call's: look at the next one, end nothing.
         case ignore
@@ -22,10 +34,35 @@ enum RingLogic {
     ///   - sentMs: the notification's origin_server_ts.
     ///   - callers: who is in the call now (call memberships of the room), never you.
     ///   - ringStartedMs: when the membership made this device ring.
+    ///   - reference: the membership event the notification refers to, if it says.
+    ///   - generation: the sender's memberships that ring now; nil when they could not be read.
+    ///     Then a declined notification may be an earlier call's (the same person calling again
+    ///     soon after) and is passed over: it must not end the new ring.
     static func judge(sentMs: UInt64, sender: String, declinedBy: [String], ownUserId: String,
-                      callers: [String], ringStartedMs: UInt64) -> Verdict {
+                      callers: [String], ringStartedMs: UInt64,
+                      reference: String? = nil, generation: Generation? = nil) -> Verdict {
         guard sender != ownUserId, callers.contains(sender) else { return .ignore }
         guard sentMs + maximumAgeMs >= ringStartedMs else { return .ignore }
-        return declinedBy.contains(ownUserId) ? .declined : .belongs
+        let declined = declinedBy.contains(ownUserId)
+        guard let generation else { return declined ? .ignore : .belongs }
+        if let reference, !generation.eventIds.isEmpty {
+            guard generation.eventIds.contains(reference) else { return .ignore }
+        } else if let created = generation.createdMs, sentMs + createdSlackMs < created {
+            return .ignore
+        }
+        return declined ? .declined : .belongs
+    }
+
+    /// The membership event a notification refers to, from its raw JSON (`content.m.relates_to`
+    /// with `rel_type` `m.reference`); relations stay readable in encrypted events too.
+    static func reference(originalJson: String?) -> String? {
+        guard let data = originalJson?.data(using: .utf8),
+              let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let content = event["content"] as? [String: Any],
+              let relation = content["m.relates_to"] as? [String: Any],
+              relation["rel_type"] as? String == "m.reference",
+              let eventId = relation["event_id"] as? String, eventId.hasPrefix("$")
+        else { return nil }
+        return eventId
     }
 }

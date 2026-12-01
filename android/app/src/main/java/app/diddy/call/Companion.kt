@@ -54,6 +54,19 @@ object CompanionProtocol {
         return maxOf(0L, left)
     }
 
+    /**
+     * When the computer stops waiting for this request (ms since 1970), kept with the call: the
+     * media is checked against it again right before it starts (ios CompanionProtocol.deadline).
+     */
+    fun deadline(request: Request, receivedAt: Long): Long = receivedAt + msLeft(request, receivedAt, receivedAt)
+
+    /**
+     * Camera, microphone or screen of a companion call may start: the computer still waits and has
+     * not called it off (`end`). Ending the last call or a slow connect can outlast the deadline
+     * after "Join" was tapped (ios CompanionProtocol.mayStartMedia).
+     */
+    fun mayStartMedia(deadline: Long, cancelled: Boolean, now: Long): Boolean = !cancelled && now < deadline
+
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
     /** [sentAt]: when the computer sent it (`sent_at`, ms since 1970); older computers do not say. */
     data class Request(val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media, val sentAt: Long? = null)
@@ -95,7 +108,8 @@ object CompanionProtocol {
 }
 
 /** What a call works for when the phone is the computer's camera and microphone. */
-data class CompanionRole(val requestId: String, val deviceId: String, val media: CompanionProtocol.Media)
+/** [deadline]: when the computer stops waiting for the answer (ms since 1970). */
+data class CompanionRole(val requestId: String, val deviceId: String, val media: CompanionProtocol.Media, val deadline: Long = Long.MAX_VALUE)
 
 /**
  * The phone side (ios CompanionService): listens on every account for a request of your own
@@ -110,6 +124,12 @@ object CompanionService {
 
     var pending by mutableStateOf<Pending?>(null)
     private val handles = mutableMapOf<String, TaskHandle>()
+    /** Requests the computer called off (`end`), also before this phone joined for them. */
+    private val cancelled = ArrayDeque<String>()
+
+    /** The computer still waits for this role's answer and has not called it off. */
+    fun mayStartMedia(role: CompanionRole): Boolean =
+        CompanionProtocol.mayStartMedia(role.deadline, cancelled.contains(role.requestId), System.currentTimeMillis())
 
     fun attach(account: MatrixAccount) {
         if (handles.containsKey(account.id)) return
@@ -149,6 +169,16 @@ object CompanionService {
             CompanionProtocol.CONTROL_TYPE -> {
                 if (message.senderId != account.userId || message.encryptionInfo == null) return
                 val control = CompanionProtocol.parseControl(message.content) ?: return
+                if (control.end) {
+                    // Also the computer's answer to a join it no longer waited for: a join on its
+                    // way does not start, and an open offer closes.
+                    cancelled.addLast(control.requestId)
+                    while (cancelled.size > 32) cancelled.removeFirst()
+                    if (pending?.request?.id == control.requestId) {
+                        DiagLog.write("companion: the computer called the request off")
+                        pending = null
+                    }
+                }
                 val session = CallManager.current ?: return
                 if (session.companion?.requestId != control.requestId) return
                 if (control.end) {
@@ -171,7 +201,7 @@ object CompanionService {
         }
         val account = AppModel.accounts.firstOrNull { it.id == current.accountId } ?: return
         pending = null
-        val role = CompanionRole(current.request.id, current.request.deviceId, media)
+        val role = CompanionRole(current.request.id, current.request.deviceId, media, CompanionProtocol.deadline(current.request, current.receivedAt))
         val name = current.request.roomName.ifEmpty { account.summary(current.request.roomId)?.name ?: "Call" }
         AppModel.scope.launch { CallManager.join(account, current.request.roomId, name, present = true, companion = role) }
     }

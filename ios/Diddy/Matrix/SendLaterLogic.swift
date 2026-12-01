@@ -207,6 +207,23 @@ enum SendLaterLogic {
         }
     }
 
+    /// The entry to hand to the server now, from a batch taken earlier: the saved one, only if it
+    /// still exists and has not been changed since (cancelled or edited meanwhile: nothing goes
+    /// out, not even the old text).
+    static func handOver(_ planned: Scheduled, in items: [Scheduled]) -> Scheduled? {
+        guard let saved = items.first(where: { $0.id == planned.id }), saved.route == .local,
+              saved.roomId == planned.roomId, saved.contentJSON == planned.contentJSON,
+              saved.replyEventId == planned.replyEventId
+        else { return nil }
+        return saved
+    }
+
+    /// Cancel and Edit wait while a local message is being handed to the server (`sending`): it may
+    /// already be on its way, and removing it would only hide it.
+    static func canChange(_ item: Scheduled, sending: Set<String>) -> Bool {
+        item.route == .server || !sending.contains(item.id)
+    }
+
     enum Attempt: Equatable {
         /// The server took it.
         case sent
