@@ -631,6 +631,14 @@ class Soundboard {
       return stream;
     }
 
+    // The input can end while the mix is still being built (the native microphone on a default
+    // input change while RNNoise loads): watch it from here on, not only once the mix runs.
+    let endedWhileBuilding = mic.readyState === 'ended';
+    const onEndedWhileBuilding = () => {
+      endedWhileBuilding = true;
+    };
+    mic.addEventListener('ended', onEndedWhileBuilding);
+
     // A context of its own without output device where possible (micAudio.ts).
     const ctx = getMicAudioContext();
     // A suspended context would make the microphone silent. Better no soundboard than no voice.
@@ -639,7 +647,10 @@ class Soundboard {
         () => {}
       );
       // the state may have changed while waiting (TypeScript narrowed it to the first check)
-      if ((ctx.state as AudioContextState) !== 'running') return stream;
+      if ((ctx.state as AudioContextState) !== 'running') {
+        mic.removeEventListener('ended', onEndedWhileBuilding);
+        return stream;
+      }
     }
     let currentMic = mic;
     let source = ctx.createMediaStreamSource(new MediaStream([mic]));
@@ -669,14 +680,21 @@ class Soundboard {
       if (stopped || ended !== currentMic) return;
       diag(`mic mixer: the microphone ended (${currentMic.label || 'unknown'}); opening it again`);
       const reopen = this.micReopener;
+      // Settled once anything else put a microphone under the mix (a switch from the device menu)
+      // or the mix ended: then an old recovery must not end the working replacement.
+      const settled = () => stopped || currentMic !== ended;
+      const failUnlessSettled = () => {
+        if (!settled()) mix.fail();
+      };
       recoverEndedMic(
         {
           reopen: () => (reopen ? reopen(mix) : Promise.resolve(false)),
-          fail: () => mix.fail(),
+          fail: failUnlessSettled,
+          settled,
           log: diag,
         },
         reopenBudget
-      ).catch(() => mix.fail());
+      ).catch(failUnlessSettled);
     };
 
     let stopped = false;
@@ -744,6 +762,9 @@ class Soundboard {
       mix.stop();
     };
     mic.addEventListener('ended', onMicEnded);
+    mic.removeEventListener('ended', onEndedWhileBuilding);
+    // Ended while the mix was built: never hand out a live track over a dead input.
+    if (endedWhileBuilding || mic.readyState === 'ended') onMicEnded();
 
     const result = new MediaStream([mixed]);
     stream.getVideoTracks().forEach((track) => result.addTrack(track));

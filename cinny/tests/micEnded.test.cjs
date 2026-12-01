@@ -39,18 +39,30 @@ test('recovery: reopened, or the mixed track is ended for real when reopening fa
   let failed = 0;
   const budget = micSwitch.createReopenBudget();
   const ok = await micSwitch.recoverEndedMic(
-    { reopen: async () => true, fail: () => { failed += 1; }, log: (l) => log.push(l) },
+    { reopen: async () => true, fail: () => { failed += 1; }, settled: () => false, log: (l) => log.push(l) },
     budget
   );
   assert.equal(ok, 'reopened');
   assert.equal(failed, 0);
   const bad = await micSwitch.recoverEndedMic(
-    { reopen: async () => { throw new Error('NotFoundError'); }, fail: () => { failed += 1; }, log: (l) => log.push(l) },
+    { reopen: async () => { throw new Error('NotFoundError'); }, fail: () => { failed += 1; }, settled: () => false, log: (l) => log.push(l) },
     budget
   );
   assert.equal(bad, 'failed');
   assert.equal(failed, 1);
   assert.ok(log.some((l) => /NotFoundError/.test(l)));
+  // replaced meanwhile: neither a rejected reopen nor an exhausted budget ends the mix
+  const late = await micSwitch.recoverEndedMic(
+    { reopen: async () => { throw new Error('late'); }, fail: () => { failed += 1; }, settled: () => true, log: (l) => log.push(l) },
+    budget
+  );
+  assert.equal(late, 'settled');
+  const spent = micSwitch.createReopenBudget(0);
+  assert.equal(
+    await micSwitch.recoverEndedMic({ reopen: async () => true, fail: () => { failed += 1; }, settled: () => true, log() {} }, spent),
+    'settled'
+  );
+  assert.equal(failed, 1);
 });
 
 // ---- the real soundboard mixer, with fake Web Audio and media tracks ------------------------
@@ -117,7 +129,7 @@ class FakeStream {
 
 const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1 } });
 
-function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
+function setup({ devices = ['usb', 'builtin'], native = false, suppressor } = {}) {
   const diag = [];
   /** the source the mixer reads from right now */
   const sources = [];
@@ -134,7 +146,11 @@ function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
   };
   const plugged = new Set(devices);
   const opened = [];
+  /** test hooks: a getUserMedia answer to use instead of the plain one (in order) */
+  const gumHooks = [];
   const getUserMedia = async (constraints) => {
+    const hook = gumHooks.shift();
+    if (hook) return hook(constraints);
     const exact = constraints.audio?.deviceId?.exact;
     const id = exact ?? [...plugged].pop() ?? 'none';
     if (exact && !plugged.has(exact)) throw new Error('OverconstrainedError');
@@ -154,7 +170,7 @@ function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
     '../../utils/blobStore': {},
     '../diagnostics': { diag: (line) => diag.push(line) },
     '../../state/callPrefs': {
-      getCallPrefs: () => ({ echoCancellation: !native, noiseSuppression: false }),
+      getCallPrefs: () => ({ echoCancellation: !native, noiseSuppression: !!suppressor }),
       micAutoGain: () => false,
     },
     './audioDevices': {
@@ -177,7 +193,10 @@ function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
       reportMicOpened: async () => {},
       reportProcessingStopped() {},
     },
-    './noiseSuppression': { createNoiseSuppressor: async () => undefined, releaseNoiseSuppressor() {} },
+    './noiseSuppression': {
+      createNoiseSuppressor: async () => (suppressor ? suppressor() : undefined),
+      releaseNoiseSuppressor() {},
+    },
     './nativeMic': {
       isNativeMic: (t) => !!t?.native,
       nativeMicAvailable: () => native,
@@ -217,7 +236,7 @@ function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
     { filename: 'soundboard.ts' }
   );
   exports.installSoundboard(win);
-  return { sb: exports, win, plugged, opened, nativeOpened, sources, diag };
+  return { sb: exports, win, plugged, opened, nativeOpened, sources, diag, gumHooks, FakeTrack, FakeStream };
 }
 
 /** What Element Call / LiveKit does: open the microphone, mute it by disabling the track. */
@@ -312,4 +331,65 @@ test('a device that keeps ending is handed back to the call instead of reopening
   }
   assert.equal(call.published.readyState, 'ended');
   assert.ok(env.diag.some((l) => /keeps ending/.test(l)));
+});
+
+test('an old recovery that fails late does not end a microphone a switch put in meanwhile (S6)', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  let rejectReopen;
+  // the reopen after the unplug waits for the system, which refuses late
+  env.gumHooks.push(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectReopen = reject;
+      })
+  );
+  env.opened[0].unplug();
+  await flush();
+  assert.ok(rejectReopen, 'the reopen is pending');
+  // meanwhile a switch from the device menu puts a working microphone in
+  assert.equal(await env.sb.switchLiveMicrophone(), true);
+  const working = env.sources[env.sources.length - 1].track;
+  assert.equal(working.readyState, 'live');
+  // now the old reopen fails, and its fallback to the default microphone too
+  env.gumHooks.push(() => Promise.reject(new Error('NotReadableError')));
+  rejectReopen(new Error('NotReadableError'));
+  await flush();
+  assert.equal(working.readyState, 'live', 'the replacement keeps running');
+  assert.equal(call.published.readyState, 'live', 'the published track keeps running');
+  assert.deepEqual(call.ended, []);
+});
+
+test('an input that ends while the mix is built is recovered, not published live and dead (S7)', async () => {
+  let env;
+  env = setup({
+    native: true,
+    // RNNoise loads; meanwhile the native capture ends (default input changed)
+    suppressor: async () => {
+      env.nativeOpened[0].unplug();
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  const call = await joinCall(env);
+  await flush();
+  const live = env.sources[env.sources.length - 1].track;
+  assert.equal(env.nativeOpened.length, 2, 'the ended native microphone was opened again');
+  assert.equal(live, env.nativeOpened[1]);
+  assert.equal(live.readyState, 'live');
+  assert.equal(call.published.readyState, 'live');
+});
+
+test('an input that ends while the mix is built and cannot be reopened ends the mixed track (S7)', async () => {
+  let env;
+  env = setup({
+    native: true,
+    suppressor: async () => {
+      env.plugged.clear();
+      env.nativeOpened[0].unplug();
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  const call = await joinCall(env);
+  await flush();
+  assert.equal(call.published.readyState, 'ended', 'LiveKit re-acquires it (at once, or at unmute)');
 });
