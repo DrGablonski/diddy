@@ -90,7 +90,7 @@ static PidPlace fake_place(long pid, void *context) {
 }
 
 static int test_ownership(void) {
-    Self self = { "diddy", "machine-a", "host-a" };
+    Self self = { "diddy", "machine-a", "host-a", 1 };
     Owner o;
 #define OWNER(...) (o = (Owner){ __VA_ARGS__ }, exclusion(&o, &self, fake_place, NULL))
     // Diddy's own capture streams and tree: never.
@@ -116,9 +116,31 @@ static int test_ownership(void) {
     // Nothing known: fail closed (as before).
     CHECK(OWNER(NULL, NULL, NULL, NULL, NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "garbage", NULL, NULL, NULL, NULL) != NULL);
-    Self unknown = { "", "machine-a", "host-a" };
+    Self unknown = { "", "machine-a", "host-a", 1 };
     o = (Owner){ NULL, "900006", NULL, "spotify", NULL, NULL };
     CHECK(exclusion(&o, &unknown, fake_place, NULL) != NULL);
+    // S11: a sandboxed foreign app in the shared host namespace. Its credentials place it outside
+    // Diddy; the PID it reports for itself (its own namespace) collides with one of Diddy's.
+    CHECK(OWNER(NULL, "150", "260", "org.example.Player", NULL, NULL) == NULL);
+    // Credentials that do not resolve here: the reported PID still decides.
+    CHECK(OWNER(NULL, "150", "900007", "org.example.Player", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "250", "900007", "org.example.Player", NULL, NULL) == NULL);
+    // A nested (sandboxed) Diddy: credential PIDs mean other processes here and are not used.
+    Self nested = { "diddy", "machine-a", "host-a", 0 };
+    o = (Owner){ NULL, "150", "260", "diddy", NULL, NULL };
+    CHECK(exclusion(&o, &nested, fake_place, NULL) != NULL);
+    o = (Owner){ NULL, "250", "150", "firefox", NULL, NULL };
+    CHECK(exclusion(&o, &nested, fake_place, NULL) == NULL);
+    // Namespace unknown: either PID in the tree excludes, as before.
+    Self unsure = { "diddy", "machine-a", "host-a", -1 };
+    o = (Owner){ NULL, "150", "260", "x", NULL, NULL };
+    CHECK(exclusion(&o, &unsure, fake_place, NULL) != NULL);
+    o = (Owner){ NULL, "250", "150", "x", NULL, NULL };
+    CHECK(exclusion(&o, &unsure, fake_place, NULL) != NULL);
+    // "NSpid:" values
+    CHECK(nspid_levels("\t4242\n") == 1);
+    CHECK(nspid_levels("\t4242\t17\n") == 2);
+    CHECK(nspid_levels("") == 0);
     // The real /proc walk: this process is inside its parent's tree, init is not.
     long root = getppid();
     CHECK(proc_place(getpid(), &root) == PID_IN_TREE);

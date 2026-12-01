@@ -124,8 +124,22 @@ static void read_self(void) {
         fclose(file);
     }
     if (gethostname(self_host, sizeof(self_host) - 1) != 0) self_host[0] = 0;
-    self = (Self){ self_binary, self_machine, self_host };
-    report("INFO", "Excluding process tree %ld (binary \"%s\")", excluded_pid, self_binary);
+    // "NSpid:" lists this process's PID in every PID namespace it is in: one entry means the top
+    // namespace (where the sound server's credential PIDs come from).
+    int credentials = -1;
+    FILE *status = fopen("/proc/self/status", "r");
+    if (status) {
+        char line[512];
+        while (fgets(line, sizeof(line), status)) {
+            if (strncmp(line, "NSpid:", 6)) continue;
+            credentials = nspid_levels(line + 6) == 1;
+            break;
+        }
+        fclose(status);
+    }
+    self = (Self){ self_binary, self_machine, self_host, credentials };
+    report("INFO", "Excluding process tree %ld (binary \"%s\", credential PIDs %s)", excluded_pid, self_binary,
+        credentials == 1 ? "usable" : credentials == 0 ? "from another namespace" : "unknown");
 }
 static void remove_input(Input *in);
 static void describe(const Input *in, char *out, size_t size) {
