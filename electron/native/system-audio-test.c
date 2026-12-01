@@ -89,16 +89,26 @@ static PidPlace fake_place(long pid, void *context) {
     return PID_UNKNOWN;
 }
 
-// Fake binaries: PID 150 runs "diddy", PID 160 runs "pacat", 170 cannot be read, the rest "other".
+// Fake binaries: PID 150 runs "diddy", 160 "pacat", 170 and 171 (in the tree) and 272 (outside)
+// cannot be read, 270 is pipewire-pulse, 271 pipewire (pipewire-pulse linked to it), the rest "other".
 static int fake_runs(long pid, const char *binary) {
-    if (pid == 170) return -1;
-    return !strcmp(binary, pid == 150 ? "diddy" : pid == 160 ? "pacat" : "other");
+    if (pid == 170 || pid == 171 || pid == 272) return -1;
+    const char *runs = pid == 150 ? "diddy" : pid == 160 ? "pacat" : pid == 270 ? "pipewire-pulse"
+        : pid == 271 ? "pipewire" : "other";
+    return !strcmp(binary, runs);
+}
+
+/** An Owner from the six pulse facts, with the two pipewire-pulse sandbox markers given apart. */
+static Owner marked(const char *access, const char *portal_app, const char *app_id, const char *pid,
+                    const char *sec_pid, const char *binary, const char *machine_id, const char *host) {
+    return (Owner){ app_id, pid, sec_pid, binary, machine_id, host, access, portal_app };
 }
 
 static int test_ownership(void) {
     Self self = { "diddy", "machine-a", "host-a", 1 };
     Owner o;
-#define OWNER(...) (o = (Owner){ __VA_ARGS__ }, exclusion(&o, &self, fake_place, fake_runs, NULL))
+#define OWNER(...) (o = marked(NULL, NULL, __VA_ARGS__), exclusion(&o, &self, fake_place, fake_runs, NULL))
+#define MARKED(...) (o = marked(__VA_ARGS__), exclusion(&o, &self, fake_place, fake_runs, NULL))
     // Diddy's own capture streams and tree: never.
     CHECK(OWNER("app.diddy.desktop.capture", "250", NULL, "x", NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "150", NULL, "chrome", NULL, NULL) != NULL);
@@ -123,7 +133,7 @@ static int test_ownership(void) {
     CHECK(OWNER(NULL, NULL, NULL, NULL, NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "garbage", NULL, NULL, NULL, NULL) != NULL);
     Self unknown = { "", "machine-a", "host-a", 1 };
-    o = (Owner){ NULL, "900006", NULL, "spotify", NULL, NULL };
+    o = marked(NULL, NULL, NULL, "900006", NULL, "spotify", NULL, NULL);
     CHECK(exclusion(&o, &unknown, fake_place, fake_runs, NULL) != NULL);
     // S11: a sandboxed foreign app in the shared host namespace. Its credentials place it outside
     // Diddy; the PID it reports for itself (its own namespace) collides with one of Diddy's.
@@ -136,20 +146,37 @@ static int test_ownership(void) {
     // The same proxy for a foreign client whose own PID collides with one of Diddy's.
     CHECK(OWNER(NULL, "160", "270", "firefox", NULL, NULL) == NULL);
     CHECK(OWNER(NULL, "150", "270", NULL, NULL, NULL) == NULL);
+    // R2: the proxy can also be pipewire itself (pipewire-pulse linked to the pipewire binary).
+    CHECK(OWNER(NULL, "160", "271", "pacat", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "160", "271", "firefox", NULL, NULL) == NULL);
+    // R2 (a): a foreign Flatpak app behind pipewire-pulse whose own PID and binary collide with a
+    // Diddy child process: pipewire-pulse marks it as a Flatpak client, so it is captured.
+    CHECK(MARKED("flatpak", NULL, NULL, "160", "270", "pacat", NULL, NULL) == NULL);
+    CHECK(MARKED(NULL, "org.example.Player", NULL, "160", "270", "pacat", NULL, NULL) == NULL);
+    CHECK(MARKED("unrestricted", NULL, NULL, "160", "270", "pacat", NULL, NULL) != NULL);
+    // R2 (a): the same collision from a direct PipeWire client: its own credentials place it.
+    CHECK(OWNER(NULL, "160", "260", "pacat", NULL, NULL) == NULL);
+    // R2 (b): a process in the tree whose data cannot be read is not a match by itself ...
+    CHECK(OWNER(NULL, "171", "270", "pacat", NULL, NULL) == NULL);
+    // ... only Diddy's own binary name still excludes it.
+    CHECK(OWNER(NULL, "171", "270", "diddy", NULL, NULL) != NULL);
+    // A credential process that cannot be read counts as a possible proxy: verified as above.
+    CHECK(OWNER(NULL, "160", "272", "pacat", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "160", "272", "firefox", NULL, NULL) == NULL);
     // Credentials that do not resolve here: the reported PID still decides.
     CHECK(OWNER(NULL, "150", "900007", "org.example.Player", NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "250", "900007", "org.example.Player", NULL, NULL) == NULL);
     // A nested (sandboxed) Diddy: credential PIDs mean other processes here and are not used.
     Self nested = { "diddy", "machine-a", "host-a", 0 };
-    o = (Owner){ NULL, "150", "260", "diddy", NULL, NULL };
+    o = marked(NULL, NULL, NULL, "150", "260", "diddy", NULL, NULL);
     CHECK(exclusion(&o, &nested, fake_place, fake_runs, NULL) != NULL);
-    o = (Owner){ NULL, "250", "150", "firefox", NULL, NULL };
+    o = marked(NULL, NULL, NULL, "250", "150", "firefox", NULL, NULL);
     CHECK(exclusion(&o, &nested, fake_place, fake_runs, NULL) == NULL);
     // Namespace unknown: either PID in the tree excludes, as before.
     Self unsure = { "diddy", "machine-a", "host-a", -1 };
-    o = (Owner){ NULL, "150", "260", "x", NULL, NULL };
+    o = marked(NULL, NULL, NULL, "150", "260", "x", NULL, NULL);
     CHECK(exclusion(&o, &unsure, fake_place, fake_runs, NULL) != NULL);
-    o = (Owner){ NULL, "250", "150", "x", NULL, NULL };
+    o = marked(NULL, NULL, NULL, "250", "150", "x", NULL, NULL);
     CHECK(exclusion(&o, &unsure, fake_place, fake_runs, NULL) != NULL);
     // "NSpid:" values
     CHECK(nspid_levels("\t4242\n") == 1);

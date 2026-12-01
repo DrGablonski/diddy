@@ -250,6 +250,8 @@ static void consider(pa_context *ctx, OwnerRequest *req, pa_proplist *client) {
         prop(req->props, client, PA_PROP_APPLICATION_PROCESS_BINARY),
         prop(req->props, client, PA_PROP_APPLICATION_PROCESS_MACHINE_ID),
         prop(req->props, client, PA_PROP_APPLICATION_PROCESS_HOST),
+        prop(req->props, client, "pipewire.client.access"),
+        prop(req->props, client, "pipewire.access.portal.app_id"),
     };
     const char *reason = exclusion(&owner, &self, proc_place, proc_runs, &excluded_pid);
     if (reason && !already_logged(req->index + 1)) {

@@ -112,6 +112,8 @@ typedef struct {
     const char *binary;      // application.process.binary
     const char *machine_id;  // application.process.machine_id
     const char *host;        // application.process.host
+    const char *access;      // pipewire.client.access: "flatpak" when pipewire-pulse found a Flatpak peer
+    const char *portal_app;  // pipewire.access.portal.app_id: the same, newer PipeWire
 } Owner;
 
 /** The same facts about Diddy, as seen by the helper (Diddy's own namespace). */
@@ -146,6 +148,25 @@ static int nspid_levels(const char *value) {
 static int differs(const char *a, const char *b) { return a && *a && b && *b && strcmp(a, b) != 0; }
 
 /**
+ * Whether process `pid` is the sound server's pulse proxy: 1 yes, 0 no, -1 cannot tell. That is
+ * pipewire-pulse, or a pipewire process running the pulse module (pipewire-pulse is often a link to
+ * the pipewire binary, and /proc/<pid>/exe names the target).
+ */
+static int is_sound_server(long pid, PidBinary runs) {
+    int pulse = runs(pid, "pipewire-pulse"), pipewire = runs(pid, "pipewire");
+    if (pulse == 1 || pipewire == 1) return 1;
+    return pulse < 0 || pipewire < 0 ? -1 : 0;
+}
+
+/**
+ * pipewire-pulse checked the client's socket peer and found a Flatpak app (it copies these client
+ * properties onto every stream of the client). Such a client reports PIDs of its own namespace.
+ */
+static int sandboxed_client(const Owner *o) {
+    return (o->access && !strcmp(o->access, "flatpak")) || (o->portal_app && *o->portal_app);
+}
+
+/**
  * NULL when the stream may be captured, else why not. Fails closed for Diddy's own tree; a PID this
  * namespace cannot see (Flatpak or Snap apps report PIDs of their own namespace, and a sandboxed
  * Diddy sees none of the host's) no longer excludes a stream unless nothing else tells it apart.
@@ -161,13 +182,24 @@ static const char *exclusion(const Owner *o, const Self *self, PidLookup where, 
         PidPlace place = where(credential, context);
         if (place == PID_IN_TREE) return tree;
         if (place == PID_OUTSIDE) {
-            // A proxy such as pipewire-pulse connects on behalf of its clients: the credentials are
-            // then the proxy's, and the reported PID is the real client (Chromium's audio process).
-            // A reported PID in Diddy's tree counts when that process runs the binary the stream
-            // names; a sandboxed app's colliding PID names its own binary, not Diddy's process.
-            if (reported && where(reported, context) == PID_IN_TREE && o->binary && *o->binary
-                && runs(reported, o->binary) != 0)
-                return tree;
+            // A direct client: its credentials decide (S11), whatever PID it reports for itself.
+            int server = is_sound_server(credential, runs);
+            if (server == 0) return NULL;
+            // pipewire-pulse creates the streams of its pulse clients on its own connection, so the
+            // credentials are the proxy's (R2). It does not publish the pulse client's socket
+            // credentials (0.3.48 up to current versions), only whether that client is a Flatpak:
+            // then the reported PID is from the app's own namespace and says nothing here.
+            if (sandboxed_client(o)) return NULL;
+            // Otherwise the reported PID is the real client (Chromium's audio process), in this
+            // namespace like the proxy. It counts only when that process runs the binary the stream
+            // names. Process data that cannot be read is its own case: only Diddy's binary name
+            // excludes then. A credential process that cannot be read (-1) is handled the same way.
+            if (reported && where(reported, context) == PID_IN_TREE && o->binary && *o->binary) {
+                int match = runs(reported, o->binary);
+                if (match == 1) return tree;
+                if (match < 0 && self->binary && *self->binary && !strcmp(o->binary, self->binary))
+                    return "process data unreadable, binary is Diddy's";
+            }
             return NULL;
         }
     } else if (credential && self->credentials < 0) {
