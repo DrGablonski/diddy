@@ -56,7 +56,13 @@ import {
 import { createThemeSync, ThemeSync } from './callThemeSync';
 import { diag } from '../diagnostics';
 import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
-import { callKeySlot, createToDeviceRetry, ToDeviceRetry, ToDeviceRetryEntry } from './toDeviceRetry';
+import {
+  callKeySlot,
+  createToDeviceRetry,
+  isCallKeyForOtherRoom,
+  ToDeviceRetry,
+  ToDeviceRetryEntry,
+} from './toDeviceRetry';
 
 /** How long a hung-up call page may take to send its leave event before it is removed. */
 const LEAVE_GRACE_MS = 5000;
@@ -600,6 +606,12 @@ export class CallEmbed {
       return;
     }
     const raw = ev.getEffectiveEvent() as IRoomEvent;
+    // A late key of the previous call: the page drops it anyway, and queued it would take the
+    // place of a valid key waiting for another try.
+    if (isCallKeyForOtherRoom(raw, this.roomId)) {
+      diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} is for another room, ignored`);
+      return;
+    }
     if (this.heldToDevice.hold({ raw, encrypted: ev.isEncrypted() })) {
       diag(`call to-device ${ev.getType()} held until the call page may receive it`);
       return;
@@ -613,12 +625,21 @@ export class CallEmbed {
    * (2 s, growing up to 60 s, six tries) or as soon as the page signals ready. A key that did
    * arrive is simply set again. A startup "Request timed out" was reproduced with a theme message
    * sent before the page listened (see callThemeSync), independently of this.
+   *
+   * The page keeps the key that reached it last per slot, so an older key must never follow a
+   * newer one of its slot: `begin` refuses it once a newer one arrived (also for a retry batch
+   * taken out of the queue earlier), and nothing is awaited between that check and the hand-over
+   * (feedToDevice posts the message synchronously).
    */
   private async handToPage(
     entry: ToDeviceRetryEntry<{ raw: IRoomEvent; encrypted: boolean }>
   ): Promise<void> {
     if (this.disposed) return;
     const { raw, encrypted } = entry.message;
+    if (!this.toDeviceRetry.begin(entry)) {
+      diag(`call to-device ${raw.type} not handed over again: a newer key replaced it`);
+      return;
+    }
     try {
       await this.call.feedToDevice(raw, encrypted);
       this.toDeviceRetry.delivered(entry);
@@ -627,7 +648,8 @@ export class CallEmbed {
       }
     } catch (e) {
       if (this.disposed) return;
-      if (this.toDeviceRetry.failed(entry, Date.now())) {
+      const outcome = this.toDeviceRetry.failed(entry, Date.now());
+      if (outcome === 'retry') {
         diag(
           `call to-device ${raw.type} not acknowledged by the call page (${String(
             e
@@ -635,7 +657,8 @@ export class CallEmbed {
         );
         this.scheduleToDeviceRetry();
       } else {
-        diag(`call to-device ${raw.type} not acknowledged, given up (tried enough, or a newer key replaced it): ${String(e)}`);
+        const why = outcome === 'replaced' ? 'a newer key replaced it' : 'tried enough';
+        diag(`call to-device ${raw.type} not acknowledged, given up (${why}): ${String(e)}`);
       }
     }
   }
