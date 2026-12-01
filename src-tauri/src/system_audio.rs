@@ -47,7 +47,7 @@ use std::{
 use tungstenite::{
     accept_hdr,
     handshake::server::{ErrorResponse, Request, Response},
-    http, Error as WsError, Message,
+    http, Error as WsError, Message, WebSocket,
 };
 
 const SAMPLE_RATE: i32 = 48_000;
@@ -151,16 +151,36 @@ fn claim(counter: &AtomicUsize, max: usize) -> Option<BusyGuard<'_>> {
 /// stops a share and starts the next one before the old socket's close has been noticed).
 const CLAIM_WAIT: Duration = Duration::from_millis(750);
 
+#[cfg(test)]
 fn claim_within(counter: &AtomicUsize, max: usize, wait: Duration) -> Option<BusyGuard<'_>> {
-    let deadline = Instant::now() + wait;
+    claim_until(counter, max, Instant::now() + wait, &mut || false)
+}
+
+/// Waits for a slot until `deadline`, or until `aborted()` says the page gave up (closed socket).
+fn claim_until<'a>(
+    counter: &'a AtomicUsize,
+    max: usize,
+    deadline: Instant,
+    aborted: &mut dyn FnMut() -> bool,
+) -> Option<BusyGuard<'a>> {
     loop {
         if let Some(guard) = claim(counter, max) {
             return Some(guard);
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || aborted() {
             return None;
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// True once the page closed the socket (or it broke). Uses the socket's short read timeout.
+fn page_gone(ws: &mut WebSocket<TcpStream>) -> bool {
+    match ws.read() {
+        Ok(Message::Close(_)) => true,
+        Ok(_) => false,
+        Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => false,
+        Err(_) => true,
     }
 }
 
@@ -179,7 +199,13 @@ struct SessionRequest {
     kind: SessionKind,
     /// sample rate the page plays at
     rate: f64,
+    /// How long the page still waits for this attempt (its own setup deadline, `budget=` in ms).
+    /// Claiming a slot and starting the helper share it, so neither outlasts the page.
+    budget: Duration,
 }
+
+/// The longest a session may take to start (claim plus helper start), also without a page budget.
+const START_BUDGET: Duration = Duration::from_secs(10);
 
 fn percent_decode(value: &str) -> String {
     let hex = |b: u8| -> Option<u8> {
@@ -213,6 +239,7 @@ fn parse_request(query: &str) -> SessionRequest {
     let mut mode = "screen";
     let mut device = None;
     let mut rate = SAMPLE_RATE as f64;
+    let mut budget = START_BUDGET;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
@@ -226,6 +253,11 @@ fn parse_request(query: &str) -> SessionRequest {
                     }
                 }
             }
+            "budget" => {
+                if let Ok(ms) = value.parse::<u64>() {
+                    budget = Duration::from_millis(ms).min(START_BUDGET);
+                }
+            }
             _ => {}
         }
     }
@@ -234,7 +266,7 @@ fn parse_request(query: &str) -> SessionRequest {
         "devices" => SessionKind::Devices,
         _ => SessionKind::Screen,
     };
-    SessionRequest { kind, rate }
+    SessionRequest { kind, rate, budget }
 }
 
 /// One running capture of either kind.
@@ -312,9 +344,23 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
         return Ok(());
     }
 
+    let tcp = ws.get_mut();
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+
+    // One deadline for the whole start (the page's remaining setup time): waiting for a slot
+    // and starting the helper. A page that gives up closes the socket, which aborts both at once
+    // and frees the slot for its next attempt.
+    let deadline = Instant::now() + request.budget;
+    let claim_deadline = deadline.min(Instant::now() + CLAIM_WAIT);
     let guard = match request.kind {
-        SessionKind::Screen => claim_within(&busy.screen, MAX_SCREEN_SESSIONS, CLAIM_WAIT),
-        SessionKind::Mic { .. } => claim_within(&busy.mic, MAX_MIC_SESSIONS, CLAIM_WAIT),
+        SessionKind::Screen => {
+            claim_until(&busy.screen, MAX_SCREEN_SESSIONS, claim_deadline, &mut || page_gone(&mut ws))
+        }
+        SessionKind::Mic { .. } => {
+            claim_until(&busy.mic, MAX_MIC_SESSIONS, claim_deadline, &mut || page_gone(&mut ws))
+        }
         SessionKind::Devices => None,
     };
     let Some(guard) = guard else {
@@ -323,16 +369,12 @@ fn serve(stream: TcpStream, token: &str, origins: &[String], busy: &Busy) -> Res
         return Ok(());
     };
 
-    let tcp = ws.get_mut();
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(5)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
-
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
     // Screen audio arrives at 48 kHz from the helper; the microphone at the device rate.
     let started = match &request.kind {
         SessionKind::Devices => return Ok(()),
-        SessionKind::Screen => spawn_helper(tx).map(|h| (Capture::Screen(h), SAMPLE_RATE as f64)),
+        SessionKind::Screen => spawn_helper(tx, deadline, &mut || page_gone(&mut ws))
+            .map(|h| (Capture::Screen(h), SAMPLE_RATE as f64)),
         SessionKind::Mic { device } => crate::audio_tap::MicCapture::start(tx, device.as_deref()).map(|m| {
             log(&format!("microphone started device={} rate={}", m.name, m.sample_rate));
             let rate = m.sample_rate;
@@ -454,8 +496,39 @@ fn write_frame(writer: &mut impl Write, kind: u8, payload: &[u8]) -> std::io::Re
     writer.flush()
 }
 
+/// Waits for the helper's first answer until `deadline`; `aborted()` (the page closed the socket)
+/// ends the wait at once, so a canceled share does not hold the slot for the next one.
+fn wait_started(
+    ready: &mpsc::Receiver<Result<(), String>>,
+    deadline: Instant,
+    aborted: &mut dyn FnMut() -> bool,
+) -> Result<(), String> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("helper did not start in time".into());
+        }
+        match ready.recv_timeout((deadline - now).min(Duration::from_millis(20))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("helper ended before the capture started".into())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if aborted() {
+            return Err(START_CANCELED.into());
+        }
+    }
+}
+
+const START_CANCELED: &str = "share audio canceled while starting";
+
 /// Starts the helper and waits until its capture runs (or failed). PCM goes into `tx`.
-fn spawn_helper(tx: SyncSender<Vec<u8>>) -> Result<Helper, String> {
+fn spawn_helper(
+    tx: SyncSender<Vec<u8>>,
+    deadline: Instant,
+    aborted: &mut dyn FnMut() -> bool,
+) -> Result<Helper, String> {
     let exe = std::env::current_exe().map_err(|e| format!("helper path: {e}"))?;
     let mut child = Command::new(exe)
         .arg(HELPER_FLAG)
@@ -513,18 +586,13 @@ fn spawn_helper(tx: SyncSender<Vec<u8>>) -> Result<Helper, String> {
         }
     });
     let mut helper = Helper { child, stdin, end };
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => Ok(helper),
-        Ok(Err(e)) => {
+    match wait_started(&ready_rx, deadline, aborted) {
+        Ok(()) => Ok(helper),
+        Err(e) => {
             helper.stdin.take();
             let _ = helper.child.kill();
             let _ = helper.child.wait();
             Err(e)
-        }
-        Err(_) => {
-            let _ = helper.child.kill();
-            let _ = helper.child.wait();
-            Err("helper did not start in time".into())
         }
     }
 }
@@ -693,18 +761,22 @@ mod tests {
     fn bridge_requests_choose_mode_device_and_rate_safely() {
         assert_eq!(
             parse_request("token=x"),
-            SessionRequest { kind: SessionKind::Screen, rate: 48_000.0 }
+            SessionRequest { kind: SessionKind::Screen, rate: 48_000.0, budget: START_BUDGET }
         );
         assert_eq!(
             parse_request("token=x&mode=mic&device=EarPods%20(USB)&rate=44100"),
-            SessionRequest { kind: SessionKind::Mic { device: Some("EarPods (USB)".into()) }, rate: 44_100.0 }
+            SessionRequest { kind: SessionKind::Mic { device: Some("EarPods (USB)".into()) }, rate: 44_100.0, budget: START_BUDGET }
         );
         assert_eq!(parse_request("token=x&mode=devices").kind, SessionKind::Devices);
         // absurd rates and empty names fall back to the defaults
         assert_eq!(
             parse_request("mode=mic&device=&rate=5"),
-            SessionRequest { kind: SessionKind::Mic { device: None }, rate: 48_000.0 }
+            SessionRequest { kind: SessionKind::Mic { device: None }, rate: 48_000.0, budget: START_BUDGET }
         );
+        // the page's remaining setup time bounds the start, never beyond START_BUDGET
+        assert_eq!(parse_request("budget=4200").budget, Duration::from_millis(4200));
+        assert_eq!(parse_request("budget=999999").budget, START_BUDGET);
+        assert_eq!(parse_request("budget=-1").budget, START_BUDGET);
         // broken escapes never panic
         assert_eq!(percent_decode("a%2"), "a%2");
         assert_eq!(percent_decode("%zz%41"), "%zzA");
@@ -774,6 +846,41 @@ mod tests {
             });
             assert!(claim_within(&busy.screen, MAX_SCREEN_SESSIONS, Duration::from_secs(2)).is_some());
         });
+    }
+
+    #[test]
+    fn a_closed_socket_aborts_a_helper_start_and_a_slot_wait_at_once() {
+        let (_tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let start = Instant::now();
+        let mut polls = 0;
+        let result = wait_started(&rx, start + Duration::from_secs(10), &mut || {
+            polls += 1;
+            polls >= 3
+        });
+        assert_eq!(result, Err(START_CANCELED.to_string()));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let busy = Busy::default();
+        let _held = claim(&busy.screen, MAX_SCREEN_SESSIONS).unwrap();
+        let start = Instant::now();
+        assert!(claim_until(&busy.screen, MAX_SCREEN_SESSIONS, start + Duration::from_secs(10), &mut || true).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_helper_start_ends_at_the_shared_deadline_or_with_its_answer() {
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let start = Instant::now();
+        assert_eq!(
+            wait_started(&rx, start + Duration::from_millis(60), &mut || false),
+            Err("helper did not start in time".to_string())
+        );
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        tx.send(Err("tap failed".into())).unwrap();
+        assert_eq!(wait_started(&rx, start + Duration::from_secs(10), &mut || false), Err("tap failed".to_string()));
+        tx.send(Ok(())).unwrap();
+        assert_eq!(wait_started(&rx, start + Duration::from_secs(10), &mut || false), Ok(()));
+        drop(tx);
+        assert!(wait_started(&rx, start + Duration::from_secs(10), &mut || false).is_err());
     }
 
     #[test]
