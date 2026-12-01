@@ -51,7 +51,7 @@ test('a newer switch supersedes an older one', () => {
 test('the soundboard drops and stops a superseded microphone', () => {
   const file = path.join(__dirname, '../src/app/plugins/call/soundboard.ts');
   const source = fs.readFileSync(file, 'utf8');
-  assert.match(source, /const ticket = soundboard\.beginMicSwitch\(\);/);
+  assert.match(source, /const ticket = soundboard\.beginMicSwitch\(endedMix\);/);
   assert.match(source, /if \(superseded\(track\)\) return true;/);
   assert.match(source, /soundboard\.replaceMic\(track, ticket\)/);
 });

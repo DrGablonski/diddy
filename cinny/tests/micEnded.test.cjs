@@ -1,0 +1,315 @@
+// The microphone under a call mix ends (USB headset unplugged, native capture ended): the mix must
+// get a working microphone again, also while muted or fully muted, and never send voice while muted.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const ts = require('typescript');
+
+const transpile = (file) =>
+  ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/app/plugins/call', file), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true },
+  }).outputText;
+
+const micSwitch = {};
+vm.runInNewContext(transpile('micSwitch.ts'), { exports: micSwitch, Date });
+
+const flush = async () => {
+  for (let i = 0; i < 20; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+};
+
+test('reopen budget: a few attempts, then the microphone goes back to the call', () => {
+  let now = 0;
+  const budget = micSwitch.createReopenBudget(2, 1000, () => now);
+  assert.equal(budget.take(), true);
+  assert.equal(budget.take(), true);
+  assert.equal(budget.take(), false);
+  now = 1500;
+  assert.equal(budget.take(), true);
+});
+
+test('recovery: reopened, or the mixed track is ended for real when reopening fails', async () => {
+  const log = [];
+  let failed = 0;
+  const budget = micSwitch.createReopenBudget();
+  const ok = await micSwitch.recoverEndedMic(
+    { reopen: async () => true, fail: () => { failed += 1; }, log: (l) => log.push(l) },
+    budget
+  );
+  assert.equal(ok, 'reopened');
+  assert.equal(failed, 0);
+  const bad = await micSwitch.recoverEndedMic(
+    { reopen: async () => { throw new Error('NotFoundError'); }, fail: () => { failed += 1; }, log: (l) => log.push(l) },
+    budget
+  );
+  assert.equal(bad, 'failed');
+  assert.equal(failed, 1);
+  assert.ok(log.some((l) => /NotFoundError/.test(l)));
+});
+
+// ---- the real soundboard mixer, with fake Web Audio and media tracks ------------------------
+
+class FakeTrack extends EventTarget {
+  constructor(label, kind = 'audio') {
+    super();
+    this.kind = kind;
+    this.label = label;
+    this.readyState = 'live';
+    this.enabled = true;
+    this.stops = 0;
+  }
+
+  stop() {
+    this.stops += 1;
+    this.readyState = 'ended';
+  }
+
+  /** what the system does when the device goes away */
+  unplug() {
+    this.readyState = 'ended';
+    this.dispatchEvent(new Event('ended'));
+  }
+
+  clone() {
+    return new FakeTrack(this.label);
+  }
+
+  getSettings() {
+    return { deviceId: this.label };
+  }
+
+  getConstraints() {
+    return {};
+  }
+
+  applyConstraints() {
+    return Promise.resolve();
+  }
+}
+
+class FakeStream {
+  constructor(tracks = []) {
+    this.tracks = [...tracks];
+  }
+
+  getAudioTracks() {
+    return this.tracks.filter((t) => t.kind === 'audio');
+  }
+
+  getVideoTracks() {
+    return this.tracks.filter((t) => t.kind === 'video');
+  }
+
+  getTracks() {
+    return [...this.tracks];
+  }
+
+  addTrack(t) {
+    this.tracks.push(t);
+  }
+}
+
+const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1 } });
+
+function setup({ devices = ['usb', 'builtin'], native = false } = {}) {
+  const diag = [];
+  /** the source the mixer reads from right now */
+  const sources = [];
+  const ctx = {
+    state: 'running',
+    sampleRate: 48000,
+    createMediaStreamSource: (stream) => {
+      const source = { ...node(), track: stream.getAudioTracks()[0] };
+      sources.push(source);
+      return source;
+    },
+    createMediaStreamDestination: () => ({ ...node(), stream: new FakeStream([new FakeTrack('mixed')]) }),
+    createGain: node,
+  };
+  const plugged = new Set(devices);
+  const opened = [];
+  const getUserMedia = async (constraints) => {
+    const exact = constraints.audio?.deviceId?.exact;
+    const id = exact ?? [...plugged].pop() ?? 'none';
+    if (exact && !plugged.has(exact)) throw new Error('OverconstrainedError');
+    if (plugged.size === 0) throw new Error('NotFoundError');
+    const track = new FakeTrack(id);
+    opened.push(track);
+    return new FakeStream([track]);
+  };
+  const mediaDevices = {
+    getUserMedia,
+    enumerateDevices: async () => [...plugged].map((deviceId) => ({ kind: 'audioinput', deviceId })),
+  };
+  const win = { navigator: { mediaDevices } };
+  const nativeOpened = [];
+  const mocks = {
+    react: { useSyncExternalStore() {} },
+    '../../utils/blobStore': {},
+    '../diagnostics': { diag: (line) => diag.push(line) },
+    '../../state/callPrefs': {
+      getCallPrefs: () => ({ echoCancellation: !native, noiseSuppression: false }),
+      micAutoGain: () => false,
+    },
+    './audioDevices': {
+      getAudioPrefs: () => ({ input: 'usb', inputLabel: 'USB', inputVolume: 1 }),
+      registerInputGain: () => () => {},
+    },
+    './audioConstraints': { applyAudioProcessingPolicy: (c) => ({ ...c, echoCancellation: false }) },
+    './sharedAudio': { getSharedAudioContext: () => ctx },
+    './micAudio': {
+      ClockWatch: class {
+        reset() {}
+      },
+      discardMicAudioContext() {},
+      getMicAudioContext: () => ctx,
+      STALL_MS: 1000,
+    },
+    './micProblem': {
+      clearMicProblem() {},
+      reportMicFailure: async () => {},
+      reportMicOpened: async () => {},
+      reportProcessingStopped() {},
+    },
+    './noiseSuppression': { createNoiseSuppressor: async () => undefined, releaseNoiseSuppressor() {} },
+    './nativeMic': {
+      isNativeMic: (t) => !!t?.native,
+      nativeMicAvailable: () => native,
+      openNativeMic: async ({ label } = {}) => {
+        if (plugged.size === 0) throw new Error('native microphone failed');
+        const track = new FakeTrack(label ?? 'default');
+        track.native = true;
+        nativeOpened.push(track);
+        return track;
+      },
+      preferredNativeMic: async (_devices, id) => ({ deviceId: id, label: id }),
+    },
+    './soundPreview': { SoundPreview: class {}, PreviewContext: class {} },
+    './micSwitch': micSwitch,
+    './soundboardHotkeys': {
+      hotkeyToString: () => '',
+      normalizeHotkeyMap: () => ({}),
+    },
+  };
+  const exports = {};
+  vm.runInNewContext(
+    transpile('soundboard.ts'),
+    {
+      exports,
+      require: (id) => {
+        if (!(id in mocks)) throw new Error(`Unexpected import: ${id}`);
+        return mocks[id];
+      },
+      localStorage: { getItem: () => null, setItem() {} },
+      MediaStream: FakeStream,
+      Event,
+      setInterval: () => 1,
+      clearInterval() {},
+      setTimeout,
+      console,
+    },
+    { filename: 'soundboard.ts' }
+  );
+  exports.installSoundboard(win);
+  return { sb: exports, win, plugged, opened, nativeOpened, sources, diag };
+}
+
+/** What Element Call / LiveKit does: open the microphone, mute it by disabling the track. */
+const joinCall = async (env) => {
+  const stream = await env.win.navigator.mediaDevices.getUserMedia({ audio: true });
+  const [published] = stream.getAudioTracks();
+  const ended = [];
+  published.addEventListener('ended', () => ended.push(published.readyState));
+  return { published, ended };
+};
+
+test('muted: an unplugged microphone is reopened under the mix, and stays muted', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  call.published.enabled = false; // muted in the call (LiveKit)
+  const [usb] = env.opened;
+  env.plugged.delete('usb');
+  usb.unplug();
+  await flush();
+  const replacement = env.opened[1];
+  assert.equal(replacement.label, 'builtin', 'the default microphone, the preferred one is gone');
+  assert.equal(env.sources[env.sources.length - 1].track, replacement, 'the mix reads the new microphone');
+  assert.equal(call.published.readyState, 'live', 'the published track keeps running');
+  assert.equal(call.published.enabled, false, 'still muted: nothing is sent');
+  assert.deepEqual(call.ended, [], 'the call does not need to re-acquire anything');
+  // unmuting later sends voice from the new microphone again
+  call.published.enabled = true;
+  assert.equal(env.sources[env.sources.length - 1].track.readyState, 'live');
+});
+
+test('no microphone left: the mixed track ends for real, so LiveKit re-acquires it at unmute', async () => {
+  const env = setup({ devices: ['usb'] });
+  const call = await joinCall(env);
+  call.published.enabled = false; // muted, or fully muted (deafen mutes the microphone too)
+  env.plugged.delete('usb');
+  env.opened[0].unplug();
+  await flush();
+  // LiveKit restarts an ended track at unmute (readyState "ended"), and at once when unmuted
+  assert.equal(call.published.readyState, 'ended');
+  assert.deepEqual(call.ended, ['ended']);
+  assert.ok(env.diag.some((l) => /handing it back to the call/.test(l)));
+});
+
+test('a microphone switch running when the device ends does not leave the mix silent', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  // a switch starts (device picker) and waits for the device list ...
+  const switching = env.sb.switchLiveMicrophone();
+  // ... while the microphone under the mix ends
+  env.plugged.delete('usb');
+  env.opened[0].unplug();
+  await switching;
+  await flush();
+  const live = env.sources[env.sources.length - 1].track;
+  assert.equal(live.readyState, 'live', 'the mix reads a working microphone');
+  assert.equal(call.published.readyState, 'live');
+  // every other microphone opened on the way was stopped again
+  env.opened.filter((t) => t !== live).forEach((t) => assert.equal(t.readyState, 'ended'));
+});
+
+test('a switch to a device that is gone while the microphone ended hands it back to the call', async () => {
+  const env = setup({ devices: ['usb'] });
+  const call = await joinCall(env);
+  env.plugged.delete('usb');
+  // the device ends without the event reaching us yet; the picker asks for a switch
+  env.opened[0].readyState = 'ended';
+  assert.equal(await env.sb.switchLiveMicrophone().catch(() => false), false);
+  assert.equal(call.published.readyState, 'ended');
+});
+
+test('macOS native microphone: an ended native capture is reopened natively', async () => {
+  const env = setup({ native: true });
+  const call = await joinCall(env);
+  call.published.enabled = false;
+  assert.equal(env.nativeOpened.length, 1);
+  env.plugged.delete('usb');
+  env.nativeOpened[0].unplug();
+  await flush();
+  assert.equal(env.nativeOpened.length, 2, 'opened natively again, not via WebKit');
+  assert.equal(env.sources[env.sources.length - 1].track, env.nativeOpened[1]);
+  assert.equal(call.published.readyState, 'live');
+  assert.equal(call.published.enabled, false);
+});
+
+test('a device that keeps ending is handed back to the call instead of reopening forever', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  for (let i = 0; i < 4; i += 1) {
+    env.sources[env.sources.length - 1].track.unplug();
+    // eslint-disable-next-line no-await-in-loop
+    await flush();
+  }
+  assert.equal(call.published.readyState, 'ended');
+  assert.ok(env.diag.some((l) => /keeps ending/.test(l)));
+});
