@@ -15,10 +15,23 @@ export type MicSwitchTicket<T> = {
 export class MicSwitchGate<T> {
   private seq = 0;
 
+  private latest?: MicSwitchTicket<T>;
+
   /** Starts a switch for the mixes running now; an older switch is superseded from here on. */
   public begin(running: Iterable<T>): MicSwitchTicket<T> {
     this.seq += 1;
-    return { seq: this.seq, mixes: new Set(running) };
+    this.latest = { seq: this.seq, mixes: new Set(running) };
+    return this.latest;
+  }
+
+  /**
+   * True when a switch newer than `ticket` started for `mix` (R4). That switch decides about the
+   * mix: it puts its microphone in, or, when it fails, ends the mix itself. An older recovery that
+   * fails late must then not end the mix, or the newer switch would lose its new microphone.
+   */
+  public takenOver(ticket: MicSwitchTicket<T> | undefined, mix: T): boolean {
+    if (!ticket || ticket.seq === this.seq || !this.latest) return false;
+    return this.latest.mixes.has(mix);
   }
 
   /** The mixes the switch may still change: none once it is superseded or its call ended. */

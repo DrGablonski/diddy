@@ -55,6 +55,8 @@ const callMic = (embed: CallEmbed): AgentMic => {
         embed.control.setMicrophone(live);
       },
       isDeafened: () => !embed.control.sound,
+      // no automatic re-enable (a microphone restart) while you talk to the agent (R1)
+      hold: (held) => embed.control.holdMicrophone(held),
       setDeafened: (deafened) => {
         if (embed.control.sound === deafened) embed.control.toggleSound(true);
       },

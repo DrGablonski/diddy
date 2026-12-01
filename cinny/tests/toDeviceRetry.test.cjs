@@ -11,17 +11,26 @@ const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
 }).outputText;
 const mod = {};
 vm.runInNewContext(compiled, { exports: mod });
-const { createToDeviceRetry, callKeySlot, isCallKeyForOtherRoom, TO_DEVICE_RETRY_DELAYS_MS } = mod;
+const {
+  createToDeviceRetry,
+  createMembershipHistory,
+  callKeySlot,
+  isCallKeyForOtherRoom,
+  TO_DEVICE_RETRY_DELAYS_MS,
+} = mod;
 
 const ROOM = '!call:x';
 const session = { application: 'm.call', call_id: '', scope: 'm.room' };
-const key = (sender, device, index, k = 'k', room = ROOM) => ({
+const key = (sender, device, index, k = 'k', room = ROOM, memberId = 'uuid') => ({
   type: 'io.element.call.encryption_keys',
   sender,
   content: {
     room_id: room,
     session,
-    member: { claimed_device_id: device, id: 'uuid' },
+    member:
+      memberId === undefined
+        ? { claimed_device_id: device }
+        : { claimed_device_id: device, id: memberId },
     keys: { index, key: k },
   },
 });
@@ -217,4 +226,82 @@ test('messages without a slot never replace each other, and the queue is bounded
   assert.equal(keys.size(), 2);
   assert.equal(keys.slots(), 2, 'keys pushed out of a full queue are forgotten');
   assert.equal(TO_DEVICE_RETRY_DELAYS_MS[0], 2000, 'first retry as before (2 s)');
+});
+
+test('keys of different memberships and legacy keys of one device keep their own slots (R3)', () => {
+  const oldKey = key('@a:x', 'D', 0, 'old', ROOM, 'member-1');
+  const newKey = key('@a:x', 'D', 0, 'new', ROOM, 'member-2');
+  const legacy = key('@a:x', 'D', 0, 'legacy', ROOM, undefined);
+  assert.notEqual(callKeySlot(oldKey), callKeySlot(newKey));
+  assert.notEqual(callKeySlot(legacy), callKeySlot(oldKey));
+  assert.equal(callKeySlot(legacy), callKeySlot(key('@a:x', 'D', 0, 'other', ROOM, undefined)));
+
+  // the new membership's key waits for another try; a late key of the old one does not push it out
+  const retry = createToDeviceRetry(callKeySlot);
+  const waiting = retry.track(newKey);
+  assert.equal(retry.begin(waiting), true);
+  assert.equal(retry.failed(waiting, 0), 'retry');
+  const late = retry.track(oldKey);
+  assert.equal(retry.begin(late), true);
+  retry.delivered(late);
+  assert.equal(retry.size(), 1, 'the new membership key still waits');
+  const [again] = retry.takeAll();
+  assert.equal(again.message.content.keys.key, 'new');
+  assert.equal(retry.begin(again), true);
+});
+
+test('a late key of a replaced membership never reaches the page, also not from the queue (R3)', () => {
+  const history = createMembershipHistory();
+  const oldKey = key('@a:x', 'D', 0, 'old', ROOM, 'member-1');
+  const newKey = key('@a:x', 'D', 0, 'new', ROOM, 'member-2');
+  history.update([{ userId: '@a:x', deviceId: 'D', memberId: 'member-1' }]);
+  assert.equal(history.isOutdatedKey(oldKey), false, 'the current membership');
+  assert.equal(history.isOutdatedKey(newKey), false, 'a membership not seen yet may be the new one');
+
+  const retry = createToDeviceRetry(callKeySlot, undefined, undefined, (m) =>
+    history.isOutdatedKey(m)
+  );
+  const queued = retry.track(oldKey);
+  assert.equal(retry.begin(queued), true);
+  assert.equal(retry.failed(queued, 0), 'retry');
+
+  // fast rejoin: the device now has a new membership
+  history.update([{ userId: '@a:x', deviceId: 'D', memberId: 'member-2' }]);
+  assert.equal(history.isOutdatedKey(oldKey), true);
+  assert.equal(history.isOutdatedKey(newKey), false);
+  const [stale] = retry.takeAll();
+  assert.equal(retry.begin(stale), false, 'the queued old key is refused');
+  assert.equal(retry.slots(), 0);
+
+  // an old key whose hand-over fails after the rejoin is not queued again
+  const history2 = createMembershipHistory();
+  history2.update([{ userId: '@a:x', deviceId: 'D', memberId: 'member-1' }]);
+  const retry2 = createToDeviceRetry(callKeySlot, undefined, undefined, (m) =>
+    history2.isOutdatedKey(m)
+  );
+  const running = retry2.track(oldKey);
+  assert.equal(retry2.begin(running), true);
+  history2.update([{ userId: '@a:x', deviceId: 'D', memberId: 'member-2' }]);
+  assert.equal(retry2.failed(running, 0), 'outdated');
+  assert.equal(retry2.size(), 0);
+
+  // a membership that ended (left, not yet back) is old as well; legacy keys are never judged
+  history.update([]);
+  assert.equal(history.isOutdatedKey(newKey), true);
+  assert.equal(history.isOutdatedKey(key('@a:x', 'D', 0, 'legacy', ROOM, undefined)), false);
+  // the same membership coming back is current again
+  history.update([{ userId: '@a:x', deviceId: 'D', memberId: 'member-2' }]);
+  assert.equal(history.isOutdatedKey(newKey), false);
+  assert.equal(history.isOutdatedKey({ type: 'm.other', sender: '@a:x', content: {} }), false);
+  history.clear();
+  assert.equal(history.isOutdatedKey(oldKey), false);
+});
+
+test('the membership history stays bounded in a long call', () => {
+  const history = createMembershipHistory(3);
+  for (let i = 0; i < 10; i += 1) {
+    history.update([{ userId: '@a:x', deviceId: 'D', memberId: `m${i}` }]);
+  }
+  assert.equal(history.isOutdatedKey(key('@a:x', 'D', 0, 'k', ROOM, 'm8')), true);
+  assert.equal(history.isOutdatedKey(key('@a:x', 'D', 0, 'k', ROOM, 'm0')), false, 'forgotten');
 });

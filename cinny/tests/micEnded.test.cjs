@@ -231,6 +231,7 @@ function setup({ devices = ['usb', 'builtin'], native = false, suppressor } = {}
       setInterval: () => 1,
       clearInterval() {},
       setTimeout,
+      clearTimeout,
       console,
     },
     { filename: 'soundboard.ts' }
@@ -392,4 +393,126 @@ test('an input that ends while the mix is built and cannot be reopened ends the 
   const call = await joinCall(env);
   await flush();
   assert.equal(call.published.readyState, 'ended', 'LiveKit re-acquires it (at once, or at unmute)');
+});
+
+test('an old recovery that fails first does not end the mix a newer switch is still opening (R4)', async () => {
+  const env = setup();
+  const call = await joinCall(env);
+  let rejectRecovery;
+  let resolveSwitch;
+  // the recovery after the unplug waits for the system ...
+  env.gumHooks.push(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectRecovery = reject;
+      })
+  );
+  // ... and so does the switch you start from the device menu meanwhile
+  env.gumHooks.push(
+    () =>
+      new Promise((resolve) => {
+        resolveSwitch = resolve;
+      })
+  );
+  env.plugged.delete('usb'); // the preferred microphone is gone: no fallback inside the recovery
+  env.opened[0].unplug();
+  await flush();
+  assert.ok(rejectRecovery, 'the recovery waits for getUserMedia');
+  const switching = env.sb.switchLiveMicrophone();
+  await flush();
+  assert.ok(resolveSwitch, 'the newer switch waits for getUserMedia');
+  // the old recovery fails first
+  rejectRecovery(new Error('NotReadableError'));
+  await flush();
+  assert.equal(call.published.readyState, 'live', 'the newer switch still decides about the mix');
+  assert.deepEqual(call.ended, []);
+  // the newer switch gets its microphone and puts it under the mix
+  const fresh = new env.FakeTrack('builtin');
+  resolveSwitch(new env.FakeStream([fresh]));
+  assert.equal(await switching, true);
+  assert.equal(fresh.readyState, 'live', 'the new microphone is not dropped');
+  assert.equal(env.sources[env.sources.length - 1].track, fresh, 'the mix reads it');
+  assert.equal(call.published.readyState, 'live');
+});
+
+test('a newer switch that fails after taking over ends the mix itself (R4)', async () => {
+  const env = setup({ devices: ['usb'] });
+  const call = await joinCall(env);
+  let rejectRecovery;
+  let rejectSwitch;
+  env.gumHooks.push(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectRecovery = reject;
+      })
+  );
+  env.gumHooks.push(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectSwitch = reject;
+      })
+  );
+  env.plugged.delete('usb');
+  env.opened[0].unplug();
+  await flush();
+  const switching = env.sb.switchLiveMicrophone().catch(() => false);
+  await flush();
+  rejectRecovery(new Error('NotReadableError'));
+  await flush();
+  assert.equal(call.published.readyState, 'live');
+  rejectSwitch(new Error('NotFoundError'));
+  assert.equal(await switching, false);
+  await flush();
+  assert.equal(call.published.readyState, 'ended', 'no silent live mix is left behind');
+});
+
+test('an input that ends during setup and whose reopen hangs fails the start (R5)', async () => {
+  let env;
+  env = setup({
+    native: true,
+    suppressor: async () => {
+      // the native capture ends while RNNoise loads, and the reopen hangs
+      env.nativeOpened[0].unplug();
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  env.sb.soundboard.setupRecoveryWaitMs = 30;
+  // the reopen goes native again: make it hang
+  const opened = env.nativeOpened;
+  let hang = false;
+  const originalPush = opened.push.bind(opened);
+  opened.push = (track) => {
+    const n = originalPush(track);
+    if (n === 1) hang = true;
+    return n;
+  };
+  env.win.navigator.mediaDevices.enumerateDevices = async () => {
+    if (hang) return new Promise(() => {});
+    return [...env.plugged].map((deviceId) => ({ kind: 'audioinput', deviceId }));
+  };
+  const started = Date.now();
+  await assert.rejects(
+    env.win.navigator.mediaDevices.getUserMedia({ audio: true }),
+    (e) => e.name === 'NotReadableError'
+  );
+  assert.ok(Date.now() - started < 2000, 'bounded');
+  assert.equal(env.sb.soundboard.hasMix(), false, 'no mix is left running');
+  assert.ok(env.diag.some((l) => /did not come back in time/.test(l)));
+});
+
+test('an input that ends during setup and comes back in time is handed out live (R5)', async () => {
+  let env;
+  env = setup({
+    native: true,
+    suppressor: async () => {
+      env.nativeOpened[0].unplug();
+      return { connect() {}, disconnect() {} };
+    },
+  });
+  const stream = await env.win.navigator.mediaDevices.getUserMedia({ audio: true });
+  const [published] = stream.getAudioTracks();
+  // already reopened when getUserMedia resolves, not only later in the background
+  assert.equal(env.nativeOpened.length, 2);
+  assert.equal(env.sources[env.sources.length - 1].track, env.nativeOpened[1]);
+  assert.equal(published.readyState, 'live');
 });

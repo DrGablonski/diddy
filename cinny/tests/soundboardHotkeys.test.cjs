@@ -75,3 +75,33 @@ test('keys the shell handles are left to the shell, also in the focused window (
   assert.match(sync, /if \(shellClips\.current\.has\(id\)\) \{/);
   assert.match(sync, /acceptNativePress\(info\)\)/);
 });
+
+test('macOS shell: a typing key plays nothing while a text field has the focus (R6)', () => {
+  const { typingFlags, playableNativePresses } = hotkeys;
+  const bindings = [
+    { id: 'a', hotkey: parseHotkeyString('Alt+Digit1') }, // Option + 1 types "¡" on macOS
+    { id: 'b', hotkey: parseHotkeyString('Ctrl+Digit2') },
+    { id: 'c', hotkey: parseHotkeyString('F13') },
+  ];
+  assert.deepEqual([...typingFlags(bindings, true)], [true, false, false]);
+  assert.deepEqual([...typingFlags(bindings, false)], [false, false, false], 'Alt types only on macOS');
+  const typing = typingFlags(bindings, true);
+  assert.deepEqual([...playableNativePresses([0, 1, 2], typing, true)], [1, 2]);
+  assert.deepEqual([...playableNativePresses([0, 1, 2], typing, false)], [0, 1, 2]);
+
+  // the page sends the flags with the bindings and reports its focused text field to the shell
+  const sync = fs.readFileSync(
+    path.join(__dirname, '../src/app/components/SoundboardHotkeysSync.tsx'),
+    'utf8'
+  );
+  assert.match(sync, /invoke\('soundboard_hotkeys_bind', \{\s*hotkeys: bindings\.map\(\(b\) => b\.hotkey\),\s*typing,/);
+  assert.match(sync, /invoke\('soundboard_hotkeys_editing', \{ editing \}\)/);
+  assert.match(sync, /playableNativePresses\(answer\.presses, typing, editingHere\)/);
+  // the shell drops them in the same place that gives a press to one window
+  const rs = path.join(__dirname, '../../src-tauri/src/soundboard_hotkeys.rs');
+  if (fs.existsSync(rs)) {
+    const shell = fs.readFileSync(rs, 'utf8');
+    assert.match(shell, /let typed = typing_now && binding\.typing\[index\];/);
+    assert.match(shell, /pub fn soundboard_hotkeys_editing\(window: tauri::Window, editing: bool\)/);
+  }
+});

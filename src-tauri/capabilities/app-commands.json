@@ -34,6 +34,7 @@
     "allow-agent-voice-wait",
     "allow-soundboard-hotkeys-bind",
     "allow-soundboard-hotkeys-wait",
+    "allow-soundboard-hotkeys-editing",
     "allow-hotkey-wait"
   ]
 }

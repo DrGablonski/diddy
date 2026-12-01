@@ -14,6 +14,11 @@
 // window must not replace the first window's shortcuts, and one window's cleanup must not clear
 // the other's. When two windows bind the same key, the window that bound it last (joined its call
 // last) gets the press; when that window lets go, the other one gets the key back.
+//
+// Typing guard (R6): the macOS shell only reads the key state, so it drops presses of keys that
+// type text while a text field has the focus (`typing` flags, `soundboard_hotkeys_editing`). Here
+// globalShortcut takes the key from every window, so a text field never types it and a press goes
+// to exactly one place anyway: the `typing` flags the page sends with the bindings are ignored.
 const { sanitizeHotkey, describeGlobal, sessionKind } = require('./globalHotkey.cjs');
 
 const MAX_HOTKEYS = 64;

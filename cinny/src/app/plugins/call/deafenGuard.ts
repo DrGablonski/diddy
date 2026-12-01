@@ -55,6 +55,10 @@ export type RestartCheck = {
   disposed: boolean;
   /** sound is on (not deafened) */
   sound: boolean;
+  /** agent voice holds the microphone (talking to the agent) */
+  held?: boolean;
+  /** your own microphone wish (a restart's temporary off never changes it) */
+  wanted?: boolean;
   /** media state requests sent since the restart switched the microphone off */
   requestsSince: number;
 };
@@ -67,6 +71,8 @@ export type RestartCheck = {
 export const restartAbortReason = (check: RestartCheck): string | undefined => {
   if (check.disposed) return 'the call ended';
   if (!check.sound) return 'fully muted in between';
+  if (check.held) return 'agent voice holds the microphone';
+  if (check.wanted === false) return 'you muted the microphone in between';
   if (check.requestsSince > 0) return 'the microphone was switched in between';
   return undefined;
 };

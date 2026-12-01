@@ -26,12 +26,7 @@ import {
 import { createNoiseSuppressor, releaseNoiseSuppressor } from './noiseSuppression';
 import { isNativeMic, nativeMicAvailable, openNativeMic, preferredNativeMic } from './nativeMic';
 import { PreviewContext, SoundPreview } from './soundPreview';
-import {
-  createReopenBudget,
-  MicSwitchGate,
-  MicSwitchTicket,
-  recoverEndedMic,
-} from './micSwitch';
+import { createReopenBudget, MicSwitchGate, MicSwitchTicket, recoverEndedMic } from './micSwitch';
 import { hotkeyToString, normalizeHotkeyMap, SoundHotkey } from './soundboardHotkeys';
 
 export type Clip = {
@@ -58,6 +53,22 @@ const blobKey = (id: string) => `clip:${id}`;
 
 /** How often the clock of the mix context is checked, and after how many stops it is given up. */
 const CLOCK_CHECK_MS = 1000;
+
+/**
+ * The input ended while the mix was built: the microphone is opened again before the mixed track
+ * is handed out, but not longer than this. A pending getUserMedia() must not leave the call with a
+ * live mixed track over an ended input (R5).
+ */
+export const SETUP_RECOVERY_WAIT_MS = 4000;
+
+/**
+ * The mix could not get a working microphone while it was set up. Thrown by `mixInto` and passed
+ * on by getUserMedia (never swapped for the plain, ended microphone): the call opens the
+ * microphone again.
+ */
+export class MicSetupError extends Error {
+  public readonly name = 'NotReadableError';
+}
 const MAX_MIXER_STALLS = 2;
 
 /** Keep every microphone entry point on the current voice-processing policy. */
@@ -166,6 +177,12 @@ class Soundboard {
 
   /** Binds a live microphone switch to the mixes (the call) it started for. */
   private micSwitches = new MicSwitchGate<MicMix>();
+
+  /** How long a mix being set up waits for its ended input to come back (SETUP_RECOVERY_WAIT_MS). */
+  public setupRecoveryWaitMs = SETUP_RECOVERY_WAIT_MS;
+
+  /** The switch the recovery of an ended microphone runs per mix (isRecoveryTakenOver). */
+  private recoveryTickets = new WeakMap<MicMix, MicSwitchTicket<MicMix>>();
 
   /** Opens a new microphone under a mix whose microphone ended (set by installSoundboard). */
   private micReopener?: (mix: MicMix) => Promise<boolean>;
@@ -519,7 +536,24 @@ class Soundboard {
    * (micSwitch.ts). A switch that is still running is superseded.
    */
   public beginMicSwitch(only?: MicMix): MicSwitchTicket<MicMix> {
-    return this.micSwitches.begin(only ? [only].filter((m) => this.mixes.has(m)) : this.mixes);
+    const ticket = this.micSwitches.begin(
+      only ? [only].filter((m) => this.mixes.has(m)) : this.mixes
+    );
+    if (only) this.recoveryTickets.set(only, ticket);
+    return ticket;
+  }
+
+  /**
+   * True when a switch newer than the recovery running for `mix` started for it (micSwitch.ts):
+   * the newer switch decides about the mix, the old recovery must not end it (R4).
+   */
+  public isRecoveryTakenOver(mix: MicMix): boolean {
+    return this.micSwitches.takenOver(this.recoveryTickets.get(mix), mix);
+  }
+
+  /** A new recovery for `mix` starts: forget the ticket of an earlier one. */
+  public forgetRecovery(mix: MicMix): void {
+    this.recoveryTickets.delete(mix);
   }
 
   /** True when the microphone under the switch's mix has ended (unplugged, capture ended). */
@@ -582,10 +616,7 @@ class Soundboard {
    * Tries to switch the running microphone to `deviceId` without re-opening it. Only possible with
    * a single mix. Resolves true when the track really reports the new device afterwards.
    */
-  public async applyMicDevice(
-    deviceId: string,
-    ticket: MicSwitchTicket<MicMix>
-  ): Promise<boolean> {
+  public async applyMicDevice(deviceId: string, ticket: MicSwitchTicket<MicMix>): Promise<boolean> {
     const targets = this.micSwitches.targets(ticket, this.mixes);
     if (this.mixes.size !== 1 || targets.length !== 1) return false;
     const [mix] = targets;
@@ -674,19 +705,22 @@ class Soundboard {
     // and silent (LiveKit re-acquires only an ended track, and does not even try while muted):
     // open a new microphone under the mix, else end the mixed track for real (micSwitch.ts).
     const reopenBudget = createReopenBudget();
-    const onMicEnded = (evt?: Event) => {
+    const onMicEnded = (evt?: Event): Promise<unknown> | undefined => {
       const ended = (evt?.target as MediaStreamTrack | null) ?? currentMic;
       ended.removeEventListener('ended', onMicEnded);
-      if (stopped || ended !== currentMic) return;
+      if (stopped || ended !== currentMic) return undefined;
       diag(`mic mixer: the microphone ended (${currentMic.label || 'unknown'}); opening it again`);
       const reopen = this.micReopener;
+      this.forgetRecovery(mix);
       // Settled once anything else put a microphone under the mix (a switch from the device menu)
-      // or the mix ended: then an old recovery must not end the working replacement.
-      const settled = () => stopped || currentMic !== ended;
+      // or the mix ended: then an old recovery must not end the working replacement. Also while a
+      // newer switch for this mix still runs: it decides (puts its microphone in, or ends the mix
+      // itself when it fails); ending the mix now would make it drop its new microphone (R4).
+      const settled = () => stopped || currentMic !== ended || this.isRecoveryTakenOver(mix);
       const failUnlessSettled = () => {
         if (!settled()) mix.fail();
       };
-      recoverEndedMic(
+      return recoverEndedMic(
         {
           reopen: () => (reopen ? reopen(mix) : Promise.resolve(false)),
           fail: failUnlessSettled,
@@ -763,8 +797,27 @@ class Soundboard {
     };
     mic.addEventListener('ended', onMicEnded);
     mic.removeEventListener('ended', onEndedWhileBuilding);
-    // Ended while the mix was built: never hand out a live track over a dead input.
-    if (endedWhileBuilding || mic.readyState === 'ended') onMicEnded();
+    // Ended while the mix was built: never hand out a live track over a dead input. Wait for the
+    // reopen (bounded); a reopen that hangs fails the start, so the call opens the microphone
+    // again instead of publishing a live, silent track (R5).
+    if (endedWhileBuilding || mic.readyState === 'ended') {
+      const recovery = onMicEnded();
+      if (recovery) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finished = await Promise.race([
+          recovery.then(() => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), this.setupRecoveryWaitMs);
+          }),
+        ]);
+        clearTimeout(timer);
+        if (!finished) {
+          diag('mic mixer: the microphone ended during setup and did not come back in time');
+          mixed.stop();
+          throw new MicSetupError('the microphone ended while the call mixer was set up');
+        }
+      }
+    }
 
     const result = new MediaStream([mixed]);
     stream.getVideoTracks().forEach((track) => result.addTrack(track));
@@ -948,6 +1001,8 @@ export const installSoundboard = (win: Window | null | undefined) => {
         try {
           return await soundboard.mixInto(nativeStream, usedAudio);
         } catch (e) {
+          // the plain microphone ended as well: let the call open it again
+          if (e instanceof MicSetupError) throw e;
           // eslint-disable-next-line no-console
           console.warn('[soundboard] using the plain microphone:', e);
           return nativeStream;
@@ -993,6 +1048,8 @@ export const installSoundboard = (win: Window | null | undefined) => {
     try {
       return await soundboard.mixInto(stream, usedAudio);
     } catch (e) {
+      // the plain microphone ended as well: let the call open it again
+      if (e instanceof MicSetupError) throw e;
       // Never break the call over the soundboard: fall back to the plain microphone.
       // eslint-disable-next-line no-console
       console.warn('[soundboard] using the plain microphone:', e);

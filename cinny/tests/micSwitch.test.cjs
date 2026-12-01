@@ -55,3 +55,16 @@ test('the soundboard drops and stops a superseded microphone', () => {
   assert.match(source, /if \(superseded\(track\)\) return true;/);
   assert.match(source, /soundboard\.replaceMic\(track, ticket\)/);
 });
+
+test('a newer switch for the same mix takes over an older recovery (R4)', () => {
+  const gate = new MicSwitchGate();
+  const recovery = gate.begin(['mixA']);
+  assert.equal(gate.takenOver(recovery, 'mixA'), false, 'nothing newer yet');
+  assert.equal(gate.takenOver(undefined, 'mixA'), false, 'no recovery ran');
+  // the recovery of another mix does not take over mix A
+  gate.begin(['mixB']);
+  assert.equal(gate.takenOver(recovery, 'mixA'), false);
+  // a switch from the device menu covers all running mixes
+  gate.begin(['mixA', 'mixB']);
+  assert.equal(gate.takenOver(recovery, 'mixA'), true);
+});

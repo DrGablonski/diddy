@@ -582,3 +582,24 @@ export const nativeHandledClips = (
  * window owns, and the keydown path leaves those keys to the shell (nativeHandledClips).
  */
 export const acceptNativePress = (info: SoundboardBindInfo): boolean => info.path !== 'window';
+
+/**
+ * Per binding: whether its key types text in a focused text field (`isTypingHotkey`). Sent to the
+ * macOS shell with the bindings: it reads the key state and does not take the key, so while a text
+ * field of any Diddy window has the focus it gives presses of these keys to no window (R6), the
+ * same rule as the keydown path (`pickHotkeyClip`). The Linux / Windows shell grabs the key, so
+ * the text field never gets it there and it needs no such rule.
+ */
+export const typingFlags = (bindings: { hotkey: SoundHotkey }[], mac: boolean): boolean[] =>
+  bindings.map((binding) => isTypingHotkey(binding.hotkey, mac));
+
+/**
+ * The shell presses that may play a clip here. While a text field of this window has the focus,
+ * presses of typing keys are dropped: the key types there. Covers shells that do not know the
+ * editing report yet; the shell itself also drops them for every window (R6).
+ */
+export const playableNativePresses = (
+  presses: number[],
+  typing: boolean[],
+  editingHere: boolean
+): number[] => (editingHere ? presses.filter((index) => !typing[index]) : presses);

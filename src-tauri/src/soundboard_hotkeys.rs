@@ -6,7 +6,14 @@
 //! must not replace the first window's shortcuts, and one window's cleanup must not clear the
 //! other's. When two windows bind the same key, the window that bound it last (joined its call
 //! last) gets the press; when that window lets go, the other one gets the key back.
-use std::collections::HashMap;
+//!
+//! Typing guard (R6): the key state is read, not taken, so the focused window still types the key.
+//! A shortcut that types text (Option + 1 = "¡", see isTypingHotkey in soundboardHotkeys.ts) must
+//! then not also play a clip. Every window reports whether a text field of it has the focus
+//! (`soundboard_hotkeys_editing`); while one does, presses of typing keys go to no window. That
+//! decision sits here, where a press is given to exactly one window, so it also holds when the
+//! window that owns the key is another one than the window you type in.
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +54,8 @@ struct Binding {
     generation: u64,
     seq: u64,
     keys: Vec<Option<Hotkey>>,
+    /// the key types text in a focused text field (decided by the page, isTypingHotkey)
+    typing: Vec<bool>,
     previous: Vec<bool>,
 }
 
@@ -57,6 +66,8 @@ struct Registry {
     generations: u64,
     ranks: u64,
     windows: HashMap<String, Binding>,
+    /// windows whose focused element is a text field right now (any window, in a call or not)
+    editing: HashSet<String>,
 }
 
 impl Registry {
@@ -68,7 +79,7 @@ impl Registry {
         })
     }
 
-    fn bind(&mut self, label: &str, keys: Vec<Option<Hotkey>>, pressed: impl Fn(&Hotkey) -> bool) -> BindInfo {
+    fn bind(&mut self, label: &str, keys: Vec<Option<Hotkey>>, typing: Vec<bool>, pressed: impl Fn(&Hotkey) -> bool) -> BindInfo {
         self.generations += 1;
         if keys.is_empty() {
             self.windows.remove(label);
@@ -82,6 +93,7 @@ impl Registry {
             rank: old.as_ref().map_or(self.ranks, |b| b.rank),
             generation: self.generations,
             seq: old.as_ref().map_or(0, |b| b.seq),
+            typing: (0..keys.len()).map(|i| typing.get(i).copied().unwrap_or(false)).collect(),
             keys,
             previous,
         };
@@ -96,6 +108,16 @@ impl Registry {
 
     fn forget(&mut self, label: &str) {
         self.windows.remove(label);
+        self.editing.remove(label);
+    }
+
+    /// A window reports whether one of its text fields has the focus.
+    fn set_editing(&mut self, label: &str, editing: bool) {
+        if editing {
+            self.editing.insert(label.to_string());
+        } else {
+            self.editing.remove(label);
+        }
     }
 
     /// One look at the keys for `label`; presses count only for keys this window owns.
@@ -107,11 +129,14 @@ impl Registry {
             Some(binding) => return WaitAnswer { generation: binding.generation, seq: binding.seq, presses: Vec::new() },
             None => return WaitAnswer { generation: 0, seq: 0, presses: Vec::new() },
         };
+        let typing_now = !self.editing.is_empty();
         let binding = self.windows.get_mut(label).expect("checked above");
         let mut presses = Vec::new();
         for index in 0..binding.keys.len() {
             let down = binding.keys[index].as_ref().is_some_and(&pressed);
-            if down && !binding.previous[index] && owned[index] {
+            // a text field has the focus: the key types there, so it plays nothing (R6)
+            let typed = typing_now && binding.typing[index];
+            if down && !binding.previous[index] && owned[index] && !typed {
                 presses.push(index);
             }
             binding.previous[index] = down;
@@ -184,9 +209,17 @@ fn usable(key: Hotkey, supported: impl Fn(&str) -> bool) -> Option<Hotkey> {
 }
 
 #[tauri::command]
-pub fn soundboard_hotkeys_bind(window: tauri::Window, hotkeys: Vec<Hotkey>) -> BindInfo {
+pub fn soundboard_hotkeys_bind(window: tauri::Window, hotkeys: Vec<Hotkey>, typing: Option<Vec<bool>>) -> BindInfo {
     let keys = hotkeys.into_iter().take(64).map(|key| usable(key, native::supported)).collect();
-    state().lock().unwrap_or_else(|e| e.into_inner()).bind(window.label(), keys, native::pressed)
+    // an older page does not send it: no key counts as typing (as before)
+    let typing = typing.unwrap_or_default();
+    state().lock().unwrap_or_else(|e| e.into_inner()).bind(window.label(), keys, typing, native::pressed)
+}
+
+/// The window's focused element is a text field (true) or not any more (false), see R6 above.
+#[tauri::command]
+pub fn soundboard_hotkeys_editing(window: tauri::Window, editing: bool) {
+    state().lock().unwrap_or_else(|e| e.into_inner()).set_editing(window.label(), editing);
 }
 
 #[tauri::command]
@@ -233,15 +266,15 @@ mod tests {
     fn two_windows_keep_their_own_bindings() {
         let board = Keyboard::new();
         let mut reg = Registry::default();
-        let a = reg.bind("main", vec![Some(key("KeyA"))], board.pressed());
-        let b = reg.bind("conn-2", vec![Some(key("KeyB"))], board.pressed());
+        let a = reg.bind("main", vec![Some(key("KeyA"))], Vec::new(), board.pressed());
+        let b = reg.bind("conn-2", vec![Some(key("KeyB"))], Vec::new(), board.pressed());
         assert_eq!(a.bound, vec![true]);
         assert_eq!(b.bound, vec![true]);
         board.set("KeyA", true);
         assert_eq!(reg.poll("main", a.generation, board.pressed()).presses, vec![0]);
         assert!(reg.poll("conn-2", b.generation, board.pressed()).presses.is_empty());
         // the first window's call ends: the second keeps its key
-        reg.bind("main", Vec::new(), board.pressed());
+        reg.bind("main", Vec::new(), Vec::new(), board.pressed());
         assert_eq!(reg.poll("main", a.generation, board.pressed()).generation, 0);
         board.set("KeyB", true);
         assert_eq!(reg.poll("conn-2", b.generation, board.pressed()).presses, vec![0]);
@@ -251,15 +284,15 @@ mod tests {
     fn a_shared_key_goes_to_the_window_that_bound_it_last_then_back() {
         let board = Keyboard::new();
         let mut reg = Registry::default();
-        let first = reg.bind("main", vec![Some(key("KeyA"))], board.pressed());
-        let second = reg.bind("conn-2", vec![Some(key("KeyC")), Some(key("KeyA"))], board.pressed());
+        let first = reg.bind("main", vec![Some(key("KeyA"))], Vec::new(), board.pressed());
+        let second = reg.bind("conn-2", vec![Some(key("KeyC")), Some(key("KeyA"))], Vec::new(), board.pressed());
         assert_eq!(second.bound, vec![true, true]);
         board.set("KeyA", true);
         assert!(reg.poll("main", first.generation, board.pressed()).presses.is_empty());
         assert_eq!(reg.poll("conn-2", second.generation, board.pressed()).presses, vec![1]);
         board.set("KeyA", false);
         // a re-bind of the first window does not steal the key
-        let again = reg.bind("main", vec![Some(key("KeyA")), Some(key("KeyD"))], board.pressed());
+        let again = reg.bind("main", vec![Some(key("KeyA")), Some(key("KeyD"))], Vec::new(), board.pressed());
         assert_eq!(again.bound, vec![false, true]);
         // the lost key is still watched natively: the focused page leaves it to the poll
         assert_eq!(again.native, vec![true, true]);
@@ -274,10 +307,39 @@ mod tests {
     fn a_stale_poll_sees_the_new_generation() {
         let board = Keyboard::new();
         let mut reg = Registry::default();
-        let old = reg.bind("main", vec![Some(key("KeyA"))], board.pressed());
-        let new = reg.bind("main", vec![Some(key("KeyB"))], board.pressed());
+        let old = reg.bind("main", vec![Some(key("KeyA"))], Vec::new(), board.pressed());
+        let new = reg.bind("main", vec![Some(key("KeyB"))], Vec::new(), board.pressed());
         assert_ne!(old.generation, new.generation);
         assert_eq!(reg.poll("main", old.generation, board.pressed()).generation, new.generation);
+    }
+
+    #[test]
+    fn a_typing_key_plays_nothing_while_any_window_types_in_a_text_field() {
+        let board = Keyboard::new();
+        let mut reg = Registry::default();
+        // Option + 1 types "¡" on macOS (typing), Control + 2 does not
+        let typing = Hotkey { code: "Digit1".into(), ctrl: false, alt: true, shift: false, meta: false };
+        let info = reg.bind("main", vec![Some(typing), Some(key("Digit2"))], vec![true, false], board.pressed());
+        // the chat editor of another window (not in a call) has the focus
+        reg.set_editing("conn-2", true);
+        board.set("Digit1", true);
+        board.set("Digit2", true);
+        assert_eq!(reg.poll("main", info.generation, board.pressed()).presses, vec![1]);
+        // still held when the editor loses the focus: no late press
+        reg.set_editing("conn-2", false);
+        assert!(reg.poll("main", info.generation, board.pressed()).presses.is_empty());
+        board.set("Digit1", false);
+        board.set("Digit2", false);
+        reg.poll("main", info.generation, board.pressed());
+        board.set("Digit1", true);
+        assert_eq!(reg.poll("main", info.generation, board.pressed()).presses, vec![0]);
+        // a closed window's editing state goes with it
+        board.set("Digit1", false);
+        reg.poll("main", info.generation, board.pressed());
+        reg.set_editing("conn-3", true);
+        reg.forget("conn-3");
+        board.set("Digit1", true);
+        assert_eq!(reg.poll("main", info.generation, board.pressed()).presses, vec![0]);
     }
 
     #[test]
