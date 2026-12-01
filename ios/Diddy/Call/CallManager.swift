@@ -80,7 +80,9 @@ final class CallManager: ObservableObject {
     private var closingCalls: [ObjectIdentifier: Bool] = [:] {
         didSet { refreshCallFlags() }
     }
-    /// The teardown of the last call that ended; a new call starts only once it is over.
+    /// The media teardown of the last call that ended; a new call starts only once it is over.
+    /// The rest of hanging up (telling the computer, taking the membership back) goes on apart
+    /// from it (R5): a slow homeserver must not hold up the next call.
     private var teardown: Task<Void, Never>?
     /// Joins and leaves in the order they came: a join that waited for the last call to end
     /// starts only if nothing newer came meanwhile.
@@ -230,19 +232,24 @@ final class CallManager: ObservableObject {
         Soundboard.shared.stop()
         // At once, so a connect() that is still running stops at its next step.
         session.beginClosing()
-        let task = Task { [weak self] in
+        let media = Task { [weak self] in
             await session.stopMedia()
             self?.closingCalls[id] = nil
             // Nothing goes out any more and the call let go of the audio session: in the background,
             // keep running for notifications now, not only after the homeserver answered below.
             BackgroundKeepAlive.shared.refresh()
+        }
+        // The homeserver part runs on without anyone waiting for it. Its empty membership took
+        // its place in line when hanging up began (beginClosing), so a next call in the same
+        // room writes after it, and an old `{}` can never clear the new membership.
+        Task {
+            await media.value
             await session.disconnect()
             DiagLog.shared.write("call: left")
-            // The call released the audio session; in the background, keep running for notifications.
             BackgroundKeepAlive.shared.refresh()
         }
-        teardown = task
-        return task
+        teardown = media
+        return media
     }
 
     // MARK: Ringing
@@ -517,6 +524,8 @@ final class CallSession: NSObject, ObservableObject {
     private var leaving = false
     /// Stopping the capture and leaving LiveKit (beginClosing); runs once, everyone waits for it.
     private var mediaRelease: Task<Void, Never>?
+    /// The empty membership of hanging up, in line from the moment hanging up began.
+    private var retraction: Task<Void, Never>?
     private var observers: Set<AnyCancellable> = []
     private var membershipEventId: String?
     private var declineHandle: TaskHandle?
@@ -778,6 +787,25 @@ final class CallSession: NSObject, ObservableObject {
         reactionHandle = nil
         extras.stop()
         mediaRelease = Task { await self.releaseMedia() }
+        // In line at once, behind every write of this call and before any write of a later call
+        // for the same state key; it goes out only after the media stopped.
+        let release = mediaRelease
+        retraction = membershipWrites.enqueue { [self] () -> Void in
+            await release?.value
+            guard self.membershipRetraction.takeRetraction() else { return }
+            self.membershipCreatedTs = nil
+            do {
+                _ = try await self.matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: self.stateKey,
+                                                                content: "{}", requestConfigOverride: Self.membershipRequestConfig)
+            } catch {
+                DiagLog.shared.write("call: membership not taken back: \(error.friendlyMessage)")
+            }
+        }
+    }
+
+    /// Every membership write is bounded (MembershipWrites.retryLimit / attemptTimeoutMs).
+    private static var membershipRequestConfig: RequestConfigOverride {
+        RequestConfigOverride(retryLimit: MembershipWrites.retryLimit, timeout: MembershipWrites.attemptTimeoutMs)
     }
 
     /// Local capture (screen share, camera) ends before the room goes away; leaving LiveKit ends
@@ -806,15 +834,10 @@ final class CallSession: NSObject, ObservableObject {
         // Deactivating it here raced with the running engine.
     }
 
-    /// Sends the empty membership, once, behind every write that is still running (also one that
-    /// ended after hanging up), and only if a write went out at all.
+    /// Waits for the empty membership: once, behind every write that is still running (also one
+    /// that ended after hanging up), and only if a write went out at all (see beginClosing).
     private func retractMembership() async {
-        await membershipWrites.run { [self] () -> Void in
-            guard self.membershipRetraction.takeRetraction() else { return }
-            self.membershipCreatedTs = nil
-            _ = try? await self.matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: self.stateKey,
-                                                             content: "{}", requestConfigOverride: nil)
-        }
+        await retraction?.value
     }
 
     // MARK: Controls
@@ -1865,7 +1888,8 @@ final class CallSession: NSObject, ObservableObject {
         let json = String(data: try JSONSerialization.data(withJSONObject: content), encoding: .utf8) ?? "{}"
         // From here on the write may arrive, even if it fails: hanging up takes it back, after it.
         membershipRetraction.willWrite()
-        let eventId = try await matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: stateKey, content: json, requestConfigOverride: nil)
+        let eventId = try await matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: stateKey, content: json,
+                                                             requestConfigOverride: Self.membershipRequestConfig)
         membershipEventId = eventId
         membershipCreatedTs = created
         // Hung up during the write: the empty membership of disconnect() comes after it in line.

@@ -74,13 +74,21 @@ final class SerialTaskQueue {
 
     /// Runs `operation` once everything queued before it has finished, and returns its result.
     func run<T>(_ operation: @escaping @MainActor () async -> T) async -> T {
+        await enqueue(operation).value
+    }
+
+    /// Takes the place in line now (without awaiting anything), runs `operation` in its turn.
+    /// For a step whose order matters before its caller can await (the empty membership of
+    /// hanging up must be in line before the next call's first write).
+    @discardableResult
+    func enqueue<T>(_ operation: @escaping @MainActor () async -> T) -> Task<T, Never> {
         let previous = tail
         let task = Task { @MainActor () -> T in
             await previous?.value
             return await operation()
         }
         tail = Task { @MainActor in _ = await task.value }
-        return await task.value
+        return task
     }
 
     /// Waits for everything queued so far.
@@ -93,9 +101,18 @@ final class SerialTaskQueue {
 /// across calls: the first write, the 3-hourly refresh, the fresh membership of the key
 /// recovery and the empty one of hanging up go out strictly in order. So a write of a call that
 /// ended can never land after the first write of the next call in the same room.
+///
+/// Each write is bounded (R5): a slow or rate-limiting homeserver (HTTP 429) cannot hold the line
+/// for minutes. The SDK gives up after `retryLimit` retries of at most `attemptTimeoutMs` each;
+/// the write is never abandoned while it may still land, so the order holds.
 @MainActor
 enum MembershipWrites {
     private static var queues: [String: SerialTaskQueue] = [:]
+
+    /// Retries of one membership write after the first try (Rust SDK `RequestConfigOverride`).
+    nonisolated static let retryLimit: UInt64 = 2
+    /// One attempt of a membership write, in ms.
+    nonisolated static let attemptTimeoutMs: UInt64 = 10_000
 
     static func key(accountId: String, roomId: String, stateKey: String) -> String {
         "\(accountId)\n\(roomId)\n\(stateKey)"

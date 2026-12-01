@@ -186,6 +186,32 @@ do {
     check(!old.takeRetraction(), "the old call takes its membership back only once")
 }
 
+// R5: you hang up and join the same room again at once. The old call's empty membership takes
+// its place in line when hanging up begins (before its media stopped and before the companion
+// sign-off, which may hang); the new call does not wait for it, and its first write still lands last.
+do {
+    let queue = MembershipWrites.queue(accountId: "a", roomId: "!r5:hs", stateKey: "_@me:hs_DEV_m.call")
+    @MainActor final class Server { var membership = "old"; var log: [String] = [] }
+    let server = Server()
+    var retraction = MembershipRetraction()
+    retraction.willWrite()
+    let mediaStopped = Task { @MainActor in await sleepMs(30); server.log.append("media stopped") }
+    // beginClosing: in line at once, waits for the media inside its turn
+    let empty = queue.enqueue {
+        await mediaStopped.value
+        if retraction.takeRetraction() { await sleepMs(40); server.membership = "{}"; server.log.append("{}") }
+    }
+    // the companion sign-off of the old call hangs; the new call starts after the media stopped
+    await mediaStopped.value
+    server.log.append("new call starts")
+    await queue.run { server.membership = "new"; server.log.append("new") }
+    await empty.value
+    check(server.membership == "new", "an old {} never clears the newer call's membership: \(server.membership)")
+    check(server.log == ["media stopped", "new call starts", "{}", "new"], "order: \(server.log)")
+}
+check(MembershipWrites.retryLimit <= 3 && MembershipWrites.attemptTimeoutMs * (MembershipWrites.retryLimit + 1) <= 60_000,
+      "a membership write is bounded (no minutes-long wait behind a slow homeserver)")
+
 do {
     var never = MembershipRetraction()
     check(!never.takeRetraction(), "nothing written: nothing to take back")
