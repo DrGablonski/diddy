@@ -224,6 +224,28 @@ enum SendLaterLogic {
         item.route == .server || !sending.contains(item.id)
     }
 
+    enum CancelCheck: Equatable {
+        /// Still saved as it was shown: it can be removed (and its text edited).
+        case remove
+        /// Gone or replaced since the row was drawn (sent, cancelled, edited elsewhere): nothing
+        /// to remove, and its old text must not come back into the composer.
+        case gone
+        /// Being handed to the server right now.
+        case beingSent
+    }
+
+    /// Cancel or Edit of a row drawn earlier: only the entry as it was shown (same id and
+    /// content, i.e. the same generation) is removed. A late tap after the message went out finds
+    /// nothing and must not load the sent text for editing.
+    static func cancelCheck(_ shown: Scheduled, in items: [Scheduled], sending: Set<String>) -> CancelCheck {
+        guard let saved = items.first(where: { $0.id == shown.id }),
+              saved.route == shown.route, saved.roomId == shown.roomId, saved.delayId == shown.delayId,
+              saved.contentJSON == shown.contentJSON, saved.replyEventId == shown.replyEventId,
+              saved.sendAt == shown.sendAt
+        else { return .gone }
+        return canChange(saved, sending: sending) ? .remove : .beingSent
+    }
+
     enum Attempt: Equatable {
         /// The server took it.
         case sent

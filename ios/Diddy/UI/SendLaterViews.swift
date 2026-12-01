@@ -191,7 +191,7 @@ struct ScheduledMessagesSheet: View {
                         let locked = row.local.map { !store.canChange($0) } ?? false
                         HStack(spacing: 16) {
                             if let local = row.local {
-                                Button { run(row) { try await store.cancel(local); onEdit(local) } } label: {
+                                Button { run(row) { onEdit(try await store.takeForEdit(local)) } } label: {
                                     Label(L("settings.deviceTile.edit"), systemImage: "pencil")
                                 }
                                 .disabled(locked)

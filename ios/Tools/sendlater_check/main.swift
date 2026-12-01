@@ -150,6 +150,20 @@ do {
     check(L.handOver(batch[1], in: L.markSending(batch, ids: sending, now: now))?.sendingSince == now,
           "being marked as sent is no change")
 
+    // R10: the row was drawn, the message went out, the lock was released; a late Edit/Cancel tap
+    // of the old row finds nothing to remove and must not load the sent text for editing.
+    let shown = item("e", .local, 100)
+    check(L.cancelCheck(shown, in: [shown], sending: []) == .remove, "still saved as shown: removed")
+    let afterSend = L.afterAttempt(L.markSending([shown], ids: ["e"], now: now), id: "e", attempt: .sent, now: now)
+    check(L.cancelCheck(shown, in: afterSend, sending: []) == .gone, "sent meanwhile: nothing to remove, no edit")
+    check(L.cancelCheck(shown, in: [shown], sending: ["e"]) == .beingSent, "being sent: wait")
+    var replaced = shown
+    replaced.contentJSON = "{\"body\":\"new\"}"
+    check(L.cancelCheck(shown, in: [replaced], sending: []) == .gone, "changed since the row was drawn: not this one")
+    let retried = L.afterAttempt(L.markSending([shown], ids: ["e"], now: now), id: "e", attempt: .failed, now: now)
+    check(L.cancelCheck(shown, in: retried, sending: []) == .gone, "a failed send moved its time: the old row is stale")
+    check(L.cancelCheck(retried[0], in: retried, sending: []) == .remove, "the redrawn row can be cancelled")
+
     // older saves without the field still load
     let old = #"[{"id":"x","accountId":"a","roomId":"!r","sendAt":0,"createdAt":0,"route":"local","reason":"chosen-local","contentJSON":"{}","draftText":""}]"#
     let loaded = try? JSONDecoder().decode([L.Scheduled].self, from: Data(old.utf8))
