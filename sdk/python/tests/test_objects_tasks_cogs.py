@@ -501,3 +501,44 @@ async def test_no_start_path_overlaps_a_run_that_is_still_ending():
     assert_drained_first()
     job.cancel()
     await settle()
+
+
+async def test_cancel_ends_a_run_whose_body_swallows_the_cancel():
+    seen = []
+    swallowed = set()
+
+    @tasks.loop(seconds=0.01)
+    async def job(tag):
+        seen.append(tag)
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            if tag in swallowed:                # only once per run, so a failing test ends
+                raise
+            swallowed.add(tag)
+            return                              # the callback swallows the cancel
+
+    job.start("old")
+    await asyncio.sleep(0.02)                   # inside the body
+    job.cancel()
+    await asyncio.sleep(0.03)
+    seen.clear()
+    new = job.start("new")
+    await asyncio.sleep(0.1)
+    # the old run ended instead of looping on, and the new run began with its own arguments
+    assert seen and set(seen) == {"new"}, seen
+    assert job._task is new and job.is_running()
+
+    # two cancelled runs in a row plus a pending restart: the restart still begins
+    job.cancel()
+    await asyncio.sleep(0.005)
+    job.start("again")
+    job.cancel()
+    seen.clear()
+    third = job.restart("restarted")
+    await asyncio.sleep(0.15)
+    assert seen and set(seen) == {"restarted"}, seen
+    assert job._task is third and job.is_running()
+    job.cancel()
+    await asyncio.sleep(0.06)
+    assert not job.is_running()

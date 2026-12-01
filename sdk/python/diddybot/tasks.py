@@ -167,6 +167,9 @@ class Loop:
 
     def cancel(self) -> None:
         """End now, also in the middle of a run."""
+        # Also ends the old run when its body catches the CancelledError and returns: otherwise
+        # it would loop on with the old arguments and a later start() would wait for it forever.
+        self._stopping = True
         if self._waiting_old:
             self._drop_pending()
             return
@@ -184,8 +187,7 @@ class Loop:
             # an earlier restart is still waiting for the old run: replace only its pending start
             self._drop_pending()
         elif self._task is not None and not self._task.done():
-            self._stopping = True  # ends the old run even if its body swallows the cancel
-            self.cancel()
+            self.cancel()  # also sets _stopping: ends the old run even if its body swallows the cancel
         self._task = None
         return self.start(*args, **kwargs)
 
