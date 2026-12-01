@@ -15,6 +15,8 @@ import java.util.Base64
  */
 object CallLogic {
     const val MEMBER_EVENT_TYPE = "org.matrix.msc3401.call.member"
+    /** The newer MatrixRTC membership (MSC4143), a sticky event (MSC4354), not room state. */
+    const val RTC_MEMBER_EVENT_TYPE = "org.matrix.msc4143.rtc.member"
     const val KEYS_EVENT_TYPE = "io.element.call.encryption_keys"
     const val NOTIFICATION_EVENT_TYPE = "org.matrix.msc4075.rtc.notification"
     const val MEMBERSHIP_EXPIRY_MS = 4L * 60 * 60 * 1000
@@ -181,6 +183,13 @@ object CallLogic {
         return result
     }
 
+    /**
+     * A device ID that names one device. `*` means every device of the user to the to-device API
+     * (the Matrix SDK expands it), so a membership with it would authorize all of them.
+     */
+    fun concreteDevice(deviceId: String?): Boolean =
+        !deviceId.isNullOrBlank() && deviceId != "*" && deviceId.none { it.isWhitespace() || it.isISOControl() }
+
     /** Only current Matrix memberships authorize media keys. SFU identities alone never do. */
     fun authorizedDevices(events: List<Map<String, Any?>>, now: Long) = authorizedMemberships(events, now).keys
 
@@ -192,21 +201,123 @@ object CallLogic {
     fun keyMembers(events: List<Map<String, Any?>>, now: Long, ownIdentity: String): Map<String, Long> =
         authorizedMemberships(events, now) - ownIdentity
 
+    /** Users whose room membership is `join`, from `/state`. */
+    fun joinedUsers(events: List<Map<String, Any?>>): Set<String> =
+        events.filter { it["type"] == "m.room.member" && it["content"].obj()?.get("membership") == "join" }
+            .mapNotNull { it["state_key"].str() }.toSet()
+
     /** The live call memberships (legacy identity to `created_ts`) of joined room members. */
     fun authorizedMemberships(events: List<Map<String, Any?>>, now: Long): Map<String, Long> {
-        val joined = events.filter { it["type"] == "m.room.member" && it["content"].obj()?.get("membership") == "join" }
-            .mapNotNull { it["state_key"].str() }.toSet()
+        val joined = joinedUsers(events)
         return events.filter { it["type"] == MEMBER_EVENT_TYPE }.mapNotNull { event ->
             val sender = event["sender"].str()?.takeIf { it in joined } ?: return@mapNotNull null
             val content = event["content"].obj() ?: return@mapNotNull null
             if (content["application"] != "m.call" || content["scope"] != "m.room" || content["call_id"] != "") return@mapNotNull null
-            val device = content["device_id"].str()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val device = content["device_id"].str()?.takeIf { concreteDevice(it) } ?: return@mapNotNull null
             val created = content["created_ts"].long() ?: event["origin_server_ts"].long() ?: return@mapNotNull null
             val expires = content["expires"].long()?.takeIf { it > 0 } ?: return@mapNotNull null
             if (created > now + 60_000 || now - created >= expires) return@mapNotNull null
             identity(sender, device) to created
         }.toMap()
     }
+
+    /** A live sticky event of the room (the Matrix SDK's `Room.stickyEvents`), JSON parsed. */
+    data class Sticky(val sender: String, val eventType: String, val expiresAt: Long, val event: Map<String, Any?>)
+
+    /** A membership of the newer kind: the device, its `member.id` and when it was sent. */
+    data class RtcMember(val userId: String, val deviceId: String, val memberId: String, val created: Long) {
+        /** The device as our key recipients name it ("@user:server:DEVICE"). */
+        val device get() = identity(userId, deviceId)
+        /** Its LiveKit identity (matrix-js-sdk `computeRtcIdentityRaw`). */
+        val liveKitIdentity get() = rtcBackendIdentity(userId, deviceId, memberId)
+    }
+
+    /**
+     * The live `org.matrix.msc4143.rtc.member` memberships of joined room members, read like
+     * matrix-js-sdk 41.7 (`checkRtcMembershipData`, `isValidMembership`): the room call's slot
+     * (`m.call#ROOM`, or `m.call#` from before the rename), `member.user_id` equal to the sender, a
+     * concrete `member.device_id`, a `member.id`, and the sticky event not expired. A leave is a
+     * sticky event with only its key and fails these checks. `created`: the event's
+     * `origin_server_ts` (js-sdk `createdTs` for this kind), so a rejoin counts as a new membership.
+     */
+    fun rtcMemberships(stickies: List<Sticky>, joined: Set<String>, now: Long): List<RtcMember> = stickies.mapNotNull { sticky ->
+        if (sticky.eventType != RTC_MEMBER_EVENT_TYPE || sticky.expiresAt <= now || sticky.sender !in joined) return@mapNotNull null
+        val content = sticky.event["content"].obj() ?: return@mapNotNull null
+        val application = content["application"].obj() ?: return@mapNotNull null
+        if (application["type"] != "m.call") return@mapNotNull null
+        val slot = content["slot_id"].str() ?: return@mapNotNull null
+        if (slot != "m.call#ROOM" && slot != "m.call#") return@mapNotNull null
+        val member = content["member"].obj() ?: return@mapNotNull null
+        if (member["user_id"].str() != sticky.sender) return@mapNotNull null
+        val device = member["device_id"].str()?.takeIf { concreteDevice(it) } ?: return@mapNotNull null
+        val memberId = member["id"].str() ?: return@mapNotNull null
+        if (content["rtc_transports"] !is List<*>) return@mapNotNull null
+        val created = sticky.event["origin_server_ts"].long() ?: return@mapNotNull null
+        RtcMember(sticky.sender, device, memberId, created)
+    }
+
+    /**
+     * Everyone who may get our key, from both kinds of membership, without this device:
+     * - [devices]: device ("@user:server:DEVICE") to the `created_ts` of its membership;
+     * - [legacy]: devices with a legacy membership (their LiveKit identity is the device itself);
+     * - [liveKit]: the LiveKit identity of each newer membership to its device, the one mapping of
+     *   hashed identities that comes from Matrix (departures, resends; it authorizes nobody else).
+     * A device with both kinds counts with its legacy membership.
+     */
+    data class CallMembers(val devices: Map<String, Long>, val legacy: Set<String>, val liveKit: Map<String, String>)
+
+    fun callMembers(events: List<Map<String, Any?>>, stickies: List<Sticky>, now: Long, ownIdentity: String): CallMembers {
+        val legacy = authorizedMemberships(events, now) - ownIdentity
+        val rtc = rtcMemberships(stickies, joinedUsers(events), now).filter { it.device != ownIdentity }
+        val devices = LinkedHashMap(legacy)
+        for (member in rtc.sortedBy { it.created }) if (member.device !in legacy) devices[member.device] = member.created
+        return CallMembers(devices, legacy.keys, rtc.associate { it.liveKitIdentity to it.device })
+    }
+
+    /**
+     * The device ("@user:server:DEVICE") behind a LiveKit identity: the identity itself when it is
+     * a legacy one, else a newer membership's identity ([liveKit]), else a verified key's ([book]).
+     * Only for matching departures and resends against Matrix memberships; never adds a recipient.
+     */
+    fun deviceFor(identity: String, liveKit: Map<String, String>, book: CallRules.IdentityBook?): String? {
+        split(identity)?.let { (user, device) -> return identity(user, device) }
+        liveKit[identity]?.let { return it }
+        return book?.owner(identity)?.let { (user, device) -> identity(user, device) }
+    }
+
+    /**
+     * Who is away after our own reconnect. LiveKit drops every participant when it reconnects fully
+     * and restores the ones still there from the join response, without ParticipantConnected; so
+     * departures while reconnecting are not counted, and afterwards the participant lists decide:
+     * a device there before and missing now left, one there now is back.
+     */
+    fun awayAfterReconnect(away: Set<String>, before: Set<String>, now: Set<String>): Set<String> = (away + (before - now)) - now
+
+    /**
+     * Whether a new key sent to [sentTo] (device to membership `created_ts` then) may be put to use:
+     * every recipient still has that membership and has not left the media server since. Else a
+     * device that left during the rotation would have the key; it is dropped for a fresh one.
+     */
+    fun candidateStillValid(sentTo: Map<String, Long>, members: Map<String, Long>, away: Set<String>): Boolean =
+        sentTo.all { (device, created) -> members[device] == created && device !in away }
+
+    /** Which of [targets] (devices) a to-device send reached, from the SDK's `failures` (user to device IDs). */
+    data class Delivery(val served: Set<String>, val failed: Set<String>)
+
+    fun delivery(targets: Set<String>, failures: Map<String, List<String>>): Delivery {
+        val failed = targets.filter { target ->
+            val (user, device) = split(target) ?: return@filter true
+            failures[user]?.let { device in it || "*" in it } == true
+        }.toSet()
+        return Delivery(targets - failed, failed)
+    }
+
+    /**
+     * A new key reached part of the devices: used anyway when anyone got it (the others get it
+     * again with the same slot every round until it arrives, like ios KeyResendQueue), not when
+     * it reached nobody (the old key stays and the rotation is tried again).
+     */
+    fun rotationUsable(delivery: Delivery): Boolean = delivery.failed.isEmpty() || delivery.served.isNotEmpty()
 
     /**
      * Who gets our key and whether a new one is due, as Element Call's rollout
@@ -230,11 +341,34 @@ object CallLogic {
     /** Element Call sends a new key first and encrypts with it this much later. */
     const val USE_KEY_DELAY_MS = 1000L
 
+    /** New keys in a row for one rotation while devices keep leaving during it (CallLogic.candidateStillValid). */
+    const val ROTATION_ATTEMPTS = 3
+
+    /**
+     * The key slot new senders of each identity start with (LiveKit reads it when a track is
+     * published, `KeyProvider.getLatestKeyIndex`). A key set with `current = false` (a key used
+     * later, or the random key of a paused slot) leaves it alone.
+     */
+    class SenderSlots {
+        private val indices = mutableMapOf<String, Int>()
+        fun installed(identity: String, index: Int, current: Boolean) {
+            if (current) indices[identity] = index
+        }
+        fun use(identity: String, index: Int) {
+            indices[identity] = index
+        }
+        fun latest(identity: String) = indices[identity] ?: 0
+    }
+
     /** Element Call counts key slots up (0, 1 ... 255, 0); one slot when the sender cannot switch. */
     fun nextKeyIndex(current: Int, senderCanSwitch: Boolean) = if (senderCanSwitch) (current + 1) % KEY_RING_SIZE else current
 
     /** Devices (legacy identities) behind LiveKit identities of the legacy kind, to resend our key to. */
     fun devicesFor(identities: Collection<String>, members: Set<String>) = identities.filter { it in members }.toSet()
+
+    /** The member devices behind LiveKit identities of any kind ([deviceFor]), to resend our key to. */
+    fun devicesFor(identities: Collection<String>, members: Set<String>, liveKit: Map<String, String>, book: CallRules.IdentityBook?) =
+        identities.mapNotNull { deviceFor(it, liveKit, book) }.filter { it in members }.toSet()
 
     /** Standard or URL-safe base64, with or without padding. */
     fun decodeBase64(text: String): ByteArray? {
@@ -294,7 +428,8 @@ object CallLogic {
      * Remote tracks LiveKit cannot decrypt (`E2EEState.MISSING_KEY` / `DECRYPTION_FAILED`): the
      * sender encrypts with a slot we have no key for, e.g. the key message of a rotation got lost
      * while an older key of theirs is set. Per identity and track, until the track decrypts again
-     * or goes away; such identities count as missing a key for [MissingKeyWatch].
+     * or goes away (unsubscribed, unpublished, or the participant left); such identities count as
+     * missing a key for [MissingKeyWatch].
      */
     class KeyTrouble {
         private val tracks = mutableMapOf<String, MutableSet<String>>()
@@ -313,6 +448,19 @@ object CallLogic {
         /** Forgets participants that left. */
         fun retain(remote: Set<String>) {
             tracks.keys.retainAll(remote)
+        }
+
+        /** A track was unsubscribed or unpublished: its state no longer says anything. */
+        fun forget(identity: String, trackSid: String) = update(identity, trackSid, failing = false)
+
+        /** Keeps only tracks still subscribed (identity to its subscribed track sids). */
+        fun retainTracks(subscribed: Map<String, Set<String>>) {
+            val iterator = tracks.entries.iterator()
+            while (iterator.hasNext()) {
+                val (identity, set) = iterator.next()
+                set.retainAll(subscribed[identity] ?: emptySet())
+                if (set.isEmpty()) iterator.remove()
+            }
         }
 
         val identities: Set<String> get() = tracks.keys.toSet()
@@ -402,6 +550,8 @@ object CallLogic {
         val result = linkedMapOf<String, MutableList<String>>()
         for (identity in identities) {
             val (user, device) = split(identity) ?: continue
+            // `*` would reach every device of the user (Matrix SDK), not one member.
+            if (!concreteDevice(device)) continue
             result.getOrPut(user) { mutableListOf() } += device
         }
         return result

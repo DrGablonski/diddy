@@ -311,7 +311,7 @@ object WatchProtocol {
     fun recipients(devices: List<WatchDevice>, ownUserId: String, onlyUser: String? = null): Map<String, List<String>> {
         val map = linkedMapOf<String, MutableList<String>>()
         for (device in devices) {
-            if (device.userId == ownUserId || device.deviceId.isEmpty()) continue
+            if (device.userId == ownUserId || !CallLogic.concreteDevice(device.deviceId)) continue
             if (onlyUser != null && device.userId != onlyUser) continue
             val list = map.getOrPut(device.userId) { mutableListOf() }
             if (device.deviceId !in list) list += device.deviceId

@@ -339,6 +339,12 @@ private fun ConnectedCall(session: CallSession, title: String, navigator: Naviga
                         if (result.resultCode == Activity.RESULT_OK && data != null) scope.launch { session.startScreenShare(data) }
                     }
                     TextButton(onClick = {
+                        // Too late (the computer stopped waiting or called it off): no dialog;
+                        // startScreenShare checks again when the dialog returns.
+                        if (!session.mediaMayStartNow()) {
+                            session.lastError = CallSession.COMPUTER_STOPPED_WAITING
+                            return@TextButton
+                        }
                         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                         projection.launch(manager.createScreenCaptureIntent())
                     }) { Text("Share This Screen") }

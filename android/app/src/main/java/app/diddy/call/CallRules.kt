@@ -66,6 +66,14 @@ object CallRules {
         return Playback(if (silenced) 0.0 else personVolume, true)
     }
 
+    /**
+     * Whether a remote track is received at all. Auto-subscribe is off: LiveKit starts an audio
+     * track before it reports it (TrackSubscribed), so an unwatched share's sound would play for
+     * a moment. Everything else is subscribed as soon as it is announced; a screen share's sound
+     * only by the playback rule (while you watch that share).
+     */
+    fun subscribed(shareAudio: Boolean, playback: Playback?) = !shareAudio || playback?.enabled == true
+
     // MARK: Microphone
 
     /**
@@ -81,6 +89,52 @@ object CallRules {
 
     /** The voice may pass only when it is wanted and the track is really on. */
     fun voiceOpen(wanted: Boolean, trackOn: Boolean) = wanted && trackOn
+
+    /**
+     * The voice gate on the microphone track, read on the audio thread for every buffer. It sits on
+     * the track before LiveKit starts it (the first publish starts capture inside
+     * `setMicrophoneEnabled`). [opened]: the last settled microphone sync let the voice through;
+     * [wanted]: the wish right now, set the moment mute, deafen or the computer's command changes
+     * it. The voice passes only when both say so, so a deafen during a publish or after a
+     * settled sync silences it at the next buffer without waiting for the track change.
+     */
+    class VoiceSwitch {
+        @Volatile var opened = false
+        @Volatile var wanted = false
+        val passes: Boolean get() = opened && wanted
+    }
+
+    /**
+     * App sound of a shared screen: LiveKit's ScreenAudioCapturer opens its AudioRecord only in the
+     * first audio callback and releases it after a read error, without telling anyone. So the
+     * indicator is tied to what really arrives: [confirmed] after the first captured buffer,
+     * [failed] after [missLimit] callbacks in a row without one (before or after the start).
+     * Called on the audio thread; [step] returns a change to report, else null.
+     */
+    class AppSoundWatch(private val missLimit: Int = 150) {
+        enum class Change { CONFIRMED, FAILED }
+
+        private var misses = 0
+        @Volatile var confirmed = false
+            private set
+        @Volatile var failed = false
+            private set
+
+        fun step(captured: Boolean): Change? {
+            if (captured) {
+                misses = 0
+                if (confirmed && !failed) return null
+                confirmed = true
+                failed = false
+                return Change.CONFIRMED
+            }
+            if (failed) return null
+            if (++misses < missLimit) return null
+            failed = true
+            confirmed = false
+            return Change.FAILED
+        }
+    }
 
     /**
      * The microphone track and its gate. App sound of a shared screen is mixed into the microphone
