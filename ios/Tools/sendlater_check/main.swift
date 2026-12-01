@@ -113,6 +113,34 @@ do {
     check(L.nextDueIn([item("s", .server, 5, delayId: "x")], now: Date(timeIntervalSince1970: 0)) == nil, "server ones are not timed here")
     check(items[0].body == "hi", "body from the content")
 }
+
+// MARK: Hand-off without losing a message
+
+do {
+    let now = Date(timeIntervalSince1970: 500)
+    let items = [item("a", .local, 100), item("b", .local, 900), item("s", .server, 100, delayId: "d")]
+    let marked = L.markSending(items, ids: ["a", "s"], now: now)
+    check(marked.count == 3, "nothing removed before the server took it")
+    check(marked[0].sendingSince == now, "due one marked as being sent")
+    check(marked[1].sendingSince == nil && marked[2].sendingSince == nil, "others untouched, server ones never")
+    let again = L.markSending(marked, ids: ["a"], now: Date(timeIntervalSince1970: 600))
+    check(again[0].sendingSince == now, "the first attempt's time is kept")
+    check(L.due(marked, now: now).map(\.id) == ["a"], "still due after a restart: tried again")
+    check(L.transactionId(marked[0]) == L.transactionId(items[0]) && L.transactionId(items[0]) == "diddy-later-a",
+          "every attempt has the same transaction id")
+
+    check(L.afterAttempt(marked, id: "a", attempt: .sent, now: now).map(\.id) == ["b", "s"], "sent: gone")
+    check(L.afterAttempt(marked, id: "a", attempt: .impossible, now: now).map(\.id) == ["b", "s"], "impossible: gone")
+    let failed = L.afterAttempt(marked, id: "a", attempt: .failed, now: now)
+    check(failed.map(\.id) == ["a", "b", "s"], "failed: kept in place")
+    check(failed[0].sendingSince == nil && failed[0].sendAt == now.addingTimeInterval(L.retryAfter), "failed: due again in a minute")
+    check(L.afterAttempt([items[1]], id: "a", attempt: .failed, now: now).map(\.id) == ["b"], "cancelled meanwhile: not brought back")
+
+    // older saves without the field still load
+    let old = #"[{"id":"x","accountId":"a","roomId":"!r","sendAt":0,"createdAt":0,"route":"local","reason":"chosen-local","contentJSON":"{}","draftText":""}]"#
+    let loaded = try? JSONDecoder().decode([L.Scheduled].self, from: Data(old.utf8))
+    check(loaded?.first?.sendingSince == nil && loaded?.first?.id == "x", "older save loads")
+}
 check(!L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 120)), "two minutes is on time")
 check(L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 121)), "later is late")
 do {

@@ -167,8 +167,9 @@ final class ScheduledMessageStore: ObservableObject {
         if item.route == .server, let delayId = item.delayId {
             try await serverAction(delayId, action: "send") { self.remove([item.id]) }
         } else {
-            remove([item.id])
-            await sendLocal(item)
+            // already on its way (it came due meanwhile): sending it again would post it twice
+            guard !sendingIds.contains(item.id), items.contains(where: { $0.id == item.id }) else { return }
+            await deliver([item], dueAt: nil)
         }
     }
 
@@ -221,37 +222,60 @@ final class ScheduledMessageStore: ObservableObject {
     }
 
     private func sendDue() {
-        let now = Date()
-        let due = SendLaterLogic.due(items, now: now).filter { !sendingIds.contains($0.id) }
+        let due = SendLaterLogic.due(items, now: Date()).filter { !sendingIds.contains($0.id) }
         guard !due.isEmpty else { return }
-        due.forEach { sendingIds.insert($0.id) }
-        remove(Set(due.map(\.id)))
-        for item in due {
-            Task {
-                await sendLocal(item)
-                if SendLaterLogic.wasSentLate(sendAt: item.sendAt, sentAt: now) {
-                    let when = SendLaterLogic.formatSendAt(item.sendAt, now: now, clock: ChatSettings.time)
-                    lateNotices[item.roomId] = "A scheduled message was sent late: it was due \(when), but Diddy was not open."
-                }
-                sendingIds.remove(item.id)
+        // taken at once, so the next timer round does not pick them again
+        sendingIds.formUnion(due.map(\.id))
+        Task { await deliver(due, dueAt: Date()) }
+    }
+
+    /// Hands local messages to the server. They stay saved, marked as being sent, until the server
+    /// took them: an app ended in between sends them on the next start instead of losing them.
+    /// `dueAt`: when the timer found them due (for the "sent late" notice); nil for "Send Now".
+    private func deliver(_ batch: [Scheduled], dueAt: Date?) async {
+        let ids = Set(batch.map(\.id))
+        sendingIds.formUnion(ids)
+        items = SendLaterLogic.markSending(items, ids: ids, now: Date())
+        save()
+        for item in batch {
+            let attempt = await sendLocal(item)
+            items = SendLaterLogic.afterAttempt(items, id: item.id, attempt: attempt, now: Date())
+            save()
+            sendingIds.remove(item.id)
+            if attempt == .sent, let dueAt, SendLaterLogic.wasSentLate(sendAt: item.sendAt, sentAt: dueAt) {
+                let when = SendLaterLogic.formatSendAt(item.sendAt, now: dueAt, clock: ChatSettings.time)
+                lateNotices[item.roomId] = "A scheduled message was sent late: it was due \(when), but Diddy was not open."
             }
         }
     }
 
-    private func sendLocal(_ item: Scheduled) async {
-        guard let room = account?.room(item.roomId), room.membership() == .joined else {
+    private func sendLocal(_ item: Scheduled) async -> SendLaterLogic.Attempt {
+        guard let account, let room = account.room(item.roomId), room.membership() == .joined else {
             lateNotices[item.roomId] = "A scheduled message could not be sent: you are no longer in this chat."
-            return
+            return .impossible
         }
         do {
-            _ = try await room.sendRaw(eventType: "m.room.message", content: item.contentJSON, requestConfigOverride: nil)
+            // only a room known to be unencrypted goes the plain way; unknown counts as encrypted
+            if (try? await room.latestEncryptionState()) != .notEncrypted {
+                // only the SDK can encrypt; it picks its own transaction id, so an app ended
+                // right after the server took the message may send it once more on the next start
+                _ = try await room.sendRaw(eventType: "m.room.message", content: item.contentJSON, requestConfigOverride: nil)
+            } else {
+                // the same transaction id on every attempt: the server posts it only once
+                guard let data = item.contentJSON.data(using: .utf8),
+                      let content = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                    lateNotices[item.roomId] = "A scheduled message could not be sent: its content is damaged."
+                    return .impossible
+                }
+                let txnId = SendLaterLogic.transactionId(item)
+                _ = try await account.clientRequest("/_matrix/client/v3/rooms/\(Self.path(item.roomId))/send/m.room.message/\(Self.path(txnId))",
+                                                    body: content, method: "PUT")
+            }
+            return .sent
         } catch {
             // Keep it and try again in a minute (no network, sync not ready yet).
-            var retry = item
-            retry.sendAt = Date().addingTimeInterval(60)
-            items.append(retry)
-            save()
             lateNotices[item.roomId] = "A scheduled message could not be sent yet (\(error.friendlyMessage)). Diddy tries again in a minute."
+            return .failed
         }
     }
 
