@@ -1662,14 +1662,16 @@ final class CallSession: NSObject, ObservableObject {
     /// message may get lost) until it answers `confirmed`, calls it off (`end`), or the wait runs
     /// out (CompanionProtocol.joinGate). Nothing is sent to the call meanwhile.
     private func awaitCompanionConfirmation(_ companion: Companion) async -> Bool {
-        let joinedAt = Date().timeIntervalSince1970
+        // Monotonic, also across sleep (Q8): a confirmation counts by when it arrived.
+        let joinedAt = CompanionProtocol.monotonicSeconds
         var lastAsked = -Double.infinity
         while !closed {
-            let now = Date().timeIntervalSince1970
+            let now = CompanionProtocol.monotonicSeconds
             let service = CompanionService.shared
-            switch CompanionProtocol.joinGate(confirmsJoin: true, confirmed: service.isConfirmed(companion.requestId),
+            switch CompanionProtocol.joinGate(confirmsJoin: true, confirmedAt: service.confirmedAt(companion.requestId),
                                               cancelled: service.isCancelled(companion.requestId),
-                                              deadline: companion.deadline, joinedAt: joinedAt, now: now) {
+                                              deadline: companion.deadline, wallNow: Date().timeIntervalSince1970,
+                                              joinedAt: joinedAt, now: now) {
             case .start:
                 DiagLog.shared.write("companion: the computer confirmed the join")
                 return true

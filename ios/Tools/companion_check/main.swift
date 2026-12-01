@@ -111,19 +111,24 @@ do {
     check(!state.contains("awaiting_confirm"), "normal states do not carry it")
 
     // the computer called it off while the phone joined: nothing starts, even before the deadline
-    check(C.joinGate(confirmsJoin: true, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 101) == .wait,
-          "joined: wait for the computer")
-    check(C.joinGate(confirmsJoin: true, confirmed: true, cancelled: false, deadline: 200, joinedAt: 100, now: 102) == .start,
-          "confirmed: media starts")
-    check(C.joinGate(confirmsJoin: true, confirmed: true, cancelled: true, deadline: 200, joinedAt: 100, now: 102) == .leave,
-          "called off: leave")
-    check(C.joinGate(confirmsJoin: true, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 100 + C.confirmWaitSeconds) == .leave,
-          "no confirmation in time: leave without media")
+    func gate(confirmsJoin: Bool = true, confirmedAt: Double? = nil, cancelled: Bool = false, wallNow: Double = 101,
+              now: Double) -> C.JoinGate {
+        C.joinGate(confirmsJoin: confirmsJoin, confirmedAt: confirmedAt, cancelled: cancelled, deadline: 200, wallNow: wallNow,
+                   joinedAt: 100, now: now)
+    }
+    check(gate(now: 101) == .wait, "joined: wait for the computer")
+    check(gate(confirmedAt: 102, now: 102) == .start, "confirmed: media starts")
+    check(gate(confirmedAt: 102, cancelled: true, now: 102) == .leave, "called off: leave")
+    check(gate(now: 100 + C.confirmWaitSeconds) == .leave, "no confirmation in time: leave without media")
+    // Q8: suspended in the background; on resume the late confirmation is processed before the wait loop runs
+    check(gate(confirmedAt: 100 + C.confirmWaitSeconds + 5, now: 100 + C.confirmWaitSeconds + 6) == .leave,
+          "a confirmation that arrived after the 20 s starts nothing")
+    check(gate(confirmedAt: 110, now: 300) == .start, "one that arrived in time counts, however late the loop looks")
     // an older computer never confirms: the old behaviour, so its phone is never left without media
-    check(C.joinGate(confirmsJoin: false, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 101) == .start,
-          "older computer: start at once")
-    check(C.joinGate(confirmsJoin: false, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 200) == .leave,
-          "older computer: the request's deadline still counts")
+    check(gate(confirmsJoin: false, wallNow: 101, now: 101) == .start, "older computer: start at once")
+    check(gate(confirmsJoin: false, wallNow: 200, now: 101) == .leave, "older computer: the request's deadline still counts")
+    let first = C.monotonicSeconds
+    check(C.monotonicSeconds >= first, "the monotonic clock never goes back")
 }
 
 // Q3: while the computer has not confirmed, nothing starts; its switches meanwhile count at the start.
