@@ -1,0 +1,135 @@
+// Self-test of the Linux helper's mixer and ownership rules (system-audio-mix.h), no libpulse needed.
+// Built and run by tests/systemAudioNative.test.cjs; prints "ok <n>" and exits 0, or names the failure.
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#include "system-audio-mix.h"
+
+static int checks;
+#define CHECK(condition) do { checks++; if (!(condition)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
+
+static Jitter j;
+static float frames[CAPACITY * CHANNELS];
+
+static void fill(size_t count, float value) {
+    for (size_t i = 0; i < count * CHANNELS; i++) frames[i] = value;
+    jitter_push(&j, frames, count);
+}
+static int mix(float *out) {
+    memset(out, 0, sizeof(float) * BLOCK * CHANNELS);
+    return jitter_mix(&j, out);
+}
+
+static int test_jitter(void) {
+    float block[BLOCK * CHANNELS];
+    memset(&j, 0, sizeof(j));
+    // Waits for two blocks before playing.
+    fill(BLOCK + 100, 0.5f);
+    CHECK(!mix(block) && block[0] == 0);
+    fill(BLOCK - 100, 0.5f);
+    CHECK(mix(block) && block[0] == 0.5f && block[BLOCK * CHANNELS - 1] == 0.5f);
+    CHECK(j.count == BLOCK);
+    CHECK(mix(block));
+    // Less than one block: pauses, keeps the partial block, never plays it half.
+    fill(100, 0.25f);
+    CHECK(!mix(block) && block[0] == 0 && j.count == 100 && j.underruns == 1);
+    // Now buffers one block more before playing again.
+    CHECK(j.start_blocks == START_BLOCKS + 1);
+    fill(2 * BLOCK, 0.25f);
+    CHECK(!mix(block));
+    fill(BLOCK, 0.25f);
+    CHECK(mix(block) && block[0] == 0.25f);
+    // The start level is bounded.
+    for (int i = 0; i < 20; i++) { j.count = 0; j.playing = 1; mix(block); }
+    CHECK(j.start_blocks == MAX_START_BLOCKS);
+    // Holes are silence, non-finite samples are zero.
+    memset(&j, 0, sizeof(j));
+    jitter_push(&j, NULL, 2 * BLOCK);
+    frames[0] = NAN; frames[1] = INFINITY;
+    jitter_push(&j, frames, 1);
+    CHECK(j.samples[2 * BLOCK * CHANNELS] == 0 && j.samples[2 * BLOCK * CHANNELS + 1] == 0);
+    // A producer running ahead is cut back to the start level, keeping the newest audio.
+    memset(&j, 0, sizeof(j));
+    fill((HIGH_WATER_BLOCKS + 2) * BLOCK, 0.1f);
+    fill(BLOCK, 0.9f);
+    CHECK(mix(block) && j.trims == 1 && block[0] == 0.1f);
+    CHECK(j.count == (size_t)(START_BLOCKS - 1) * BLOCK);
+    CHECK(mix(block) && block[0] == 0.9f);
+    // Capacity overflow drops the oldest frames.
+    memset(&j, 0, sizeof(j));
+    fill(CAPACITY + 10, 0.3f);
+    CHECK(j.count == CAPACITY);
+    // Two applications add up.
+    Jitter a, b;
+    memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
+    for (size_t i = 0; i < 2 * BLOCK * CHANNELS; i++) frames[i] = 0.25f;
+    jitter_push(&a, frames, 2 * BLOCK);
+    jitter_push(&b, frames, 2 * BLOCK);
+    memset(block, 0, sizeof(block));
+    CHECK(jitter_mix(&a, block) && jitter_mix(&b, block) && block[7] == 0.5f);
+    return 0;
+}
+
+static int test_clock(void) {
+    uint64_t deadline = 1000000;
+    CHECK(blocks_due(&deadline, 999999) == 0 && deadline == 1000000);
+    CHECK(blocks_due(&deadline, 1000000) == 1 && deadline == 1010000);
+    // 25 ms late: this tick plus two missed ones, and the schedule stays on its grid.
+    CHECK(blocks_due(&deadline, 1035000) == 3 && deadline == 1040000);
+    // A long stall: at most MAX_CATCHUP blocks, then the clock restarts from now.
+    CHECK(blocks_due(&deadline, 2000000) == MAX_CATCHUP && deadline == 2010000);
+    return 0;
+}
+
+// Fake namespace: PIDs 100..199 are Diddy's tree, 200..299 other visible processes, the rest unknown.
+static PidPlace fake_place(long pid, void *context) {
+    (void)context;
+    if (pid >= 100 && pid < 200) return PID_IN_TREE;
+    if (pid >= 200 && pid < 300) return PID_OUTSIDE;
+    return PID_UNKNOWN;
+}
+
+static int test_ownership(void) {
+    Self self = { "diddy", "machine-a", "host-a" };
+    Owner o;
+#define OWNER(...) (o = (Owner){ __VA_ARGS__ }, exclusion(&o, &self, fake_place, NULL))
+    // Diddy's own capture streams and tree: never.
+    CHECK(OWNER("app.diddy.desktop.capture", "250", NULL, "x", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "150", NULL, "chrome", NULL, NULL) != NULL);
+    // Sandboxed Diddy: the credentials PID is the host's, the reported one is Diddy's.
+    CHECK(OWNER(NULL, "150", "900001", "diddy", NULL, NULL) != NULL);
+    // ...and either PID in the tree is enough.
+    CHECK(OWNER(NULL, "250", "150", "firefox", NULL, NULL) != NULL);
+    // A visible process outside the tree: captured.
+    CHECK(OWNER(NULL, "250", NULL, "firefox", NULL, NULL) == NULL);
+    // Flatpak app (own PID namespace): pipewire.sec.pid places it outside.
+    CHECK(OWNER(NULL, "2", "260", "spotify", NULL, NULL) == NULL);
+    // Flatpak app without credentials, PID not visible here: other binary, captured.
+    CHECK(OWNER(NULL, "900002", NULL, "spotify", "machine-a", "host-a") == NULL);
+    // Sandboxed Diddy, host app not visible: captured.
+    CHECK(OWNER(NULL, "900003", "900004", "vlc", NULL, NULL) == NULL);
+    // Not visible and Diddy's binary name: fail closed.
+    CHECK(OWNER(NULL, "900005", NULL, "diddy", "machine-a", "host-a") != NULL);
+    // Unless it plays on another machine or container.
+    CHECK(OWNER(NULL, "900005", NULL, "diddy", "machine-b", NULL) == NULL);
+    CHECK(OWNER(NULL, "900005", NULL, "diddy", NULL, "host-b") == NULL);
+    // Nothing known: fail closed (as before).
+    CHECK(OWNER(NULL, NULL, NULL, NULL, NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "garbage", NULL, NULL, NULL, NULL) != NULL);
+    Self unknown = { "", "machine-a", "host-a" };
+    o = (Owner){ NULL, "900006", NULL, "spotify", NULL, NULL };
+    CHECK(exclusion(&o, &unknown, fake_place, NULL) != NULL);
+    // The real /proc walk: this process is inside its parent's tree, init is not.
+    long root = getppid();
+    CHECK(proc_place(getpid(), &root) == PID_IN_TREE);
+    long self_root = getpid();
+    CHECK(proc_place(1, &self_root) == PID_OUTSIDE);
+    CHECK(proc_place(0x7ffffff0, &self_root) == PID_UNKNOWN);
+    return 0;
+}
+
+int main(void) {
+    if (test_jitter() || test_clock() || test_ownership()) return 1;
+    printf("ok %d\n", checks);
+    return 0;
+}
