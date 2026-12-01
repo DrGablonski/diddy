@@ -1,7 +1,15 @@
 package app.diddy.call
 
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -19,7 +27,11 @@ import kotlinx.coroutines.withTimeout
  * - once a newer session of the same room has started a write, an older session's leave is
  *   dropped, so a quick rejoin is not cleared by the old call's `{}`;
  * - every request is bounded ([REQUEST_TIMEOUT_MS]), so a slow homeserver holds up this queue
- *   only that long. The leave runs outside the call switch (CallManager), after media stopped.
+ *   only that long. The leave runs outside the call switch (CallManager), after media stopped;
+ * - a leave that timed out is not abandoned: its `{}` may still reach the server after a newer
+ *   session's join. It goes on in the background, and once it has returned or failed (whatever
+ *   it did is in the room state then) the session that owns the membership now is told
+ *   ([Token.onDisplaced]) to read its state key again and write it anew when it was cleared.
  * Android only (ios CallSession has its own ordering).
  */
 object MembershipWriter {
@@ -33,13 +45,21 @@ object MembershipWriter {
     class Token internal constructor(internal val slotKey: String) {
         @Volatile var left = false
             internal set
+        /**
+         * An older session's `{}` that had timed out has finished after this session wrote:
+         * the membership may have been cleared. Called while this session has not left.
+         */
+        @Volatile var onDisplaced: (() -> Unit)? = null
     }
 
     private class Slot {
         val mutex = Mutex()
         /** The session whose membership is (or may be) in the room state: the last one that started a write. */
-        var owner: Token? = null
+        @Volatile var owner: Token? = null
     }
+
+    /** Leaves that timed out and still run (they may yet reach the server). */
+    private val strays = CoroutineScope(SupervisorJob())
 
     private val slots = mutableMapOf<String, Slot>()
 
@@ -77,18 +97,44 @@ object MembershipWriter {
      * empty state when this session started the current one ([alsoIfUnwritten]: also when nobody
      * did), never over a newer session's membership. True when sent.
      */
-    suspend fun leave(token: Token, alsoIfUnwritten: Boolean, timeoutMs: Long = REQUEST_TIMEOUT_MS, send: suspend () -> Unit): Boolean {
+    suspend fun leave(
+        token: Token,
+        alsoIfUnwritten: Boolean,
+        timeoutMs: Long = REQUEST_TIMEOUT_MS,
+        background: CoroutineScope = strays,
+        send: suspend () -> Unit,
+    ): Boolean {
         val slot = slot(token.slotKey)
         return slot.mutex.withLock {
             token.left = true
             val owner = slot.owner
             if (!CallRules.membershipLeaveAllowed(ownerIsSelf = owner === token, ownerIsNone = owner == null, alsoIfUnwritten)) return@withLock false
+            // Its own job (on the caller's dispatcher), so a timeout leaves it running: its effect
+            // is known only once it ends. Failures are kept in the result, never cancel the scope.
+            val dispatcher = currentCoroutineContext()[ContinuationInterceptor] ?: EmptyCoroutineContext
+            val request: Deferred<Result<Unit>> = background.async(dispatcher) { runCatching { send() } }
             try {
-                bounded(timeoutMs, send)
+                withContext(NonCancellable) {
+                    try {
+                        withTimeout(timeoutMs) { request.await() }.getOrThrow()
+                    } catch (e: TimeoutCancellationException) {
+                        background.launch(dispatcher) {
+                            runCatching { request.await() }
+                            strayLeaveFinished(slot, token)
+                        }
+                        throw TimedOut()
+                    }
+                }
             } finally {
                 if (slot.owner === token) slot.owner = null
             }
             true
         }
+    }
+
+    /** A timed-out `{}` of [leaver] has ended: the session writing now checks its membership. */
+    private fun strayLeaveFinished(slot: Slot, leaver: Token) {
+        val owner = slot.owner ?: return
+        if (CallRules.repairAfterStrayLeave(ownerIsLeaver = owner === leaver, ownerLeft = owner.left)) owner.onDisplaced?.invoke()
     }
 }

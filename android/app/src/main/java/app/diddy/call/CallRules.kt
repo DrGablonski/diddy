@@ -175,6 +175,15 @@ object CallRules {
     /** A membership write of a session that has left is dropped (MembershipWriter). */
     fun membershipWriteAllowed(left: Boolean) = !left
 
+    /**
+     * A timed-out leave `{}` of an older session finished (MembershipWriter): the session that wrote
+     * since and is still in the call checks (and rewrites) its membership; nobody else.
+     */
+    fun repairAfterStrayLeave(ownerIsLeaver: Boolean, ownerLeft: Boolean) = !ownerIsLeaver && !ownerLeft
+
+    /** A `call.member` state content that no longer holds a membership (`{}`, or missing). */
+    fun membershipCleared(content: Map<String, Any?>?) = content == null || content["application"] == null
+
     /** The leave's empty state: over our own membership, or none, never over a newer session's. */
     fun membershipLeaveAllowed(ownerIsSelf: Boolean, ownerIsNone: Boolean, alsoIfUnwritten: Boolean) =
         ownerIsSelf || (ownerIsNone && alsoIfUnwritten)

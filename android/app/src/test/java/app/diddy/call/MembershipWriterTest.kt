@@ -89,7 +89,45 @@ class MembershipWriterTest {
         MembershipWriter.markLeft(token)
         assertNull(MembershipWriter.write(token) { error("dropped") })
         // The timed-out join may have landed: the leave takes it back, bounded too.
-        val leave = runCatching { MembershipWriter.leave(token, alsoIfUnwritten = false, timeoutMs = 1_000) { hanging.await() } }
+        val leave = runCatching { MembershipWriter.leave(token, alsoIfUnwritten = false, timeoutMs = 1_000, background = backgroundScope) { hanging.await() } }
         assertTrue(leave.exceptionOrNull() is MembershipWriter.TimedOut)
+    }
+
+    @Test fun aLateLeaveOfTheOldCallMakesTheNewOneCheckItsMembership() = runTest {
+        val roomId = newRoom()
+        val old = MembershipWriter.token(roomId, "_@me:x_D_m.call")
+        MembershipWriter.write(old) { "old join" }
+        val oldLeaveReturns = CompletableDeferred<Unit>()
+        // The old call's {} hangs past the timeout; the hang-up goes on regardless.
+        val leave = runCatching { MembershipWriter.leave(old, alsoIfUnwritten = true, timeoutMs = 1_000, background = this) { oldLeaveReturns.await() } }
+        assertTrue(leave.exceptionOrNull() is MembershipWriter.TimedOut)
+        // A companion call joins the same room right after; its join is stored first.
+        val rejoin = MembershipWriter.token(roomId, "_@me:x_D_m.call")
+        var checks = 0
+        rejoin.onDisplaced = { checks++ }
+        MembershipWriter.write(rejoin) { "new join" }
+        testScheduler.runCurrent()
+        assertEquals("nothing known yet", 0, checks)
+        // Now the old {} returns: it may have cleared the new membership.
+        oldLeaveReturns.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(1, checks)
+    }
+
+    @Test fun aLateLeaveWithNobodyAfterItChecksNothing() = runTest {
+        val roomId = newRoom()
+        val old = MembershipWriter.token(roomId, "_@me:x_D_m.call")
+        var checks = 0
+        old.onDisplaced = { checks++ }
+        MembershipWriter.write(old) { "join" }
+        val returns = CompletableDeferred<Unit>()
+        runCatching { MembershipWriter.leave(old, alsoIfUnwritten = true, timeoutMs = 1_000, background = this) { returns.await() } }
+        returns.completeExceptionally(java.io.IOException("lost"))
+        testScheduler.runCurrent()
+        assertEquals(0, checks)
+        assertTrue(CallRules.membershipCleared(emptyMap()))
+        assertTrue(CallRules.membershipCleared(null))
+        assertFalse(CallRules.membershipCleared(mapOf("application" to "m.call")))
+        assertFalse("a newer call that has left again", CallRules.repairAfterStrayLeave(ownerIsLeaver = false, ownerLeft = true))
     }
 }
