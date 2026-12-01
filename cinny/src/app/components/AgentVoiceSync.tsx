@@ -45,10 +45,12 @@ const callMic = (embed: CallEmbed): AgentMic => {
   let mic = micOf.get(embed);
   if (!mic) {
     mic = {
-      isLive: () => embed.control.microphone,
+      // What Diddy asked for, not the page's echo: a session that ends before the echo of its own
+      // mute must still see the microphone as off and switch it on again.
+      isLive: () => embed.control.wantedMicrophone,
+      // absolute and silent: a toggle would read the echo, and a tone would end up in the dictation
       setLive: (live) => {
-        // silent: a mute tone would end up in the dictation
-        if (embed.control.microphone !== live) embed.control.toggleMicrophone(true);
+        embed.control.setMicrophone(live);
       },
       isDeafened: () => !embed.control.sound,
       setDeafened: (deafened) => {

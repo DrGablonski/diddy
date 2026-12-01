@@ -438,3 +438,23 @@ test('global hotkey info from the Linux shell (#135) is validated and explained'
     'Only while the Diddy window is focused'
   );
 });
+
+test('mute mode: a session that ends before the mute echo still switches the microphone on', () => {
+  // isLive() is what Diddy asked for (CallControl.wantedMicrophone), so it is off at once
+  const t = sessionSetup();
+  t.s.set('hotkey', true);
+  assert.equal(t.mic.isLive(), false);
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false, true]);
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/AgentVoiceSync.tsx'), 'utf8');
+  assert.match(sync, /isLive: \(\) => embed\.control\.wantedMicrophone/);
+  assert.match(sync, /embed\.control\.setMicrophone\(live\)/);
+});
+
+test('mute mode: deafened in between, the end of the session does not lift the full mute', () => {
+  const t = sessionSetup();
+  t.s.set('hotkey', true);
+  t.mic.deafened = true;
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false]);
+});

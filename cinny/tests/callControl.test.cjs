@@ -24,6 +24,7 @@ vm.runInNewContext(guardSource, { exports: deafenGuard });
 
 function setup({ missing = false, disabled = false, contentWindow = true, call = {}, state = {}, ptt = false } = {}) {
   const calls = [];
+  const outputs = [];
   const diagnostics = [];
   let focused = false;
   const button = {
@@ -67,7 +68,10 @@ function setup({ missing = false, disabled = false, contentWindow = true, call =
     },
     '../../state/pushToTalk': { isPushToTalkMode: () => ptt },
     '../diagnostics': { diag: (message) => diagnostics.push(message) },
-    './audioDevices': { subscribeAudioPrefs: () => () => {}, applyAudioOutput() {} },
+    './audioDevices': {
+      subscribeAudioPrefs: () => () => {},
+      applyAudioOutput: (el, deafened) => outputs.push([el, deafened]),
+    },
     './screenShareAudio': { screenShareAudio: {} },
     './types': { ElementWidgetActions: { DeviceMute: 'io.element.device_mute' } },
     './deafenGuard': deafenGuard,
@@ -92,6 +96,7 @@ function setup({ missing = false, disabled = false, contentWindow = true, call =
   return {
     control: new exports.CallControl(state, call, iframe),
     calls,
+    outputs,
     diagnostics,
   };
 }
@@ -261,4 +266,133 @@ test('push-to-talk: lifting the full mute does not bring back the microphone fro
   };
   assert.deepEqual(await run(false), [false, true], 'voice activation restores the microphone');
   assert.deepEqual(await run(true), [false], 'push-to-talk leaves it to the key');
+});
+
+const fakeAudio = (tagName = 'AUDIO') => {
+  const listeners = {};
+  return {
+    nodeType: 1,
+    tagName,
+    muted: false,
+    srcObject: null,
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      (listeners[type] ??= []).push(fn);
+    },
+    fire: (type) => (listeners[type] ?? []).forEach((fn) => fn()),
+  };
+};
+
+test('fully muted: audio added by the call is muted and guarded at once, not after the debounce', () => {
+  const state = { microphone: false, video: false, sound: false, screenshare: false, spotlight: false };
+  const { control } = setup({ state });
+  const audio = fakeAudio();
+  const video = fakeAudio('VIDEO');
+  const tile = { nodeType: 1, tagName: 'DIV', querySelectorAll: () => [audio, video] };
+  control.onMediaMutation([{ addedNodes: [tile, { nodeType: 3 }] }]);
+  // synchronously, before the debounced output work ran
+  assert.equal(audio.muted, true);
+  assert.equal(video.muted, true);
+  // the call unmutes it when the stream starts: the guard mutes it again
+  audio.muted = false;
+  audio.fire('volumechange');
+  assert.equal(audio.muted, true);
+});
+
+test('not muted: added audio is left alone (per-user mutes and levels stay with the call)', () => {
+  const { control } = setup({
+    state: { microphone: true, video: false, sound: true, screenshare: false, spotlight: false },
+  });
+  const audio = fakeAudio();
+  control.onMediaMutation([{ addedNodes: [audio] }]);
+  assert.equal(audio.muted, false);
+});
+
+const wait = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+test('a microphone restart switches the microphone off and on again', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  await control.restartMicrophone();
+  assert.deepEqual(
+    sent.map((s) => s.audio_enabled),
+    [false, true]
+  );
+});
+
+test('a microphone restart does not lift a full mute made in between', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control, diagnostics } = setup({ call: recordingCall(sent), state });
+  const restart = control.restartMicrophone();
+  // the page echoes the off-request, then you deafen while the restart waits
+  control.onMediaState({ detail: { data: { audio_enabled: false, video_enabled: false } } });
+  control.toggleSound(true);
+  await restart;
+  await wait(10);
+  assert.equal(control.sound, false, 'still fully muted');
+  assert.ok(!sent.some((s) => s.audio_enabled), 'no request to switch the microphone on');
+  assert.ok(diagnostics.some((d) => /microphone restart not finished/.test(d)));
+});
+
+test('a microphone restart does not override a newer microphone wish', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state, ptt: true });
+  const restart = control.restartMicrophone();
+  control.setMicrophone(false); // push-to-talk key released meanwhile
+  await restart;
+  assert.deepEqual(
+    sent.map((s) => s.audio_enabled),
+    [false, false]
+  );
+});
+
+test('a microphone restart of an ended call does nothing', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const restart = control.restartMicrophone();
+  control.dispose();
+  await restart;
+  assert.deepEqual(
+    sent.map((s) => s.audio_enabled),
+    [false]
+  );
+  await control.restartMicrophone();
+  assert.equal(sent.length, 1);
+});
+
+test('a volume the call sets on an element gets the output volume at once (#142)', () => {
+  const { control, outputs } = setup({
+    state: { microphone: true, video: false, sound: true, screenshare: false, spotlight: false },
+  });
+  const audio = fakeAudio();
+  control.onMediaMutation([{ addedNodes: [audio] }]);
+  outputs.length = 0;
+  audio.volume = 0.8; // Element Call: the person's slider
+  audio.fire('volumechange');
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0][0], audio);
+  assert.equal(outputs[0][1], false);
+  control.dispose();
+  audio.fire('volumechange');
+  assert.equal(outputs.length, 1, 'nothing after the call ended');
+});
+
+test('the wanted microphone follows the request at once, before the echo', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  assert.equal(control.wantedMicrophone, true, 'nothing asked yet: the reported state');
+  control.setMicrophone(false);
+  assert.equal(control.microphone, true, 'no echo yet');
+  assert.equal(control.wantedMicrophone, false);
+  control.setMicrophone(true);
+  assert.equal(control.wantedMicrophone, true);
+  await wait(10);
 });

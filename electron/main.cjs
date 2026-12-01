@@ -444,8 +444,10 @@ const commands = {
   agent_voice_bind: ({ hotkey }) => agentVoiceHotkey.bind(sanitizeHotkey(hotkey)),
   agent_voice_hotkey_info: () => agentVoiceHotkey.info(),
   // Soundboard shortcuts while Diddy is in the background (same contract as the Tauri commands).
-  soundboard_hotkeys_bind: ({ hotkeys }) => soundboardHotkeys.bind(hotkeys),
-  soundboard_hotkeys_wait: (args) => soundboardHotkeys.wait({ after: Number(args?.after) || 0, timeoutMs: args?.timeoutMs }),
+  // Keyed by the calling window, so two connection windows in calls keep their own shortcuts.
+  soundboard_hotkeys_bind: ({ hotkeys }, sender) => soundboardHotkeys.bind(hotkeys, soundboardHotkeys.ownerFor(sender)),
+  soundboard_hotkeys_wait: (args, sender) =>
+    soundboardHotkeys.wait({ after: Number(args?.after) || 0, timeoutMs: args?.timeoutMs }, soundboardHotkeys.ownerFor(sender)),
   // Other hotkeys of the page by slot (push-to-talk): bind system-wide (null: unbind), then wait for the key.
   // `key` (the key code) is for the macOS shell, which reads the key itself; here the bound slot answers.
   hotkey_bind: ({ slot, hotkey }) => hotkeySlots.bind(slot, sanitizeHotkey(hotkey)),

@@ -302,3 +302,134 @@ test('every remote share in the call gets its owner\'s remembered volume, also o
   assert.equal(mod.readShareVolume(unknownOwner).volume, 0);
   mod.restoreShareVolumes(undefined, () => undefined, storage);
 });
+
+/** Like shareVm, but Element Call's behaviour updates only later (queued), not inside the call. */
+const asyncShareVm = () => {
+  const model = shareVm();
+  const queue = [];
+  const sync = model.togglePlaybackMuted;
+  const syncAdjust = model.adjustPlaybackVolume;
+  const volume$ = model.playbackVolume$;
+  // the internal state changes at once, the behaviour emits only when the queue runs
+  let shown = volume$.value;
+  const delayed = {
+    get value() {
+      return shown;
+    },
+    subscribe(fn) {
+      return volume$.subscribe(() => fn(shown));
+    },
+  };
+  const flush = () => {
+    queue.splice(0).forEach((run) => run());
+  };
+  const deferEmit = (fn) => (...args) => {
+    fn(...args);
+    const next = volume$.value;
+    queue.push(() => {
+      shown = next;
+      volume$.next(next);
+    });
+  };
+  return Object.assign(model, {
+    playbackVolume$: delayed,
+    togglePlaybackMuted: deferEmit(sync),
+    adjustPlaybackVolume: deferEmit(syncAdjust),
+    flush,
+  });
+};
+
+test('the mute button remembers the right state when Element Call updates later', () => {
+  const storage = memoryStorage();
+  const model = asyncShareVm();
+  model.adjustPlaybackVolume(0.6);
+  model.flush();
+  model.commitPlaybackVolume();
+  mod.commitAndRemember(model, '@gho:x.org', storage);
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.6, muted: false } });
+
+  // mute: the behaviour still says 0.6 right after the toggle
+  mod.toggleAndRemember(model, '@gho:x.org', storage);
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.6, muted: true } });
+  model.flush();
+  assert.equal(mod.readShareVolume(model).volume, 0);
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.6, muted: true } });
+
+  // unmute: the behaviour still says 0 right after the toggle
+  mod.toggleAndRemember(model, '@gho:x.org', storage);
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.6, muted: false } });
+  model.flush();
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.6, muted: false } });
+});
+
+test('unmute takes the level Element Call returns to once it reports it', () => {
+  // nothing remembered (another device changed it): the level comes from Element Call
+  const storage = memoryStorage({ '@gho:x.org': { volume: 0.3, muted: true } });
+  const model = asyncShareVm();
+  model.adjustPlaybackVolume(0.7);
+  model.commitPlaybackVolume();
+  model.adjustPlaybackVolume(0);
+  model.flush();
+  mod.toggleAndRemember(model, '@gho:x.org', storage);
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.3, muted: false } }, 'a guess first');
+  model.flush();
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.7, muted: false } });
+  // a later slider move is not taken for the unmute any more
+  model.adjustPlaybackVolume(0.2);
+  model.flush();
+  assert.deepEqual(storage.saved(), { '@gho:x.org': { volume: 0.7, muted: false } });
+});
+
+test('a share model Element Call re-creates for the same share is followed', () => {
+  let tiles = [];
+  const doc = { documentElement: {}, querySelectorAll: () => tiles };
+  const observers = [];
+  class Observer {
+    constructor(callback) {
+      this.callback = callback;
+      this.connected = false;
+      observers.push(this);
+    }
+
+    observe(target, options) {
+      this.connected = true;
+      this.options = options;
+    }
+
+    disconnect() {
+      this.connected = false;
+    }
+  }
+  const first = shareVm();
+  tiles = [tileWith(first)];
+  const seen = [];
+  const stop = mod.followShareVolumeVm(doc, SHARE_ID, first, (m) => seen.push(m), Observer);
+  assert.equal(observers.length, 1);
+  assert.equal(observers[0].options.subtree, true);
+  assert.deepEqual(seen, [], 'unchanged: no update');
+  // reconnect: a new model behind the same share id
+  const second = shareVm();
+  tiles = [tileWith(second)];
+  observers[0].callback();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0], second);
+  observers[0].callback();
+  assert.equal(seen.length, 1, 'the same model is not reported twice');
+  // the tile goes away
+  tiles = [];
+  observers[0].callback();
+  assert.equal(seen[1], undefined);
+  assert.equal(seen.length, 2);
+  stop();
+  assert.equal(observers[0].connected, false);
+  // no document or no observer: nothing to follow, nothing breaks
+  mod.followShareVolumeVm(null, SHARE_ID, undefined, () => assert.fail(), Observer)();
+  mod.followShareVolumeVm(doc, SHARE_ID, undefined, () => {}, undefined)();
+});
+
+test('the share volume hook looks the model up again before each use', () => {
+  const hook = fs.readFileSync(path.join(__dirname, '../src/app/features/call/useShareVolume.ts'), 'utf8');
+  assert.match(hook, /followShareVolumeVm\(doc, shareId, first, setVm, Observer\)/);
+  assert.match(hook, /const model = live\(\);/);
+  assert.doesNotMatch(hook, /useMemo\(\(\) => findShareVolumeVm/);
+});

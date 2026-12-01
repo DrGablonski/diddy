@@ -2,6 +2,7 @@
 
 /** The microphone and the sound of the call the user is in. */
 export type AgentMic = {
+  /** The microphone state last asked for (not only once the call confirmed it). */
   isLive(): boolean;
   setLive(live: boolean): void;
   isDeafened(): boolean;
@@ -117,7 +118,9 @@ export class AgentVoiceSession {
     this.mutedMic = undefined;
     this.deafenedCall = undefined;
     const mic = this.deps.getMic();
-    if (muted && mic === muted && !mic.isLive()) mic.setLive(true);
+    // Absolute: switch on what this session switched off. Not while deafened, where an on-request
+    // would lift the full mute (deafenGuard.ts); undeafening restores the microphone itself.
+    if (muted && mic === muted && !mic.isLive() && !mic.isDeafened()) mic.setLive(true);
     if (deafened && mic === deafened && mic.isDeafened()) mic.setDeafened(false);
     this.deps.onActiveChange(false);
   }
