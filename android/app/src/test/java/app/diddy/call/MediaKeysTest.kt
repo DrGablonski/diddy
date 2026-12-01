@@ -58,6 +58,6 @@ class MediaKeysTest {
         val received = CallLogic.parseKeys(Json.encode(content), "@a:x", "!r:x")!!
         val store = CallLogic.ReceivedKeyStore()
         store.add(received)
-        assertEquals(listOf("@a:x:D"), store.installs(setOf("@a:x:D"), emptySet()).map { it.identity })
+        assertEquals(listOf("@a:x:D"), store.apply(setOf("@a:x:D"), emptySet()) { true }.map { it.identity })
     }
 }

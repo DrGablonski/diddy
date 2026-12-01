@@ -184,6 +184,14 @@ object CallLogic {
     /** Only current Matrix memberships authorize media keys. SFU identities alone never do. */
     fun authorizedDevices(events: List<Map<String, Any?>>, now: Long) = authorizedMemberships(events, now).keys
 
+    /**
+     * Who may get our key: the live call memberships of joined room members, without this device.
+     * Only Matrix decides; a LiveKit identity (also a hashed one that matches a received key) never
+     * adds anyone, so a device that left the room cannot get a new key from the media server.
+     */
+    fun keyMembers(events: List<Map<String, Any?>>, now: Long, ownIdentity: String): Map<String, Long> =
+        authorizedMemberships(events, now) - ownIdentity
+
     /** The live call memberships (legacy identity to `created_ts`) of joined room members. */
     fun authorizedMemberships(events: List<Map<String, Any?>>, now: Long): Map<String, Long> {
         val joined = events.filter { it["type"] == "m.room.member" && it["content"].obj()?.get("membership") == "join" }
@@ -255,29 +263,88 @@ object CallLogic {
             while (entries.size > limit) entries.removeAt(0)
         }
 
-        /** The keys to set now (each identity once per key, oldest first), marked as set. */
-        fun installs(legacyMembers: Set<String>, liveKit: Set<String>): List<Install> {
+        /**
+         * Sets the keys due now (each identity once per key, oldest first) with `install`, and
+         * marks only those it reports as set: a failed native call is tried again next time.
+         * Returns the keys set.
+         */
+        fun apply(legacyMembers: Set<String>, liveKit: Set<String>, install: (Install) -> Boolean): List<Install> {
             val result = mutableListOf<Install>()
             for (entry in entries) {
                 val k = entry.key
                 for (identity in CallLogic.keyIdentities(k.userId, k.deviceId, k.memberId, k.participantId in legacyMembers, liveKit)) {
-                    if (entry.installedFor.add(identity)) result += Install(identity, k.index, k.key)
+                    if (identity in entry.installedFor) continue
+                    val item = Install(identity, k.index, k.key)
+                    if (install(item)) {
+                        entry.installedFor += identity
+                        result += item
+                    }
                 }
             }
             return result
         }
 
+        /** Identities with at least one key set (not necessarily the slot they encrypt with: [KeyTrouble]). */
         val keysFrom: Set<String> get() = entries.flatMapTo(mutableSetOf()) { it.installedFor }
 
-        /** Members of the newer kind in LiveKit (legacy identity of their device): they get our key too. */
-        fun hashedDevices(liveKit: Set<String>): Set<String> = entries.mapNotNullTo(mutableSetOf()) { entry ->
-            val k = entry.key
-            val memberId = k.memberId?.takeIf { it.isNotEmpty() } ?: return@mapNotNullTo null
-            val hashed = CallLogic.rtcBackendIdentity(k.userId, k.deviceId, memberId)
-            k.participantId.takeIf { hashed != it && hashed in liveKit }
+        fun clear() = entries.clear()
+    }
+
+    /**
+     * Remote tracks LiveKit cannot decrypt (`E2EEState.MISSING_KEY` / `DECRYPTION_FAILED`): the
+     * sender encrypts with a slot we have no key for, e.g. the key message of a rotation got lost
+     * while an older key of theirs is set. Per identity and track, until the track decrypts again
+     * or goes away; such identities count as missing a key for [MissingKeyWatch].
+     */
+    class KeyTrouble {
+        private val tracks = mutableMapOf<String, MutableSet<String>>()
+
+        /** A track's E2EE state changed; `failing` for a missing key or failed decryption. */
+        fun update(identity: String, trackSid: String, failing: Boolean) {
+            if (failing) {
+                tracks.getOrPut(identity) { mutableSetOf() } += trackSid
+            } else {
+                val set = tracks[identity] ?: return
+                set -= trackSid
+                if (set.isEmpty()) tracks -= identity
+            }
         }
 
-        fun clear() = entries.clear()
+        /** Forgets participants that left. */
+        fun retain(remote: Set<String>) {
+            tracks.keys.retainAll(remote)
+        }
+
+        val identities: Set<String> get() = tracks.keys.toSet()
+
+        /** Whose key we really have: a key set, and none of their tracks failing to decrypt. */
+        fun usableKeys(keysFrom: Set<String>): Set<String> = keysFrom - tracks.keys
+    }
+
+    /** The call header while [RotationGuard] holds outgoing media back. */
+    const val SENDING_PAUSED_STATUS = "End-to-end encrypted · sending paused until the new key is delivered"
+
+    /**
+     * A device with our key left, so a new key is due (Element Call rotates too, see [keyPlan]). Until
+     * the new key is in use the departed device could still decrypt us, also when sending the new
+     * key keeps failing. After `deadlineMs` without a finished rotation outgoing media pause
+     * ([shouldPause]); the rotation goes on being retried and ends the pause ([done]).
+     */
+    class RotationGuard(val deadlineMs: Long = 4_000) {
+        var since: Long? = null
+            private set
+
+        /** A rotation is needed from `now` on (kept if one was needed already). */
+        fun needed(now: Long) {
+            if (since == null) since = now
+        }
+
+        fun shouldPause(now: Long): Boolean = since?.let { now - it >= deadlineMs } ?: false
+
+        /** The new key is in use. */
+        fun done() {
+            since = null
+        }
     }
 
     /**

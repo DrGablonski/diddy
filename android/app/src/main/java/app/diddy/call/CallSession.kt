@@ -22,6 +22,7 @@ import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.LiveKit
 import io.livekit.android.RoomOptions
 import io.livekit.android.e2ee.E2EEOptions
+import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
@@ -135,6 +136,13 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var keysFrom = emptySet<String>()
     private val missingKeys = CallLogic.MissingKeyWatch()
     private val keyRecovery = CallLogic.KeyRecovery()
+    /** Remote tracks that cannot be decrypted (a key slot is missing), from LiveKit's E2EE states. */
+    private val keyTrouble = CallLogic.KeyTrouble()
+    /** A device with our key left: the new key must be in use soon, or sending pauses. */
+    private val rotationGuard = CallLogic.RotationGuard()
+    private var rotationWatch: Job? = null
+    /** Outgoing media are encrypted with a key nobody has until the new key is in use. */
+    private var sendingPaused = false
     private val disconnectedDevices = mutableSetOf<String>()
     private var keysJob: Job? = null
     var encryptionStatus by mutableStateOf("Checking encryption…")
@@ -760,20 +768,26 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         try {
             val events = account.clientRequestArray("/_matrix/client/v3/rooms/${MatrixAccount.pathComponent(roomId)}/state")
             if (closed) return@withLock
-            val members = CallLogic.authorizedMemberships(events, System.currentTimeMillis()).toMutableMap()
-            // Members of the newer kind (hashed LiveKit identity) are known from their key only.
-            for (device in receivedKeys.hashedDevices(liveIdentities)) members.putIfAbsent(device, 0L)
-            members.remove(ownIdentity)
+            // Only Matrix memberships get our key (CallLogic.keyMembers); hashed LiveKit identities
+            // only tell which participant a received key belongs to.
+            val members = CallLogic.keyMembers(events, System.currentTimeMillis(), ownIdentity)
             keyMembers = members
             applyReceivedKeys()
             val plan = CallLogic.keyPlan(keySharedWith, members, disconnectedDevices)
             if (plan.rotate) {
+                noteRotationNeeded()
                 rolloutNewKey(plan.recipients.associateWith { members.getValue(it) })
-            } else if (plan.recipients.isNotEmpty()) {
+            } else if (rotationGuard.since != null) {
+                // The device came back before a new key was due (e.g. a short reconnect): the
+                // current key is fine again, also for the slot a pause had blinded.
+                if (sendingPaused) keyProvider.install(localKeyIdentity, ownKeyIndex, ownKey)
+                rotationFinished()
+            }
+            if (!plan.rotate && plan.recipients.isNotEmpty()) {
                 if (sendKey(ownKey, ownKeyIndex, plan.recipients)) keySharedWith = keySharedWith + plan.recipients.associateWith { members.getValue(it) }
                 else lastError = "Could not share the call encryption key. Retrying…"
             }
-            encryptionStatus = "End-to-end encrypted"
+            encryptionStatus = if (sendingPaused) CallLogic.SENDING_PAUSED_STATUS else "End-to-end encrypted"
             noteMissingKeys()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (_: Exception) {
@@ -799,7 +813,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         if (canSwitch) keyProvider.install(identity, index, key, current = false)
         DiagLog.write("call: new media key (index $index) for ${recipients.size} device(s)")
         if (!sendKey(key, index, recipients.keys)) {
-            // The old key stays; the next round (5 s) tries again.
+            // The old key stays; the next round (5 s) tries again. Past RotationGuard's deadline
+            // sending pauses meanwhile (pauseSending).
             lastError = "Could not share the new call encryption key. Retrying…"
             return
         }
@@ -825,6 +840,58 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         ownKey.fill(0)
         ownKey = key
         ownKeyIndex = index
+        rotationFinished()
+    }
+
+    /**
+     * A device with our key left. Element Call (and iOS) keep encrypting with the old key until the
+     * new one is out, however long sending it fails; here, past CallLogic.RotationGuard's deadline,
+     * outgoing media pause instead (pauseSending) while the rotation is retried.
+     */
+    private fun noteRotationNeeded() {
+        rotationGuard.needed(System.currentTimeMillis())
+        if (rotationWatch?.isActive == true) return
+        rotationWatch = scope.launch {
+            delay(rotationGuard.deadlineMs)
+            if (!closed && rotationGuard.shouldPause(System.currentTimeMillis())) pauseSending()
+        }
+    }
+
+    /**
+     * Pauses outgoing media without touching the microphone or camera state: the current key slot
+     * gets a random key nobody has, so nobody (the departed device included) can decrypt what we
+     * send. Tracks published meanwhile start in that slot too. The finished rotation moves the
+     * senders to the new key (or replaces this slot) and so ends the pause.
+     */
+    private fun pauseSending() {
+        if (sendingPaused || closed) return
+        val blind = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        try {
+            keyProvider.install(localKeyIdentity, ownKeyIndex, blind)
+        } catch (e: Exception) {
+            DiagLog.write("call: could not pause sending: ${e.message}")
+            lastError = "Call ended because its encryption key could not be changed."
+            onDropped?.invoke()
+            return
+        } finally {
+            blind.fill(0)
+        }
+        sendingPaused = true
+        DiagLog.write("call: new media key not in use after ${rotationGuard.deadlineMs / 1000} s, sending paused")
+        encryptionStatus = CallLogic.SENDING_PAUSED_STATUS
+        lastError = "Others cannot hear or see you until the call's new encryption key is delivered. Retrying…"
+        scope.launch { refreshKeys() }
+    }
+
+    private fun rotationFinished() {
+        rotationGuard.done()
+        rotationWatch?.cancel()
+        rotationWatch = null
+        if (!sendingPaused) return
+        sendingPaused = false
+        DiagLog.write("call: new media key in use, sending resumed")
+        encryptionStatus = "End-to-end encrypted"
+        lastError = null
     }
 
     private fun receiveKeys(message: ToDeviceMessage) {
@@ -838,13 +905,25 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         if (received.participantId !in keyMembers) scope.launch { refreshKeys() }
     }
 
-    /** Sets every received key for the identities it belongs to now (CallLogic.keyIdentities). */
+    /**
+     * Sets every received key for the identities it belongs to now (CallLogic.keyIdentities). A key
+     * the native provider refused stays unset and is tried again next time.
+     */
     private fun applyReceivedKeys() {
-        for (install in receivedKeys.installs(keyMembers.keys, liveIdentities)) {
+        receivedKeys.apply(keyMembers.keys, liveIdentities) { install ->
             runCatching { keyProvider.install(install.identity, install.index, install.key) }
                 .onFailure { DiagLog.write("call: media key of ${install.identity} not set: ${it.message}") }
+                .isSuccess
         }
         keysFrom = receivedKeys.keysFrom
+    }
+
+    /** LiveKit's decryption state of a remote track: a missing slot counts as a missing key. */
+    private fun onTrackE2EEState(event: RoomEvent.TrackE2EEStateEvent) {
+        if (event.participant == liveKitRoom.localParticipant) return
+        val identity = event.participant.identity?.value ?: return
+        val failing = event.state == E2EEState.MISSING_KEY || event.state == E2EEState.DECRYPTION_FAILED
+        keyTrouble.update(identity, event.publication.sid, failing)
     }
 
     /**
@@ -854,8 +933,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private suspend fun noteMissingKeys() {
         if (!connected || closed) return
         val now = System.currentTimeMillis()
-        val seen = missingKeys.update(liveIdentities, keysFrom, now)
-        for (identity in seen.missing) DiagLog.write("call: no media key from $identity after ${missingKeys.delayMs / 1000} s; keys from: ${keysFrom.sorted().joinToString()}")
+        val live = liveIdentities
+        keyTrouble.retain(live)
+        // A key of theirs is set, but not the slot they encrypt with: missing as well.
+        val usable = keyTrouble.usableKeys(keysFrom)
+        val seen = missingKeys.update(live, usable, now)
+        for (identity in seen.missing) {
+            val why = if (identity in keysFrom) "their current key slot is missing" else "no key"
+            DiagLog.write("call: $why from $identity after ${missingKeys.delayMs / 1000} s; usable keys from: ${usable.sorted().joinToString()}")
+        }
         for (identity in seen.arrived) DiagLog.write("call: media key from $identity arrived late")
         val again = CallLogic.devicesFor(seen.missing, keyMembers.keys)
         if (again.isNotEmpty()) sendKey(ownKey, ownKeyIndex, again)
@@ -889,12 +975,17 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 if (encrypted && connected) {
                     // The departed device knows our key: the next round sends a new one to everyone
                     // else and switches to it 1 s later (CallLogic.keyPlan, rolloutNewKey).
-                    event.participant.identity?.value?.let { disconnectedDevices.add(it) }
+                    event.participant.identity?.value?.let { identity ->
+                        disconnectedDevices.add(identity)
+                        // Had our key: the new one must be in use soon (pauseSending otherwise).
+                        if (identity in keySharedWith) noteRotationNeeded()
+                    }
                     scope.launch { refreshKeys() }
                 }
                 if (connected && !deafened && !leaving) Sounds.play(Sound.USER_LEFT)
             }
             is RoomEvent.TrackSubscribed -> applyVolumes()
+            is RoomEvent.TrackE2EEStateEvent -> onTrackE2EEState(event)
             // A new share's sound is unsubscribed as soon as it is announced (autoSubscribe is on),
             // and set to silent the moment its track arrives (TrackSubscribed above).
             is RoomEvent.TrackPublished -> applyVolumes()
