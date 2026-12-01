@@ -70,10 +70,48 @@ object CompanionProtocol {
     fun mayStartMedia(deadline: Long, cancelled: Boolean, now: Long, active: Boolean = false): Boolean =
         !cancelled && (active || now < deadline)
 
+    /**
+     * How long a joined phone waits for the computer's `confirmed` before it gives up and leaves
+     * (the computer stopped waiting, or the messages are lost). Only for computers that said they
+     * confirm (`confirms_join`); older ones never do, so their phones start at once.
+     */
+    const val CONFIRM_WAIT_MS = 20_000L
+    /** While waiting, the phone repeats its "joined, waiting" this often (a message may get lost). */
+    const val CONFIRM_RESEND_MS = 3_000L
+
+    enum class JoinGate {
+        /** Camera, microphone and screen may start. */
+        START,
+        /** Joined, waiting for the computer's go-ahead: nothing is sent to the call yet. */
+        WAIT,
+        /** The computer called it off or stopped waiting: leave without starting anything. */
+        LEAVE,
+    }
+
+    /**
+     * Whether a phone that joined for the computer may start its media (ios CompanionProtocol
+     * .joinGate). `end` always leaves. A computer that confirms joins must have said `confirmed`
+     * for this request within [CONFIRM_WAIT_MS] of the join; with an older computer the request's
+     * deadline decides, as before. There is no fallback on seeing the computer in LiveKit.
+     */
+    fun joinGate(confirmsJoin: Boolean, confirmed: Boolean, cancelled: Boolean, deadline: Long, joinedAt: Long, now: Long): JoinGate {
+        if (cancelled) return JoinGate.LEAVE
+        if (!confirmsJoin) return if (now < deadline) JoinGate.START else JoinGate.LEAVE
+        if (confirmed) return JoinGate.START
+        return if (now - joinedAt < CONFIRM_WAIT_MS) JoinGate.WAIT else JoinGate.LEAVE
+    }
+
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
-    /** [sentAt]: when the computer sent it (`sent_at`, ms since 1970); older computers do not say. */
-    data class Request(val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media, val sentAt: Long? = null)
-    data class Control(val requestId: String, val microphone: Boolean?, val camera: Boolean?, val end: Boolean)
+    /**
+     * [sentAt]: when the computer sent it (`sent_at`, ms since 1970); older computers do not say.
+     * [confirmsJoin]: the computer answers a join with `confirmed` (`confirms_join`); media starts only then.
+     */
+    data class Request(
+        val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media,
+        val sentAt: Long? = null, val confirmsJoin: Boolean = false,
+    )
+    /** The computer switches microphone or camera, ends it (`end`), or confirms a join (`confirmed`). */
+    data class Control(val requestId: String, val microphone: Boolean?, val camera: Boolean?, val end: Boolean, val confirmed: Boolean = false)
 
     private fun text(value: Any?, max: Int): String? = (value as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= max }
 
@@ -89,31 +127,43 @@ object CompanionProtocol {
         val media = Media(c["camera"] as? Boolean ?: false, c["microphone"] as? Boolean ?: false, c["screen"] as? Boolean ?: false)
         if (!media.camera && !media.microphone && !media.screen) return null
         val sentAt = (c["sent_at"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0 }?.toLong()
-        return Request(id, roomId, text(c["room_name"], 200) ?: "", deviceId, media, sentAt)
+        return Request(id, roomId, text(c["room_name"], 200) ?: "", deviceId, media, sentAt, c["confirms_join"] as? Boolean ?: false)
     }
 
     fun parseControl(json: String): Control? {
         val c = Json.obj(json) ?: return null
         if (!version1(c)) return null
         val id = text(c["request_id"], 64) ?: return null
-        return Control(id, c["microphone"] as? Boolean, c["camera"] as? Boolean, c["end"] as? Boolean ?: false)
+        return Control(id, c["microphone"] as? Boolean, c["camera"] as? Boolean, c["end"] as? Boolean ?: false, c["confirmed"] as? Boolean ?: false)
     }
 
-    fun state(requestId: String, deviceId: String, joined: Boolean, media: Media, background: Boolean = false): String = Json.encode(
-        sortedMapOf(
+    /**
+     * What the phone tells the computer. [awaitingConfirm]: joined, but nothing starts before the
+     * computer's `confirmed` (`awaiting_confirm`, sent only when true).
+     */
+    fun state(requestId: String, deviceId: String, joined: Boolean, media: Media, background: Boolean = false, awaitingConfirm: Boolean = false): String {
+        val content = sortedMapOf<String, Any?>(
             "v" to 1, "request_id" to requestId, "device_id" to deviceId, "joined" to joined, "background" to background,
             "camera" to media.camera, "microphone" to media.microphone, "screen" to media.screen,
-        ),
-    )
+        )
+        if (awaitingConfirm) content["awaiting_confirm"] = true
+        return Json.encode(content)
+    }
 
     /** Only your own other devices may ask, and only encrypted (the sender is then attested). */
     fun accepts(sender: String, ownUserId: String, encrypted: Boolean, requestDevice: String, ownDeviceId: String) =
         encrypted && sender == ownUserId && requestDevice != ownDeviceId
 }
 
-/** What a call works for when the phone is the computer's camera and microphone. */
-/** [deadline]: when the computer stops waiting for the answer (ms since 1970). */
-data class CompanionRole(val requestId: String, val deviceId: String, val media: CompanionProtocol.Media, val deadline: Long = Long.MAX_VALUE)
+/**
+ * What a call works for when the phone is the computer's camera and microphone. [deadline]: when
+ * the computer stops waiting for the answer (ms since 1970). [confirmsJoin]: media starts only
+ * after the computer's `confirmed` (CompanionProtocol.joinGate).
+ */
+data class CompanionRole(
+    val requestId: String, val deviceId: String, val media: CompanionProtocol.Media,
+    val deadline: Long = Long.MAX_VALUE, val confirmsJoin: Boolean = false,
+)
 
 /**
  * The phone side (ios CompanionService): listens on every account for a request of your own
@@ -130,6 +180,10 @@ object CompanionService {
     private val handles = mutableMapOf<String, TaskHandle>()
     /** Requests the computer called off (`end`), also before this phone joined for them. */
     private val cancelled = ArrayDeque<String>()
+    /** Requests the computer confirmed after this phone joined (`confirmed`, CompanionProtocol.joinGate). */
+    private val confirmed = ArrayDeque<String>()
+
+    fun isConfirmed(role: CompanionRole): Boolean = confirmed.contains(role.requestId)
 
     /** The computer has not called it off and, unless the companion already runs ([active]), still waits. */
     fun mayStartMedia(role: CompanionRole, active: Boolean = false): Boolean =
@@ -186,6 +240,10 @@ object CompanionService {
                         pending = null
                     }
                 }
+                if (control.confirmed && !control.end) {
+                    confirmed.addLast(control.requestId)
+                    while (confirmed.size > 32) confirmed.removeFirst()
+                }
                 val session = CallManager.current ?: return
                 if (session.companion?.requestId != control.requestId) return
                 if (control.end) {
@@ -193,6 +251,8 @@ object CompanionService {
                     AppModel.scope.launch { CallManager.leave(only = session) }
                     return
                 }
+                // A plain `confirmed` is read by the waiting call itself (CallSession.startCompanion).
+                if (control.microphone == null && control.camera == null) return
                 AppModel.scope.launch { session.applyCompanionControl(control) }
             }
         }
@@ -208,7 +268,10 @@ object CompanionService {
         }
         val account = AppModel.accounts.firstOrNull { it.id == current.accountId } ?: return
         pending = null
-        val role = CompanionRole(current.request.id, current.request.deviceId, media, CompanionProtocol.deadline(current.request, current.receivedAt))
+        val role = CompanionRole(
+            current.request.id, current.request.deviceId, media,
+            CompanionProtocol.deadline(current.request, current.receivedAt), current.request.confirmsJoin,
+        )
         val name = current.request.roomName.ifEmpty { account.summary(current.request.roomId)?.name ?: "Call" }
         AppModel.scope.launch { CallManager.join(account, current.request.roomId, name, present = true, companion = role) }
     }

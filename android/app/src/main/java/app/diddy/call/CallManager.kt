@@ -195,9 +195,9 @@ object CallManager {
             }
             val session = CallSession(context, account, room, roomName)
             session.companion = companion
-            session.onCompanionComputerGone = {
+            session.onCompanionComputerGone = { message ->
                 if (current === session) {
-                    error = "Your computer is no longer in the call, so this phone left too."
+                    error = message ?: "Your computer is no longer in the call, so this phone left too."
                     scope.launch { leave(only = session) }
                 }
             }
@@ -228,7 +228,8 @@ object CallManager {
             Sounds.play(Sound.CALL_JOINED)
             // As the computer's camera, nobody needs to be rung: the computer is in the call already.
             val role = session.companion
-            if (role != null && !CompanionService.mayStartMedia(role)) {
+            // A computer that confirms joins decides in startCompanion (CompanionProtocol.joinGate).
+            if (role != null && (CompanionService.isCancelled(role) || (!role.confirmsJoin && !CompanionService.mayStartMedia(role)))) {
                 // Connected after the computer stopped waiting (or it called it off): leave.
                 DiagLog.write("companion: connected after the computer stopped waiting, leaving")
                 error = "Your computer stopped waiting. Ask again from the computer."

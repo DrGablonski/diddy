@@ -126,7 +126,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             microphoneMuted = CallRules.mutedAtJoin(value?.media?.microphone)
             if (!microphoneReady) microphoneOn = microphoneWanted
         }
-    var onCompanionComputerGone: (() -> Unit)? = null
+    /** The phone leaves as the computer's camera; the message says why when it is not "the computer left". */
+    var onCompanionComputerGone: ((String?) -> Unit)? = null
     private var companionJob: Job? = null
     private var companionHeartbeatJob: Job? = null
     private var companionWatch = CallRules.CompanionWatch()
@@ -136,6 +137,12 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var liveBeforeReconnect = emptySet<String>()
     /** The companion runs (its watchdog decides from here on, not the offer's deadline). */
     private var companionActive = false
+    /**
+     * The computer let the media start: it confirmed the join (`confirms_join`), or, an older
+     * computer, its deadline had not passed (CompanionProtocol.joinGate). Before that nothing of
+     * camera, microphone or screen starts, and its buttons switch nothing.
+     */
+    private var companionMediaStarted = false
     private var companionSent: CompanionProtocol.Media? = null
     private var companionSendJob: Job? = null
 
@@ -415,18 +422,28 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private fun mediaMayStart(): Boolean {
         if (closed) return false
         val role = companion ?: return true
+        if (CompanionService.isCancelled(role)) return false
+        // A computer that confirms joins: nothing before its `confirmed` (startCompanion).
+        if (role.confirmsJoin) return companionMediaStarted
         return CompanionService.mayStartMedia(role, companionActive)
     }
 
     /** For the call screen: whether a start (the share dialog) is still worth offering. */
     fun mediaMayStartNow(): Boolean = mediaMayStart()
 
-    /** A start came too late: say why (as the computer's camera) and report it. */
+    /** Why a start is not possible right now, for the call screen. */
+    fun blockedStartMessage(): String = if (awaitingComputer) WAITING_FOR_COMPUTER else COMPUTER_STOPPED_WAITING
+
+    /** Joined for a computer that confirms joins, and its `confirmed` has not come yet. */
+    private val awaitingComputer: Boolean
+        get() = companion?.let { it.confirmsJoin && !companionMediaStarted && !CompanionService.isCancelled(it) } == true && !closed
+
+    /** A start came too late (or before the computer's go-ahead): say why and report it. */
     private fun startTooLate(what: String): Boolean {
         if (mediaMayStart()) return false
         if (companion != null && !closed) {
-            lastError = COMPUTER_STOPPED_WAITING
-            DiagLog.write("companion: $what not started, the computer stopped waiting or called it off")
+            lastError = blockedStartMessage()
+            DiagLog.write(if (awaitingComputer) "companion: $what not started, waiting for the computer to confirm" else "companion: $what not started, the computer stopped waiting or called it off")
         }
         return true
     }
@@ -821,14 +838,17 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     // MARK: Companion
 
-    /** Joined as the computer's camera and microphone: watch the computer, say so, start the camera. */
+    /**
+     * Joined as the computer's camera and microphone: watch the computer, wait for its go-ahead
+     * when it confirms joins (`confirms_join`, CompanionProtocol.joinGate), say so, start the media.
+     */
     suspend fun startCompanion() {
         val role = companion ?: return
         DiagLog.write("companion: joined for another own device")
-        // Right before the camera: the computer may have stopped waiting or called it off.
-        if (!CompanionService.mayStartMedia(role)) {
+        // The computer may have called it off, or (an older one) stopped waiting meanwhile.
+        if (CompanionService.isCancelled(role) || (!role.confirmsJoin && !CompanionService.mayStartMedia(role))) {
             DiagLog.write("companion: the computer stopped waiting, nothing started")
-            companionComputerGone()
+            companionComputerGone(COMPUTER_STOPPED_WAITING)
             return
         }
         companionActive = true
@@ -853,8 +873,17 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 }
             }
         }
-        // The first `joined` and the heartbeat run on their own, so a slow homeserver never
-        // holds up the watchdog or the camera.
+        runCatching { liveKitRoom.localParticipant.updateAttributes(mapOf(CompanionProtocol.ATTRIBUTE to role.deviceId)) }
+        if (closed) return
+        if (role.confirmsJoin && !awaitCompanionConfirmation(role)) {
+            DiagLog.write("companion: the computer did not confirm the join (called off or no answer), leaving")
+            companionComputerGone(COMPUTER_STOPPED_WAITING)
+            return
+        }
+        if (closed) return
+        companionMediaStarted = true
+        // The first plain `joined` and the heartbeat run on their own, so a slow homeserver never
+        // holds up the watchdog or the media.
         companionSent = CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing)
         companionHeartbeatJob = scope.launch {
             while (true) {
@@ -862,10 +891,49 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 delay(CompanionProtocol.HEARTBEAT_SECONDS * 1000L)
             }
         }
-        runCatching { liveKitRoom.localParticipant.updateAttributes(mapOf(CompanionProtocol.ATTRIBUTE to role.deviceId)) }
         applyVolumes()
+        // Held back while waiting for the go-ahead (mediaMayStart): the microphone as asked.
+        if (role.confirmsJoin && role.media.microphone) {
+            microphoneMuted = false
+            wishChanged()
+            syncMicrophone()
+        }
         // A later change (the camera on) goes to the computer through refreshMembers.
         if (role.media.camera && !cameraOn) toggleCamera(CallManager.cameraAllowed)
+        refreshMembers()
+    }
+
+    /**
+     * Joined for a computer that confirms joins: tells it "joined, waiting" (again every 3 s, a
+     * message may get lost) until it answers `confirmed`, calls it off (`end`), or 20 s pass
+     * (CompanionProtocol.joinGate). Nothing is sent to the call meanwhile. True: media may start.
+     */
+    private suspend fun awaitCompanionConfirmation(role: CompanionRole): Boolean {
+        val joinedAt = System.currentTimeMillis()
+        var lastAsked: Long? = null
+        while (!closed) {
+            val now = System.currentTimeMillis()
+            val gate = CompanionProtocol.joinGate(
+                confirmsJoin = true, confirmed = CompanionService.isConfirmed(role), cancelled = CompanionService.isCancelled(role),
+                deadline = role.deadline, joinedAt = joinedAt, now = now,
+            )
+            when (gate) {
+                CompanionProtocol.JoinGate.START -> {
+                    DiagLog.write("companion: the computer confirmed the join")
+                    return true
+                }
+                CompanionProtocol.JoinGate.LEAVE -> return false
+                CompanionProtocol.JoinGate.WAIT -> {
+                    if (lastAsked == null || now - lastAsked >= CompanionProtocol.CONFIRM_RESEND_MS) {
+                        lastAsked = now
+                        // Apart from this loop: a send that hangs must not hold up the gate.
+                        scope.launch { sendCompanionState(joined = true, awaitingConfirm = true) }
+                    }
+                    delay(250)
+                }
+            }
+        }
+        return false
     }
 
     private val ownConnectionReconnecting get() = reconnecting || liveKitRoom.state == Room.State.RECONNECTING
@@ -873,11 +941,11 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private fun computerPresent(role: CompanionRole, except: Participant? = null): Boolean =
         liveKitRoom.remoteParticipants.values.any { it !== except && CallRules.isDevice(it.identity?.value, ownUserId, role.deviceId, identityBook) }
 
-    private fun companionComputerGone() {
+    private fun companionComputerGone(message: String? = null) {
         if (closed || leaving) return
         companionJob?.cancel()
         companionHeartbeatJob?.cancel()
-        onCompanionComputerGone?.invoke()
+        onCompanionComputerGone?.invoke(message)
     }
 
     /** The computer left the media server: leave at once, unless only our own connection is reconnecting. */
@@ -898,6 +966,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     /** The computer switched the microphone or camera. */
     suspend fun applyCompanionControl(control: CompanionProtocol.Control) {
+        // Before the computer's go-ahead nothing runs that its buttons could switch.
+        if (!companionMediaStarted) return
         // A wish, also while the microphone waits for its permission or the call is still joining.
         control.microphone?.let { on ->
             if (on && !CallManager.microphoneAllowed) lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
@@ -906,10 +976,13 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         control.camera?.let { if (it != cameraOn) toggleCamera(CallManager.cameraAllowed) }
     }
 
-    private suspend fun sendCompanionState(joined: Boolean) {
+    private suspend fun sendCompanionState(joined: Boolean, awaitingConfirm: Boolean = false) {
         val role = companion ?: return
         val background = !androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-        val content = CompanionProtocol.state(role.requestId, ownDeviceId, joined && !closed, CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing), background)
+        val waiting = awaitingConfirm && joined && !closed
+        // While waiting nothing runs; the computer is told so whatever the buttons show.
+        val media = if (waiting) CompanionProtocol.Media(false, false, false) else CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing)
+        val content = CompanionProtocol.state(role.requestId, ownDeviceId, joined && !closed, media, background, awaitingConfirm = waiting)
         try {
             account.client.sendEncryptedToDeviceMessage(CompanionProtocol.STATE_TYPE, mapOf(ownUserId to listOf(role.deviceId)), content)
         } catch (e: Exception) {
@@ -1364,7 +1437,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         if (merged != members) members = merged
         if (outgoing != OutgoingRing.NONE && someoneElseIsHere) stopOutgoingRing()
         // The computer hears at once what this phone sends now.
-        if (companion != null && connected) {
+        if (companion != null && connected && companionMediaStarted) {
             val media = CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing)
             if (media != companionSent) {
                 companionSent = media
@@ -1412,6 +1485,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         /** Waiting this long for app sound to arrive before saying it is not shared. */
         private const val APP_SOUND_START_MS = 3_000L
         const val COMPUTER_STOPPED_WAITING = "Your computer stopped waiting. Ask again from the computer."
+        const val WAITING_FOR_COMPUTER = "Waiting for your computer to confirm…"
         /** The Matrix part of hang-ups, outside any call's scope and the call switch. */
         private val cleanupScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
 
