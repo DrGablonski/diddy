@@ -79,6 +79,25 @@ enum BroadcastWire {
         var frameCount: UInt32
 
         static let size = 40
+        /// `kAudioFormatFlagIsNonInterleaved`: one plane of samples per channel.
+        static let nonInterleavedFlag: UInt32 = 1 << 5
+
+        var isNonInterleaved: Bool { formatFlags & Self.nonInterleavedFlag != 0 }
+
+        /// Where the samples of each buffer are in the payload's `sampleBytes`: one range for
+        /// interleaved sound; one per channel for non-interleaved sound, whose planes the extension
+        /// copies back to back out of the block buffer (`bytesPerFrame` is then per channel). Planes
+        /// padded to equal parts are read with that stride. Nil when the samples do not fill the frames.
+        func bufferRanges(sampleBytes: Int) -> [Range<Int>]? {
+            let frameBytes = Int(bytesPerFrame) * Int(frameCount)
+            guard bytesPerFrame > 0, sampleBytes >= 0 else { return nil }
+            guard isNonInterleaved else { return frameBytes <= sampleBytes ? [0..<frameBytes] : nil }
+            let channels = Int(channelsPerFrame)
+            guard channels > 0, frameBytes * channels <= sampleBytes else { return nil }
+            let even = sampleBytes % channels == 0 ? sampleBytes / channels : frameBytes
+            let stride = max(frameBytes, even)
+            return (0..<channels).map { ($0 * stride)..<($0 * stride + frameBytes) }
+        }
 
         func encoded() -> Data {
             var data = Data()
@@ -101,7 +120,7 @@ enum BroadcastWire {
                                      channelsPerFrame: u32(28), bitsPerChannel: u32(32), frameCount: u32(36))
             let samples = payload.subdata(in: (payload.startIndex + size)..<payload.endIndex)
             guard header.sampleRate > 0, header.sampleRate <= 192_000, header.channelsPerFrame > 0, header.channelsPerFrame <= 8,
-                  header.bytesPerFrame > 0, Int(header.bytesPerFrame) * Int(header.frameCount) <= samples.count else { return nil }
+                  header.bufferRanges(sampleBytes: samples.count) != nil else { return nil }
             return (header, samples)
         }
 
