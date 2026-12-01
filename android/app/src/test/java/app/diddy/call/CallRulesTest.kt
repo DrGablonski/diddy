@@ -139,4 +139,21 @@ class CallRulesTest {
         assertNull(parse(""","sent_at":"soon"""").sentAt)
         assertNull(parse(""","sent_at":-5""").sentAt)
     }
+
+    /** S4: "Join" came in time, but ending the last call or connecting outlasted the computer's wait. */
+    @Test fun companionMediaStartsOnlyWhileTheComputerWaits() {
+        val request = CompanionProtocol.Request("r", "!a:x", "", "DESK", CompanionProtocol.Media(true, true, false), 1_000_000L)
+        val receivedAt = 1_100_000L
+        val deadline = CompanionProtocol.deadline(request, receivedAt)
+        // sent_at decides when it ends earlier than the arrival plus the computer's wait
+        assertEquals(1_000_000L + CompanionProtocol.OFFER_MAX_AGE_MS + CompanionProtocol.CLOCK_SLACK_MS, deadline)
+        val noSentAt = request.copy(sentAt = null)
+        assertEquals(50L + CompanionProtocol.OFFER_MAX_AGE_MS, CompanionProtocol.deadline(noSentAt, 50L))
+        assertTrue(CompanionProtocol.mayStartMedia(deadline, cancelled = false, now = receivedAt + 1_000))
+        assertFalse("the teardown outlasted the deadline", CompanionProtocol.mayStartMedia(deadline, cancelled = false, now = deadline))
+        assertFalse("the computer answered with end", CompanionProtocol.mayStartMedia(deadline, cancelled = true, now = receivedAt + 1_000))
+        // a role from before this change (no deadline) only stops on the computer's end
+        val role = CompanionRole("r", "DESK", request.media)
+        assertTrue(CompanionProtocol.mayStartMedia(role.deadline, cancelled = false, now = Long.MAX_VALUE - 1))
+    }
 }

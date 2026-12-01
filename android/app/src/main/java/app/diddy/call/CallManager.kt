@@ -183,6 +183,12 @@ object CallManager {
             }
             if (incoming?.roomId == roomId) endRinging()
             leaveLocked(silently = true, only = null)
+            // Ending the last call can outlast the computer's wait: its media must not start then.
+            if (companion != null && !CompanionService.mayStartMedia(companion)) {
+                DiagLog.write("companion: join dropped, the computer stopped waiting or called it off")
+                error = "Your computer stopped waiting. Ask again from the computer."
+                return
+            }
             val room = account.room(roomId) ?: run {
                 error = "Join the channel first."
                 return
@@ -221,7 +227,15 @@ object CallManager {
             DiagLog.write("call: connected")
             Sounds.play(Sound.CALL_JOINED)
             // As the computer's camera, nobody needs to be rung: the computer is in the call already.
-            if (session.companion != null) session.startCompanion() else session.notifyRoom()
+            val role = session.companion
+            if (role != null && !CompanionService.mayStartMedia(role)) {
+                // Connected after the computer stopped waiting (or it called it off): leave.
+                DiagLog.write("companion: connected after the computer stopped waiting, leaving")
+                error = "Your computer stopped waiting. Ask again from the computer."
+                leave(silently = true, only = session)
+                return
+            }
+            if (role != null) session.startCompanion() else session.notifyRoom()
         } catch (e: Exception) {
             DiagLog.write("call: join failed: ${e.friendlyMessage}")
             if (e !is kotlinx.coroutines.CancellationException) error = e.friendlyMessage
