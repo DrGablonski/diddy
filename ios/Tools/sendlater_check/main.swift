@@ -164,31 +164,20 @@ do {
     check(L.cancelCheck(shown, in: retried, sending: []) == .gone, "a failed send moved its time: the old row is stale")
     check(L.cancelCheck(retried[0], in: retried, sending: []) == .remove, "the redrawn row can be cancelled")
 
-    // Q7: encrypted sends get a marker; an attempt a previous run did not finish is uncertain
-    let plainItem = item("m", .local, 100)
-    let markedJson: String = L.markedContent(plainItem) ?? "{}"
-    let markedContent = (try? JSONSerialization.jsonObject(with: Data(markedJson.utf8))) as? [String: Any]
-    check(markedContent?[L.markerKey] as? String == "m", "the content carries the entry's id")
-    check(markedContent?["body"] as? String == "hi" && markedContent?.count == 2, "and keeps everything else")
-    var damaged = plainItem
-    damaged.contentJSON = "{"
-    check(L.markedContent(damaged) == nil, "damaged content: nothing to send")
-    check(!L.uncertain(plainItem), "never taken: certain")
-    let taken = L.markSending([plainItem], ids: ["m"], now: now)[0]
-    check(L.uncertain(taken), "saved as being sent and the app ended: the server may have it")
-    check(!L.uncertain(L.afterAttempt([taken], id: "m", attempt: .failed, now: now)[0]), "a failed attempt is known: certain")
-    let sentJson = #"{"type":"m.room.message","sender":"@me:hs","content":{"body":"hi","app.diddy.send_later_id":"m"}}"#
-    check(L.isSent(plainItem, eventJson: sentJson, ownUserId: "@me:hs"), "found by its marker: not sent again")
-    check(!L.isSent(plainItem, eventJson: sentJson, ownUserId: "@other:hs"), "someone else's event does not count")
-    check(!L.isSent(item("n", .local, 100), eventJson: sentJson, ownUserId: "@me:hs"), "another entry's marker does not count")
-    check(L.isSent(plainItem, eventJson: #"{"content":{"app.diddy.send_later_id":"m"}}"#, ownUserId: "@me:hs"),
-          "a decrypted event without sender: the timeline item's sender decides")
-    check(!L.isSent(plainItem, eventJson: #"{"sender":"@me:hs","content":{"body":"hi"}}"#, ownUserId: "@me:hs"), "no marker: not it")
+    // Q7: a failed encrypted send is held as "not sent", never tried again by itself
+    let encryptedItem = item("m", .local, 100)
+    let held = L.heldAfterFailure(L.markSending([encryptedItem], ids: ["m"], now: now)[0])
+    check(held.notSent == true && held.sendingSince == nil, "held as not sent")
+    check(L.due([held], now: Date(timeIntervalSince1970: 10_000)).isEmpty, "never due again by itself (the server may have it)")
+    check(L.nextDueIn([held], now: now) == nil, "no timer for it")
+    check(L.afterAttempt([held], id: "m", attempt: .held, now: now) == [held], "kept as it is for Send Now or Cancel")
+    check(L.cancelCheck(held, in: [held], sending: []) == .remove, "it can be cancelled or edited")
+    check(L.due([encryptedItem], now: now).map(\.id) == ["m"], "a waiting one is still due")
 
     // older saves without the field still load
     let old = #"[{"id":"x","accountId":"a","roomId":"!r","sendAt":0,"createdAt":0,"route":"local","reason":"chosen-local","contentJSON":"{}","draftText":""}]"#
     let loaded = try? JSONDecoder().decode([L.Scheduled].self, from: Data(old.utf8))
-    check(loaded?.first?.sendingSince == nil && loaded?.first?.id == "x", "older save loads")
+    check(loaded?.first?.sendingSince == nil && loaded?.first?.id == "x" && loaded?.first?.notSent == nil, "older save loads")
 }
 check(!L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 120)), "two minutes is on time")
 check(L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 121)), "later is late")
