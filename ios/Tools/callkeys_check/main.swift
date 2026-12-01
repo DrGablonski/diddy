@@ -398,6 +398,24 @@ do {
     check(empty.canActivate(members: [:]), "nobody left to send to: used at once")
 }
 
+// MARK: A recipient leaves during the rotation (Q5)
+
+do {
+    let a = CallDevice(userId: "@a:hs", deviceId: "A"), b = CallDevice(userId: "@b:hs", deviceId: "B")
+    var rotation = KeyRotation(currentIndex: 0)
+    _ = rotation.needed(now: 0)
+    let members: [CallDevice: UInt64] = [a: 10, b: 20]
+    let made = rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: { Data([9]) })
+    rotation.sent(key: made.pending.key, tried: [a, b], served: [a, b], members: members)
+    check(rotation.stillValid(members: members), "everyone it went to is still there: use it")
+    check(!rotation.stillValid(members: [a: 10]), "b left after it got the key: not used")
+    check(!rotation.stillValid(members: [a: 10, b: 21]), "b left and joined again: not used either")
+    check(rotation.stillValid(members: [a: 10, b: 20, CallDevice(userId: "@c:hs", deviceId: "C"): 30]),
+          "someone new joined: still fine (they get it with the next round)")
+    let replaced = rotation.prepare(members: [a: 10], senderFollowsKeyIndex: true, newKey: { Data([10]) })
+    check(replaced.replaced && replaced.pending.index == 2, "the next round makes a new key in the next slot")
+}
+
 // MARK: Numbers from received JSON (Q1)
 
 do {

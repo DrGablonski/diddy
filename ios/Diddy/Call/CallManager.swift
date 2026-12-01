@@ -2170,6 +2170,7 @@ final class CallSession: NSObject, ObservableObject {
         devices[ownDevice] = nil
         callDevices = devices
         applyReceivedKeys()
+        noteRotationNeed()
         ensureKeyDistribution()
         noteMissingKeys()
     }
@@ -2245,12 +2246,19 @@ final class CallSession: NSObject, ObservableObject {
         guard !closed, rotation.pending?.key == pending.key else { return }
         rotation.sent(key: pending.key, tried: sent.served.union(sent.failed), served: sent.served, members: members)
         // Reached nobody: the old key stays (paused after the deadline), the retry sends it again.
-        guard rotation.canActivate(members: members) else { return }
+        guard rotation.canActivate(members: callDevices) else { return }
         let delay = CallKeyLogic.useDelayMs(senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
         if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
         guard !closed, let current = rotation.pending, current.key == pending.key else { return }
+        // Right before use, against the memberships as they are now, not as they were when it was
+        // sent (Q5): a recipient that left meanwhile may hold it; the next round makes a new one.
+        guard rotation.stillValid(members: callDevices) else {
+            DiagLog.shared.write("call: a device left while the new media key was rolled out, making another")
+            keyRolloutAgain = true
+            return
+        }
         // Who it did not reach gets it again soon (KeyResendQueue), not marked as served.
-        keySharedWith = members.filter { current.served.contains($0.key) }
+        keySharedWith = callDevices.filter { current.served.contains($0.key) }
         ownKey = current.key
         ownKeyIndex = current.index
         keyProvider.setKey(keyData: current.key, participantId: localKeyIdentity, index: current.index)
@@ -2261,6 +2269,14 @@ final class CallSession: NSObject, ObservableObject {
     }
 
     private static var nowMs: UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
+
+    /// A device with our key left: the deadline counts from when that is seen (Q5), also while a
+    /// key send of the rollout still hangs and the rollout itself only runs after it.
+    private func noteRotationNeed() {
+        guard encrypted, !closed, !ownKey.isEmpty,
+              CallKeyLogic.needsNewKey(sharedWith: keySharedWith, members: callDevices) else { return }
+        if rotation.needed(now: Self.nowMs) { watchRotation() }
+    }
 
     /// The deadline of a rotation, apart from the Matrix send (which may hang): past it, sending
     /// pauses until the new key is in use.

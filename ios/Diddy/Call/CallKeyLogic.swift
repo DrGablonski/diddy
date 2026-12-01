@@ -666,6 +666,14 @@ struct KeyRotation {
         pending?.served.formUnion(served)
     }
 
+    /// The pending key may still be used with the memberships as they are now: everyone it was
+    /// sent to still has the membership it had then (Android `candidateStillValid`). A recipient
+    /// that left during the rotation may hold it: it is replaced, never activated (Q5).
+    func stillValid(members: [CallDevice: UInt64]) -> Bool {
+        guard let pending else { return false }
+        return pending.sentTo.allSatisfy { members[$0.key] == $0.value }
+    }
+
     /// The pending key may be used: it reached someone, or there is nobody to send it to.
     func canActivate(members: [CallDevice: UInt64]) -> Bool {
         guard let pending else { return false }
