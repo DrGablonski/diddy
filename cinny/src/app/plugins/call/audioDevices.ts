@@ -13,7 +13,12 @@ import { applyAudioProcessingPolicy } from './audioConstraints';
 import { setSharedAudioSink } from './sharedAudio';
 import { listNativeInputs, nativeMicAvailable, NATIVE_DEVICE_PREFIX } from './nativeMic';
 import { applyBoostOutput } from './voiceBoost';
-import { nextElementVolume, OutputVolumeRecord } from './outputVolume';
+import {
+  applyHookedVolume,
+  hookElementVolume,
+  nextElementVolume,
+  OutputVolumeRecord,
+} from './outputVolume';
 
 const INPUT_KEY = 'diddyAudioInput';
 const INPUT_LABEL_KEY = 'diddyAudioInputLabel';
@@ -153,12 +158,17 @@ export const applyAudioOutput = (el: HTMLMediaElement, deafened = false): void =
   const { output, outputVolume } = current;
   if (applyBoostOutput(el, outputVolume, deafened)) return;
   // The per-person volume of the call (slider, remembered volume) must survive: the output
-  // volume only scales it, and is not written at all while it is 100 % and unchanged (#38, #142).
-  const step = nextElementVolume(appliedVolumes.get(el), el.volume, outputVolume);
-  appliedVolumes.set(el, step.record);
-  if (step.write !== undefined) {
-    // eslint-disable-next-line no-param-reassign
-    el.volume = step.write;
+  // volume only scales it (#38, #142). What the call writes is taken as the person's level at the
+  // source (hookElementVolume, S17); without the hook the level is read back from the element.
+  // (Elements already on the read-back path stay there: their value is scaled already.)
+  if (!appliedVolumes.has(el)) hookElementVolume(el, () => current.outputVolume);
+  if (!applyHookedVolume(el, outputVolume)) {
+    const step = nextElementVolume(appliedVolumes.get(el), el.volume, outputVolume);
+    appliedVolumes.set(el, step.record);
+    if (step.write !== undefined) {
+      // eslint-disable-next-line no-param-reassign
+      el.volume = step.write;
+    }
   }
 
   const sink = el as SinkElement;
