@@ -27,6 +27,7 @@ import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
+import io.livekit.android.util.flow
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.track.CameraPosition
@@ -133,8 +134,11 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var companionWatch = CallRules.CompanionWatch()
     /** Our own connection is reconnecting: LiveKit has dropped every remote participant meanwhile. */
     private var reconnecting = false
-    /** Devices on the media server when our own reconnect began (CallLogic.awayAfterReconnect). */
+    /** LiveKit identities on the media server when our own reconnect began (CallLogic.awayAfterReconnect). */
     private var liveBeforeReconnect = emptySet<String>()
+    /** The participants as last seen while connected (CallLogic.ConnectedRoster). */
+    private val roster = CallLogic.ConnectedRoster()
+    private var roomStateJob: Job? = null
     /** The companion runs (its watchdog decides from here on, not the offer's deadline). */
     private var companionActive = false
     /**
@@ -209,7 +213,11 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     /** Owners of hashed LiveKit identities, from verified media-key messages (CallRules.IdentityBook). */
     private val identityBook = CallRules.IdentityBook()
     /** Every write of our `call.member` goes through here (MembershipWriter). */
-    private val membershipToken by lazy { MembershipWriter.token(roomId, stateKey) }
+    private val membershipToken by lazy {
+        MembershipWriter.token(roomId, stateKey).also { token ->
+            token.onDisplaced = { scope.launch { repairMembership() } }
+        }
+    }
     /** This call, for its notification's Hang Up (CallService). */
     val serial: Int = nextSerial.incrementAndGet()
 
@@ -273,6 +281,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             ),
         )
         eventsJob = scope.launch { liveKitRoom.events.collect { onEvent(it) } }
+        // Every state change: LiveKit posts TrackPublished only while CONNECTED (Room.kt), so
+        // what was published meanwhile is matched up from the current publications here.
+        roomStateJob = scope.launch { liveKitRoom::state.flow.collect { onRoomState(it) } }
         state = "Connecting…"
         // Silent before the first remote track can start: as the computer's camera, or deafened.
         applyVolumes()
@@ -354,6 +365,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         // suspending publish lock, unlike setCameraEnabled/setScreenShareEnabled).
         stopAppAudio()
         eventsJob?.cancel()
+        roomStateJob?.cancel()
         runCatching { liveKitRoom.disconnect() }.onFailure { DiagLog.write("call: media disconnect failed: ${it.javaClass.simpleName}") }
         runCatching { liveKitRoom.release() }
         scope.cancel()
@@ -756,6 +768,28 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         return url to jwt
     }
 
+    /**
+     * An older call's `{}` that had timed out finished after our join (MembershipWriter): read our
+     * state key, and write the membership again when that `{}` cleared it.
+     */
+    private suspend fun repairMembership() {
+        if (closed || leaving) return
+        val path = "/_matrix/client/v3/rooms/${MatrixAccount.pathComponent(roomId)}/state/" +
+            "${MatrixAccount.pathComponent(CallLogic.MEMBER_EVENT_TYPE)}/${MatrixAccount.pathComponent(stateKey)}"
+        val content: Map<String, Any?>? = try {
+            account.clientRequest(path)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e
+        } catch (e: app.diddy.util.ClientApiError) {
+            if (e.status == 404) null else emptyMap()
+        } catch (e: Exception) {
+            // Unknown: writing it once more is harmless, a missing membership is not.
+            emptyMap()
+        }
+        if (closed || !CallRules.membershipCleared(content)) return
+        DiagLog.write("call: an earlier call's leave cleared this membership, writing it again")
+        runCatching { sendMembership() }.onFailure { DiagLog.write("call: membership not written again: ${it.javaClass.simpleName}") }
+    }
+
     /** Join, refresh and key recovery: one at a time, dropped after the leave (MembershipWriter). */
     private suspend fun sendMembership() {
         val transport = transport ?: return
@@ -892,14 +926,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             }
         }
         applyVolumes()
-        // Held back while waiting for the go-ahead (mediaMayStart): the microphone as asked.
-        if (role.confirmsJoin && role.media.microphone) {
-            microphoneMuted = false
-            wishChanged()
-            syncMicrophone()
+        // Held back until now (mediaMayStart): what the request asked for, changed by the
+        // computer's latest switch while the phone waited (its toggles show once it joined).
+        val start = CompanionProtocol.startMedia(role.media, CompanionService.wish(role))
+        if (start.microphone == microphoneMuted) {
+            if (start.microphone && !CallManager.microphoneAllowed) lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
+            else setMicrophoneWish(start.microphone)
         }
         // A later change (the camera on) goes to the computer through refreshMembers.
-        if (role.media.camera && !cameraOn) toggleCamera(CallManager.cameraAllowed)
+        if (start.camera != cameraOn) toggleCamera(CallManager.cameraAllowed)
         refreshMembers()
     }
 
@@ -909,13 +944,14 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      * (CompanionProtocol.joinGate). Nothing is sent to the call meanwhile. True: media may start.
      */
     private suspend fun awaitCompanionConfirmation(role: CompanionRole): Boolean {
-        val joinedAt = System.currentTimeMillis()
+        // Monotonic, like the confirmation's arrival (CompanionService.confirmedAt).
+        val joinedAt = android.os.SystemClock.elapsedRealtime()
         var lastAsked: Long? = null
         while (!closed) {
-            val now = System.currentTimeMillis()
+            val now = android.os.SystemClock.elapsedRealtime()
             val gate = CompanionProtocol.joinGate(
-                confirmsJoin = true, confirmed = CompanionService.isConfirmed(role), cancelled = CompanionService.isCancelled(role),
-                deadline = role.deadline, joinedAt = joinedAt, now = now,
+                confirmsJoin = true, confirmedAt = CompanionService.confirmedAt(role), cancelled = CompanionService.isCancelled(role),
+                deadline = role.deadline, wallNow = System.currentTimeMillis(), joinedAt = joinedAt, now = now,
             )
             when (gate) {
                 CompanionProtocol.JoinGate.START -> {
@@ -966,7 +1002,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     /** The computer switched the microphone or camera. */
     suspend fun applyCompanionControl(control: CompanionProtocol.Control) {
-        // Before the computer's go-ahead nothing runs that its buttons could switch.
+        // Before the computer's go-ahead nothing runs; CompanionService keeps the switch
+        // (CompanionProtocol.Wish) and startCompanion applies it with the media.
         if (!companionMediaStarted) return
         // A wish, also while the microphone waits for its permission or the call is still joining.
         control.microphone?.let { on ->
@@ -1393,9 +1430,10 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 DiagLog.write("call: disconnected (${event.reason})")
                 onDropped?.invoke()
             }
+            // Connected: publications announced before (no TrackPublished then) are subscribed now.
+            is RoomEvent.Connected -> reconcileRoom()
             is RoomEvent.Reconnecting -> {
-                if (!reconnecting) liveBeforeReconnect = liveDevices()
-                reconnecting = true
+                beginReconnect()
                 state = "Reconnecting…"
             }
             is RoomEvent.Reconnected -> {
@@ -1405,12 +1443,14 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 companionReconnected()
                 if (encrypted && connected) {
                     // Who was there before and is missing now left meanwhile; who is back is not away.
-                    val away = CallLogic.awayAfterReconnect(disconnectedDevices, liveBeforeReconnect, liveDevices())
+                    val before = liveBeforeReconnect.mapTo(mutableSetOf()) { deviceOf(it) }
+                    val away = CallLogic.awayAfterReconnect(disconnectedDevices, before, liveDevices())
                     if ((away - disconnectedDevices).any { it in keySharedWith }) noteRotationNeeded()
                     disconnectedDevices = away
                     scope.launch { refreshKeys() }
                 }
                 liveBeforeReconnect = emptySet()
+                reconcileRoom()
             }
             else -> {}
         }
@@ -1418,8 +1458,39 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         refreshMembers()
     }
 
+    /** Our own reconnect began (its event, or the state seen first): keep who was there while connected. */
+    private fun beginReconnect() {
+        if (reconnecting) return
+        liveBeforeReconnect = roster.last
+        reconnecting = true
+    }
+
+    /** LiveKit's connection state changed: events may have been dropped meanwhile (Room.kt posts them only while CONNECTED). */
+    private fun onRoomState(roomState: Room.State) {
+        if (closed) return
+        when (roomState) {
+            Room.State.RECONNECTING -> beginReconnect()
+            Room.State.CONNECTED -> reconcileRoom()
+            else -> {}
+        }
+    }
+
+    /** Every current publication by the playback and subscription rule, and the members anew. */
+    private fun reconcileRoom() {
+        if (closed) return
+        applyVolumes()
+        refreshMembers()
+    }
+
+    /** The participant list, kept only from reads that saw the room connected (CallLogic.ConnectedRoster). */
+    private fun noteRoster() {
+        val identities = liveIdentities
+        roster.update(identities, connected = liveKitRoom.state == Room.State.CONNECTED, reconnecting = reconnecting)
+    }
+
     fun refreshMembers() {
         if (closed) return
+        noteRoster()
         val result = mutableListOf<CallMember>()
         result += member(liveKitRoom.localParticipant, true)
         liveKitRoom.remoteParticipants.values.sortedBy { it.identity?.value ?: "" }.forEach { result += member(it, false) }

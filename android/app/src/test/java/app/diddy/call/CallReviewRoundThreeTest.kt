@@ -146,6 +146,17 @@ class CallReviewRoundThreeTest {
         assertEquals("one that was away is back", emptySet<String>(), CallLogic.awayAfterReconnect(setOf("@d:x:D"), before, before + "@d:x:D"))
     }
 
+    @Test fun theRosterKeepsWhoWasThereWhileConnected() {
+        val roster = CallLogic.ConnectedRoster()
+        roster.update(setOf("@a:x:A", "@b:x:B"), connected = true, reconnecting = false)
+        // LiveKit set RECONNECTING and emptied its list before Reconnecting reached us.
+        roster.update(emptySet(), connected = false, reconnecting = false)
+        roster.update(emptySet(), connected = true, reconnecting = true)
+        assertEquals(setOf("@a:x:A", "@b:x:B"), roster.last)
+        // B left the media server during that window: it counts as gone after the reconnect.
+        assertEquals(setOf("@b:x:B"), CallLogic.awayAfterReconnect(emptySet(), roster.last, setOf("@a:x:A")))
+    }
+
     // R10
     @Test fun pausingNeverMovesNewSendersBackToTheBlindedSlot() {
         val slots = CallLogic.SenderSlots()

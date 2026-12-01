@@ -91,15 +91,33 @@ object CompanionProtocol {
     /**
      * Whether a phone that joined for the computer may start its media (ios CompanionProtocol
      * .joinGate). `end` always leaves. A computer that confirms joins must have said `confirmed`
-     * for this request within [CONFIRM_WAIT_MS] of the join; with an older computer the request's
-     * deadline decides, as before. There is no fallback on seeing the computer in LiveKit.
+     * for this request within [CONFIRM_WAIT_MS] of the join: [confirmedAt] is when the
+     * confirmation arrived and [joinedAt] / [now] are on the same monotonic clock, so one that came
+     * after the wait ran out never counts, however late the gate looks. With an older computer the
+     * request's deadline (wall clock, [deadline] against [wallNow]) decides, as before. There is
+     * no fallback on seeing the computer in LiveKit.
      */
-    fun joinGate(confirmsJoin: Boolean, confirmed: Boolean, cancelled: Boolean, deadline: Long, joinedAt: Long, now: Long): JoinGate {
+    fun joinGate(
+        confirmsJoin: Boolean, confirmedAt: Long?, cancelled: Boolean, deadline: Long, wallNow: Long, joinedAt: Long, now: Long,
+    ): JoinGate {
         if (cancelled) return JoinGate.LEAVE
-        if (!confirmsJoin) return if (now < deadline) JoinGate.START else JoinGate.LEAVE
-        if (confirmed) return JoinGate.START
+        if (!confirmsJoin) return if (wallNow < deadline) JoinGate.START else JoinGate.LEAVE
+        if (confirmedAt != null && confirmedAt - joinedAt < CONFIRM_WAIT_MS) return JoinGate.START
         return if (now - joinedAt < CONFIRM_WAIT_MS) JoinGate.WAIT else JoinGate.LEAVE
     }
+
+    /**
+     * The computer's latest microphone and camera switch for a request, kept while the phone waits
+     * for `confirmed`: the computer shows the toggles once the phone said it joined, and the phone
+     * applies the last one when its media start. Null: not switched, the request's choice holds.
+     */
+    data class Wish(val microphone: Boolean? = null, val camera: Boolean? = null) {
+        fun merge(control: Control) = Wish(control.microphone ?: microphone, control.camera ?: camera)
+    }
+
+    /** What starts once the media may: the request's choice, changed by the computer's latest switch. */
+    fun startMedia(requested: Media, wish: Wish?): Media =
+        Media(camera = wish?.camera ?: requested.camera, microphone = wish?.microphone ?: requested.microphone, screen = requested.screen)
 
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
     /**
@@ -180,10 +198,17 @@ object CompanionService {
     private val handles = mutableMapOf<String, TaskHandle>()
     /** Requests the computer called off (`end`), also before this phone joined for them. */
     private val cancelled = ArrayDeque<String>()
-    /** Requests the computer confirmed after this phone joined (`confirmed`, CompanionProtocol.joinGate). */
-    private val confirmed = ArrayDeque<String>()
+    /**
+     * Requests the computer confirmed (`confirmed`, CompanionProtocol.joinGate), with when the
+     * confirmation arrived on the monotonic clock (`SystemClock.elapsedRealtime`).
+     */
+    private val confirmed = LinkedHashMap<String, Long>()
+    /** The computer's latest microphone and camera switch per request (CompanionProtocol.Wish). */
+    private val wishes = LinkedHashMap<String, CompanionProtocol.Wish>()
 
-    fun isConfirmed(role: CompanionRole): Boolean = confirmed.contains(role.requestId)
+    fun confirmedAt(role: CompanionRole): Long? = confirmed[role.requestId]
+
+    fun wish(role: CompanionRole): CompanionProtocol.Wish? = wishes[role.requestId]
 
     /** The computer has not called it off and, unless the companion already runs ([active]), still waits. */
     fun mayStartMedia(role: CompanionRole, active: Boolean = false): Boolean =
@@ -240,9 +265,13 @@ object CompanionService {
                         pending = null
                     }
                 }
-                if (control.confirmed && !control.end) {
-                    confirmed.addLast(control.requestId)
-                    while (confirmed.size > 32) confirmed.removeFirst()
+                if (control.confirmed && !control.end && control.requestId !in confirmed) {
+                    confirmed[control.requestId] = android.os.SystemClock.elapsedRealtime()
+                    while (confirmed.size > 32) confirmed.remove(confirmed.keys.first())
+                }
+                if (control.microphone != null || control.camera != null) {
+                    wishes[control.requestId] = (wishes.remove(control.requestId) ?: CompanionProtocol.Wish()).merge(control)
+                    while (wishes.size > 32) wishes.remove(wishes.keys.first())
                 }
                 val session = CallManager.current ?: return
                 if (session.companion?.requestId != control.requestId) return
@@ -251,7 +280,8 @@ object CompanionService {
                     AppModel.scope.launch { CallManager.leave(only = session) }
                     return
                 }
-                // A plain `confirmed` is read by the waiting call itself (CallSession.startCompanion).
+                // A plain `confirmed` is read by the waiting call itself (CallSession.startCompanion);
+                // a switch before the media started is kept above and applied at the start.
                 if (control.microphone == null && control.camera == null) return
                 AppModel.scope.launch { session.applyCompanionControl(control) }
             }

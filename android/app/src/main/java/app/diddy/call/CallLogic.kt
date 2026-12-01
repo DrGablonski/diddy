@@ -294,6 +294,22 @@ object CallLogic {
     fun awayAfterReconnect(away: Set<String>, before: Set<String>, now: Set<String>): Set<String> = (away + (before - now)) - now
 
     /**
+     * The participants as last seen while connected. LiveKit sets RECONNECTING and then empties
+     * its participant list on its own thread, and reports Reconnecting later: a list read then may
+     * already be empty. So the list is kept only from reads that saw the room connected after
+     * reading it (read the identities first, then the state), and [awayAfterReconnect] compares
+     * with this one.
+     */
+    class ConnectedRoster {
+        var last: Set<String> = emptySet()
+            private set
+
+        fun update(identities: Set<String>, connected: Boolean, reconnecting: Boolean) {
+            if (connected && !reconnecting) last = identities
+        }
+    }
+
+    /**
      * Whether a new key sent to [sentTo] (device to membership `created_ts` then) may be put to use:
      * every recipient still has that membership and has not left the media server since. Else a
      * device that left during the rotation would have the key; it is dropped for a fresh one.
