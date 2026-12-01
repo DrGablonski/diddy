@@ -27,14 +27,17 @@ enum CompanionProtocol {
         var media: Media
         /// When the computer sent it (`sent_at`, ms since 1970); older computers do not say.
         var sentAtMs: Double? = nil
+        /// The computer answers a join with `confirmed` (`confirms_join`): media starts only then.
+        var confirmsJoin = false
     }
 
-    /// The computer changes what the phone sends, or ends it.
+    /// The computer changes what the phone sends, ends it, or confirms a join (`confirmed`).
     struct Control: Equatable {
         var requestId: String
         var microphone: Bool?
         var camera: Bool?
         var end: Bool
+        var confirmed = false
     }
 
     static func parseRequest(_ json: String) -> Request? {
@@ -50,7 +53,8 @@ enum CompanionProtocol {
         let sentAt = (content["sent_at"] as? NSNumber)?.doubleValue
         return Request(id: id, roomId: roomId, roomName: text(content["room_name"], max: 200) ?? "",
                        deviceId: deviceId, media: media,
-                       sentAtMs: sentAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
+                       sentAtMs: sentAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+                       confirmsJoin: content["confirms_join"] as? Bool ?? false)
     }
 
     /// The computer stops waiting for an answer after this long (companion.ts `COMPANION_ANSWER_MS`).
@@ -94,6 +98,33 @@ enum CompanionProtocol {
         !cancelled && now < deadline
     }
 
+    /// How long a joined phone waits for the computer's `confirmed` before it gives up and leaves
+    /// (the computer stopped waiting, or the messages are lost). Only for computers that said
+    /// they confirm (`confirms_join`); older ones never do, so their phones start at once.
+    static let confirmWaitSeconds: Double = 20
+    /// While waiting, the phone repeats its "joined, waiting" this often (a lost message).
+    static let confirmResendSeconds: Double = 3
+
+    enum JoinGate: Equatable {
+        /// Camera, microphone and screen may start.
+        case start
+        /// Joined, waiting for the computer's go-ahead: nothing is sent yet.
+        case wait
+        /// The computer called it off or stopped waiting: leave without starting anything.
+        case leave
+    }
+
+    /// Whether a phone that joined for the computer may start its media (R4). A computer that
+    /// confirms joins must have said `confirmed` for this request; with an older computer the
+    /// request's deadline decides, as before.
+    static func joinGate(confirmsJoin: Bool, confirmed: Bool, cancelled: Bool, deadline: Double,
+                         joinedAt: Double, now: Double) -> JoinGate {
+        if cancelled { return .leave }
+        guard confirmsJoin else { return now < deadline ? .start : .leave }
+        if confirmed { return .start }
+        return now - joinedAt < confirmWaitSeconds ? .wait : .leave
+    }
+
     /// The computer's `end` for this request: a call that runs for it, or is about to, ends.
     static func endsRequest(_ control: Control, requestId: String) -> Bool {
         control.end && control.requestId == requestId
@@ -103,7 +134,8 @@ enum CompanionProtocol {
         guard let content = object(json), (content["v"] as? NSNumber)?.intValue == 1,
               let id = text(content["request_id"], max: 64) else { return nil }
         return Control(requestId: id, microphone: content["microphone"] as? Bool,
-                       camera: content["camera"] as? Bool, end: content["end"] as? Bool ?? false)
+                       camera: content["camera"] as? Bool, end: content["end"] as? Bool ?? false,
+                       confirmed: content["confirmed"] as? Bool ?? false)
     }
 
     /// While connected the phone says it is there this often, also when nothing changed: the
@@ -111,9 +143,11 @@ enum CompanionProtocol {
     static let heartbeatSeconds: UInt64 = 20
 
     /// What the phone tells the computer: joined or not, what it sends right now, and whether
-    /// Diddy is in the background (iOS pauses the camera there).
-    static func state(requestId: String, deviceId: String, joined: Bool, media: Media, background: Bool = false) -> String {
-        let content: [String: Any] = [
+    /// Diddy is in the background (iOS pauses the camera there). `awaitingConfirm`: joined, but
+    /// nothing starts before the computer's `confirmed` (`awaiting_confirm`, only sent when true).
+    static func state(requestId: String, deviceId: String, joined: Bool, media: Media, background: Bool = false,
+                      awaitingConfirm: Bool = false) -> String {
+        var content: [String: Any] = [
             "v": 1,
             "request_id": requestId,
             "device_id": deviceId,
@@ -123,6 +157,7 @@ enum CompanionProtocol {
             "microphone": media.microphone,
             "screen": media.screen,
         ]
+        if awaitingConfirm { content["awaiting_confirm"] = true }
         guard let data = try? JSONSerialization.data(withJSONObject: content, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }

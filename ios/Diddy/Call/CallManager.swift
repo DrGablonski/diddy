@@ -191,7 +191,12 @@ final class CallManager: ObservableObject {
                     return
                 }
                 // the computer is in the call already: nobody needs to be rung
-                await session.startCompanion()
+                guard await session.startCompanion() else {
+                    DiagLog.shared.write("companion: nothing started, leaving")
+                    self.error = "Your computer stopped waiting. Ask again from the computer."
+                    await leave(silently: true, only: session)
+                    return
+                }
             } else {
                 await session.notifyRoom()
             }
@@ -372,6 +377,8 @@ final class CallSession: NSObject, ObservableObject {
         var media: CompanionProtocol.Media
         /// When the computer stops waiting for the answer (seconds since 1970).
         var deadline: Double = .infinity
+        /// The computer confirms the join (`confirms_join`): nothing starts before its `confirmed`.
+        var confirmsJoin = false
 
         /// The computer still waits and has not called it off (CompanionProtocol.mayStartMedia).
         @MainActor var mayStartMedia: Bool {
@@ -387,6 +394,8 @@ final class CallSession: NSObject, ObservableObject {
     private var companionHeartbeat: Task<Void, Never>?
     /// When to leave because the computer is not in the call (CompanionProtocol.ComputerWatch).
     private var computerWatch: CompanionProtocol.ComputerWatch?
+    /// The computer confirmed (or, an older one, never needed to): the media of the request started.
+    private var companionMediaStarted = false
     /// The computer was found in LiveKit under its legacy identity: LiveKit decides from then on.
     private var computerSeenInLiveKit = false
     /// Diddy is in the background: iOS pauses the camera, the computer says so.
@@ -658,7 +667,8 @@ final class CallSession: NSObject, ObservableObject {
             // As the computer's camera only: no microphone (and no error about it).
             // Too late for the computer (it stopped waiting or called it off): nothing starts, the
             // join leaves once connected.
-            if let companion = self.companion, !companion.media.microphone || !companion.mayStartMedia {
+            // A computer that confirms joins: the microphone waits for its go-ahead (startCompanion).
+            if let companion = self.companion, !companion.media.microphone || !companion.mayStartMedia || companion.confirmsJoin {
                 self.micWish.set(false)
                 self.microphoneOn = false
                 self.applyMicChannel()
@@ -1544,15 +1554,26 @@ final class CallSession: NSObject, ObservableObject {
 
     /// Joined as the computer's camera/microphone/screen: says so in LiveKit (for Diddy clients),
     /// starts what was chosen and keeps the computer told what is sent.
-    func startCompanion() async {
-        guard let companion else { return }
+    /// False when nothing may start (the computer called it off or stopped waiting): the call leaves.
+    func startCompanion() async -> Bool {
+        guard let companion else { return true }
         DiagLog.shared.write("companion: joined for device \(companion.deviceId)")
         _ = try? await liveKitRoom.localParticipant.set(attributes: [CompanionProtocol.attribute: companion.deviceId])
-        // Right before camera and screen: the computer may have stopped waiting or called it off.
-        guard !closed, companion.mayStartMedia else {
-            DiagLog.shared.write("companion: the computer stopped waiting, nothing started")
-            onCompanionComputerGone?()
-            return
+        // Right before camera, microphone and screen: the computer may have stopped waiting or
+        // called it off. A computer that confirms joins has to say so first (R4).
+        if companion.confirmsJoin {
+            guard await awaitCompanionConfirmation(companion) else { return false }
+        } else {
+            guard !closed, companion.mayStartMedia else {
+                DiagLog.shared.write("companion: the computer stopped waiting, nothing started")
+                return false
+            }
+        }
+        guard !closed else { return true }
+        companionMediaStarted = true
+        if companion.confirmsJoin, companion.media.microphone {
+            micWish.set(true)
+            await startMicrophone(allowed: await AVCaptureDevice.requestAccess(for: .audio))
         }
         if companion.media.camera, !cameraOn { await toggleCamera() }
         if companion.media.screen, !screenSharing {
@@ -1563,7 +1584,7 @@ final class CallSession: NSObject, ObservableObject {
             }
         }
         applyPlaybackVolumes()
-        guard !closed else { return }
+        guard !closed else { return true }
         // Watching the computer starts before anything is sent to the homeserver (which may hang);
         // the first "joined" goes out with the heartbeat at once.
         watchCompanion()
@@ -1587,6 +1608,37 @@ final class CallSession: NSObject, ObservableObject {
                 }
             }
             .store(in: &observers)
+        return true
+    }
+
+    /// Joined for a computer that confirms joins: tells it "joined, waiting" (again every 3 s, a
+    /// message may get lost) until it answers `confirmed`, calls it off (`end`), or the wait runs
+    /// out (CompanionProtocol.joinGate). Nothing is sent to the call meanwhile.
+    private func awaitCompanionConfirmation(_ companion: Companion) async -> Bool {
+        let joinedAt = Date().timeIntervalSince1970
+        var lastAsked = -Double.infinity
+        while !closed {
+            let now = Date().timeIntervalSince1970
+            let service = CompanionService.shared
+            switch CompanionProtocol.joinGate(confirmsJoin: true, confirmed: service.isConfirmed(companion.requestId),
+                                              cancelled: service.isCancelled(companion.requestId),
+                                              deadline: companion.deadline, joinedAt: joinedAt, now: now) {
+            case .start:
+                DiagLog.shared.write("companion: the computer confirmed the join")
+                return true
+            case .leave:
+                DiagLog.shared.write("companion: the computer did not confirm the join (called off or no answer)")
+                return false
+            case .wait:
+                if now - lastAsked >= CompanionProtocol.confirmResendSeconds {
+                    lastAsked = now
+                    // apart from this loop: a send that hangs must not hold up the gate
+                    Task { await self.sendCompanionState(joined: true, awaitingConfirm: true) }
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        return false
     }
 
     /// Every 5 s: is the computer still in the call? Its LiveKit participant ("@you:server:DEVICE")
@@ -1680,15 +1732,18 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The computer switched the microphone or camera (its buttons work the phone now).
     func applyCompanionControl(_ control: CompanionProtocol.Control) async {
+        // Before the computer confirmed, nothing runs that its buttons could switch.
+        guard companionMediaStarted else { return }
         if let wanted = control.microphone, wanted != micWish.wanted { await toggleMicrophone() }
         if let wanted = control.camera, wanted != cameraOn { await toggleCamera() }
     }
 
-    private func sendCompanionState(joined: Bool) async {
+    private func sendCompanionState(joined: Bool, awaitingConfirm: Bool = false) async {
         guard let companion else { return }
         let media = CompanionProtocol.Media(camera: cameraOn, microphone: microphoneOn, screen: screenSharing)
         let content = CompanionProtocol.state(requestId: companion.requestId, deviceId: ownDeviceId,
-                                              joined: joined && !closed, media: media, background: appInBackground)
+                                              joined: joined && !closed, media: media, background: appInBackground,
+                                              awaitingConfirm: awaitingConfirm && joined && !closed)
         do {
             _ = try await account.client.sendEncryptedToDeviceMessage(
                 eventType: CompanionProtocol.stateType,

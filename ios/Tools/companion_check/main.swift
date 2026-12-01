@@ -96,5 +96,35 @@ do {
     check(!C.endsRequest(C.Control(requestId: "r", microphone: false, camera: nil, end: false), requestId: "r"), "a mute is no end")
 }
 
+// R4: a computer that confirms joins; the phone starts media only after `confirmed`.
+do {
+    let confirming = C.parseRequest(#"{"v":1,"request_id":"r","room_id":"!a:b","device_id":"D","camera":true,"confirms_join":true}"#)!
+    check(confirming.confirmsJoin, "confirms_join read")
+    check(!C.parseRequest(#"{"v":1,"request_id":"r","room_id":"!a:b","device_id":"D","camera":true}"#)!.confirmsJoin, "older computers do not confirm")
+    check(C.parseControl(#"{"v":1,"request_id":"r","confirmed":true}"#)?.confirmed == true, "confirmed read")
+    check(C.parseControl(#"{"v":1,"request_id":"r"}"#)?.confirmed == false, "no confirmation by default")
+    let waiting = C.state(requestId: "r", deviceId: "PHONE", joined: true, media: C.Media(camera: false, microphone: false, screen: false),
+                          awaitingConfirm: true)
+    let waitingParsed = (try? JSONSerialization.jsonObject(with: Data(waiting.utf8))) as? [String: Any]
+    check(waitingParsed?["awaiting_confirm"] as? Bool == true && waitingParsed?["joined"] as? Bool == true, "joined, waiting for the go-ahead")
+    check(waitingParsed?["microphone"] as? Bool == false && waitingParsed?["camera"] as? Bool == false, "nothing sent yet")
+    check(!state.contains("awaiting_confirm"), "normal states do not carry it")
+
+    // the computer called it off while the phone joined: nothing starts, even before the deadline
+    check(C.joinGate(confirmsJoin: true, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 101) == .wait,
+          "joined: wait for the computer")
+    check(C.joinGate(confirmsJoin: true, confirmed: true, cancelled: false, deadline: 200, joinedAt: 100, now: 102) == .start,
+          "confirmed: media starts")
+    check(C.joinGate(confirmsJoin: true, confirmed: true, cancelled: true, deadline: 200, joinedAt: 100, now: 102) == .leave,
+          "called off: leave")
+    check(C.joinGate(confirmsJoin: true, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 100 + C.confirmWaitSeconds) == .leave,
+          "no confirmation in time: leave without media")
+    // an older computer never confirms: the old behaviour, so its phone is never left without media
+    check(C.joinGate(confirmsJoin: false, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 101) == .start,
+          "older computer: start at once")
+    check(C.joinGate(confirmsJoin: false, confirmed: false, cancelled: false, deadline: 200, joinedAt: 100, now: 200) == .leave,
+          "older computer: the request's deadline still counts")
+}
+
 if failures > 0 { print("\(failures) companion check(s) failed"); exit(1) }
 print("companion checks passed")

@@ -21,13 +21,14 @@ import {
   CompanionMedia,
   CompanionSnapshot,
   companionAnswerNeedsEnd,
+  companionJoinNeedsConfirm,
   companionLost,
+  companionRequestNeedsEnd,
   IDLE,
   makeCompanionControl,
   makeCompanionRequest,
   parseCompanionState,
 } from './companionProtocol';
-
 
 /** How long the notice "your iPhone left" stays before it clears itself. */
 const ENDED_NOTICE_MS = 20 * 1000;
@@ -83,6 +84,26 @@ const sendEncrypted = async (
   if (!crypto) throw new Error('Encryption is not available in this session.');
   const batch = await crypto.encryptToDeviceMessages(eventType, recipients, payload);
   await mx.queueToDevice(batch);
+};
+
+/** the devices the current request went to, told `end` when it is called off or times out */
+let asked: { requestId: string; recipients: Recipient[] } | undefined;
+
+/**
+ * Tells every device the request went to that this computer no longer waits for it (`end`):
+ * an open question closes, a phone that is joining starts nothing (it waits for `confirmed`).
+ */
+const endRequest = (mx: MatrixClient, requestId: string): void => {
+  if (!asked || asked.requestId !== requestId) return;
+  const { recipients } = asked;
+  asked = undefined;
+  diag(`companion: request called off, telling ${recipients.length} device(s)`);
+  sendEncrypted(
+    mx,
+    COMPANION_CONTROL,
+    recipients,
+    makeCompanionControl(requestId, { end: true })
+  ).catch((e) => diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`));
 };
 
 const newRequestId = (): string =>
@@ -155,10 +176,13 @@ export const requestCompanion = async (
   }
   const requestId = newRequestId();
   set({ phase: 'waiting', requestId, roomId, wanted: media });
+  asked = { requestId, recipients };
   window.clearTimeout(timeout);
   timeout = window.setTimeout(() => {
     if (snapshot.requestId === requestId && snapshot.phase === 'waiting') {
       set({ ...snapshot, phase: 'timeout' });
+      // the phone may still have the question open, or be joining: it must start nothing
+      endRequest(mx, requestId);
     }
   }, COMPANION_ANSWER_MS);
   diag(`companion: asking ${recipients.length} own device(s) for room ${roomId}`);
@@ -205,10 +229,14 @@ export const controlCompanion = async (
   }
 };
 
-/** Ends it: the phone leaves the call. Also clears a request nobody answered. */
+/** Ends it: the phone leaves the call. Also calls off a request nobody answered yet. */
 export const endCompanion = async (mx: MatrixClient): Promise<void> => {
-  if (snapshot.phase === 'connected') await controlCompanion(mx, { end: true });
+  const before = snapshot;
+  if (before.phase === 'connected') await controlCompanion(mx, { end: true });
   set(IDLE);
+  if (before.requestId && companionRequestNeedsEnd(before.phase, IDLE.phase)) {
+    endRequest(mx, before.requestId);
+  }
 };
 
 /** Forgets a declined or unanswered request, or the notice that the phone left. */
@@ -256,9 +284,7 @@ export const receiveCompanionMessage = (
       COMPANION_CONTROL,
       [{ userId: mx.getSafeUserId(), deviceId: state.deviceId }],
       makeCompanionControl(state.requestId, { end: true })
-    ).catch((e) =>
-      diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`)
-    );
+    ).catch((e) => diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`));
   }
   if (
     snapshot.phase === 'connected' &&
@@ -267,6 +293,17 @@ export const receiveCompanionMessage = (
   ) {
     lastHeard = Date.now();
     watchPhone(mx);
+  }
+  if (companionJoinNeedsConfirm(snapshot, state)) {
+    // This computer still waits for this phone: it may start camera, microphone and screen.
+    sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: state.deviceId }],
+      makeCompanionControl(state.requestId, { confirmed: true })
+    ).catch((e) =>
+      diag(`companion: confirmation not sent: ${e instanceof Error ? e.message : String(e)}`)
+    );
   }
   if (snapshot.phase !== before.phase) diag(`companion: ${before.phase} -> ${snapshot.phase}`);
 };
