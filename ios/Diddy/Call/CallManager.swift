@@ -365,6 +365,8 @@ final class CallSession: NSObject, ObservableObject {
     private var capturePaths = ScreenCapturePaths() {
         didSet { updateScreenShield() }
     }
+    /// Starts and stops of the in-app share, one at a time (Q4).
+    private let screenSwitches = SerialTaskQueue()
     /// The broadcast sheet is open and Diddy waits for "Diddy" to be picked there.
     @Published private(set) var awaitingBroadcast = false
 
@@ -395,7 +397,23 @@ final class CallSession: NSObject, ObservableObject {
     /// When to leave because the computer is not in the call (CompanionProtocol.ComputerWatch).
     private var computerWatch: CompanionProtocol.ComputerWatch?
     /// The computer confirmed (or, an older one, never needed to): the media of the request started.
-    private var companionMediaStarted = false
+    @Published private(set) var companionMediaStarted = false
+    /// The computer's latest microphone and camera wish from its controls before the media
+    /// started; applied at the confirmed start (Q3).
+    private var companionControlWish = CompanionProtocol.ControlWish()
+
+    /// Joined for a computer that confirms joins, and its `confirmed` has not come yet: camera,
+    /// microphone and screen may not start, from the controls neither (Q3).
+    var awaitingComputer: Bool {
+        CompanionProtocol.mediaHeld(confirmsJoin: companion?.confirmsJoin ?? false, started: companionMediaStarted)
+    }
+
+    /// A media start from the controls while the computer has not confirmed: refused with a hint.
+    private func mediaHeldForComputer() -> Bool {
+        guard awaitingComputer else { return false }
+        lastError = "Waiting for your computer to confirm. Nothing is sent until then."
+        return true
+    }
     /// The computer was found in LiveKit under its legacy identity: LiveKit decides from then on.
     private var computerSeenInLiveKit = false
     /// Diddy is in the background: iOS pauses the camera, the computer says so.
@@ -860,6 +878,7 @@ final class CallSession: NSObject, ObservableObject {
         }
         // From the wish, not from LiveKit's state: a second tap while the first switch runs undoes it.
         let enable = !micWish.wanted
+        if enable, mediaHeldForComputer() { return }
         if enable {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
                 lastError = "Microphone access is off. Turn it on under Settings > Diddy."
@@ -947,7 +966,8 @@ final class CallSession: NSObject, ObservableObject {
         }
         if !deafened { mutedBeforeDeafen = !micWish.wanted }
         deafened.toggle()
-        let enable = !deafened && !mutedBeforeDeafen
+        // Undeafen never opens a microphone the computer has not confirmed yet (Q3).
+        let enable = !deafened && !mutedBeforeDeafen && !awaitingComputer
         // The wish and the silence first, before anything else can run.
         let token = requestMicrophone(enable)
         applyDeafen()
@@ -1067,6 +1087,7 @@ final class CallSession: NSObject, ObservableObject {
     }
 
     func toggleCamera() async {
+        if !cameraOn, mediaHeldForComputer() { return }
         do {
             let options = cameraOn ? nil : await pickedCameraOptions()
             _ = try await liveKitRoom.localParticipant.setCamera(enabled: !cameraOn, captureOptions: options)
@@ -1084,21 +1105,37 @@ final class CallSession: NSObject, ObservableObject {
     /// iOS 27 SDK use ScreenCaptureKit here (system picker, other apps too).
     func toggleScreenShare() async {
         guard !closed else { return }
+        // What the tap means, read before anything is awaited: Start while nothing is shared.
+        let wantOn = !screenSharing
+        if wantOn, mediaHeldForComputer() { return }
+        // One start or stop at a time (Q4): a second Start while the first still closes a waiting
+        // broadcast sheet finds the share started (or starting) and does nothing.
+        await screenSwitches.run { [self] in await self.switchInAppShare(wantOn) }
+    }
+
+    private func switchInAppShare(_ wantOn: Bool) async {
+        guard !closed else { return }
         // The whole screen goes through the extension: its own stop (endBroadcast).
         if broadcastPublication != nil || capturePaths.isRunning(.broadcast) {
-            if screenSharing { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
+            if !wantOn { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
             return
         }
-        let enable = !liveKitRoom.localParticipant.isScreenShareEnabled() && !capturePaths.isRunning(.inApp)
-        // One capture path at a time (R3): a broadcast sheet that still waits is closed first, so
-        // the extension cannot add a second share from Control Center.
-        if enable, broadcastReceiver != nil { await endBroadcast(announce: false) }
-        guard !closed, !enable || capturePaths.mayStart(.inApp) else { return }
+        let sharingNow = liveKitRoom.localParticipant.isScreenShareEnabled() || capturePaths.isRunning(.inApp)
+        guard let enable = ScreenCapturePaths.inAppSwitch(wantOn: wantOn, sharingNow: sharingNow) else { return }
         // LiveKit starts the capture inside setScreenShare, before the publish returns: secrets are
-        // hidden first, and stay hidden until the share stopped for sure or did not start.
+        // hidden first, and stay hidden until the share stopped for sure or did not start. The start
+        // is counted before the first await (Q4), so the extension cannot publish meanwhile either.
         if enable {
+            guard capturePaths.mayStart(.inApp) else { return }
             screenShareStarting = true
             capturePaths.began(.inApp)
+            // One capture path at a time (R3): a broadcast sheet that still waits is closed first.
+            if broadcastReceiver != nil { await endBroadcast(announce: false) }
+            guard !closed else {
+                capturePaths.ended(.inApp)
+                screenShareStarting = false
+                return
+            }
         } else {
             screenShareStopping = true
         }
@@ -1296,6 +1333,7 @@ final class CallSession: NSObject, ObservableObject {
     /// "Whole screen": listens for `DiddyBroadcast` and opens the iOS broadcast sheet. Sharing
     /// starts when "Diddy" is picked there and goes on in other apps, on every iOS version.
     func startWholeScreenShare() {
+        if mediaHeldForComputer() { return }
         guard connected, !closed, !screenSharing, broadcastReceiver == nil else {
             if broadcastReceiver != nil { BroadcastPicker.present() }
             return
@@ -1571,11 +1609,20 @@ final class CallSession: NSObject, ObservableObject {
         }
         guard !closed else { return true }
         companionMediaStarted = true
-        if companion.confirmsJoin, companion.media.microphone {
+        // What the computer asked for, with its latest switches made while it had not confirmed.
+        let wish = companionControlWish
+        companionControlWish = CompanionProtocol.ControlWish()
+        let media = wish.applied(to: companion.media)
+        let microphone = media.microphone
+        let camera = media.camera
+        if companion.confirmsJoin, microphone {
             micWish.set(true)
             await startMicrophone(allowed: await AVCaptureDevice.requestAccess(for: .audio))
+        } else if !companion.confirmsJoin, let wanted = wish.microphone, wanted != micWish.wanted {
+            // an older computer: the microphone started with the join; follow its later switch
+            try? await switchMicrophone(wanted)
         }
-        if companion.media.camera, !cameraOn { await toggleCamera() }
+        if camera, !cameraOn { await toggleCamera() }
         if companion.media.screen, !screenSharing {
             if Self.sharesWholeScreen || !BroadcastPicker.isAvailable {
                 await toggleScreenShare()
@@ -1732,8 +1779,12 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The computer switched the microphone or camera (its buttons work the phone now).
     func applyCompanionControl(_ control: CompanionProtocol.Control) async {
-        // Before the computer confirmed, nothing runs that its buttons could switch.
-        guard companionMediaStarted else { return }
+        // Before the media started (the computer has not confirmed yet), nothing runs that its
+        // buttons could switch: the latest wish is kept and applied at the start (Q3).
+        guard companionMediaStarted else {
+            companionControlWish.take(control)
+            return
+        }
         if let wanted = control.microphone, wanted != micWish.wanted { await toggleMicrophone() }
         if let wanted = control.camera, wanted != cameraOn { await toggleCamera() }
     }
@@ -1829,9 +1880,11 @@ final class CallSession: NSObject, ObservableObject {
                   let focus = foci.first(where: { $0["type"] as? String == "livekit" }),
                   let url = focus["livekit_service_url"] as? String
             else { continue }
-            let created = (content["created_ts"] as? NSNumber)?.uint64Value ?? event.timestamp ?? now
-            let expires = (content["expires"] as? NSNumber)?.uint64Value ?? Self.membershipExpiryMs
-            if created + expires < now { continue }
+            // Failable reads and an addition that cannot overflow: a huge value is not a crash (Q1).
+            let created = CallKeyLogic.number(content["created_ts"]) ?? event.timestamp ?? now
+            let expires = CallKeyLogic.number(content["expires"]) ?? Self.membershipExpiryMs
+            let (end, overflow) = created.addingReportingOverflow(expires)
+            if !overflow, end < now { continue }
             if event.stateKey == stateKey { continue }
             if oldest == nil || created < oldest!.created {
                 oldest = (created, url, focus["livekit_alias"] as? String ?? roomId)
@@ -2117,6 +2170,7 @@ final class CallSession: NSObject, ObservableObject {
         devices[ownDevice] = nil
         callDevices = devices
         applyReceivedKeys()
+        noteRotationNeed()
         ensureKeyDistribution()
         noteMissingKeys()
     }
@@ -2192,12 +2246,19 @@ final class CallSession: NSObject, ObservableObject {
         guard !closed, rotation.pending?.key == pending.key else { return }
         rotation.sent(key: pending.key, tried: sent.served.union(sent.failed), served: sent.served, members: members)
         // Reached nobody: the old key stays (paused after the deadline), the retry sends it again.
-        guard rotation.canActivate(members: members) else { return }
+        guard rotation.canActivate(members: callDevices) else { return }
         let delay = CallKeyLogic.useDelayMs(senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
         if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
         guard !closed, let current = rotation.pending, current.key == pending.key else { return }
+        // Right before use, against the memberships as they are now, not as they were when it was
+        // sent (Q5): a recipient that left meanwhile may hold it; the next round makes a new one.
+        guard rotation.stillValid(members: callDevices) else {
+            DiagLog.shared.write("call: a device left while the new media key was rolled out, making another")
+            keyRolloutAgain = true
+            return
+        }
         // Who it did not reach gets it again soon (KeyResendQueue), not marked as served.
-        keySharedWith = members.filter { current.served.contains($0.key) }
+        keySharedWith = callDevices.filter { current.served.contains($0.key) }
         ownKey = current.key
         ownKeyIndex = current.index
         keyProvider.setKey(keyData: current.key, participantId: localKeyIdentity, index: current.index)
@@ -2208,6 +2269,14 @@ final class CallSession: NSObject, ObservableObject {
     }
 
     private static var nowMs: UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
+
+    /// A device with our key left: the deadline counts from when that is seen (Q5), also while a
+    /// key send of the rollout still hangs and the rollout itself only runs after it.
+    private func noteRotationNeed() {
+        guard encrypted, !closed, !ownKey.isEmpty,
+              CallKeyLogic.needsNewKey(sharedWith: keySharedWith, members: callDevices) else { return }
+        if rotation.needed(now: Self.nowMs) { watchRotation() }
+    }
 
     /// The deadline of a rotation, apart from the Matrix send (which may hang): past it, sending
     /// pauses until the new key is in use.
@@ -2332,24 +2401,16 @@ final class CallSession: NSObject, ObservableObject {
 
     private func receiveKeys(_ message: ToDeviceMessage) {
         guard !closed else { return }
+        // Every number is read failably (CallKeyLogic.parseKeyMessage): a sent_ts or index outside
+        // the integer range drops the value or the message instead of crashing (Q1).
         guard message.eventType == Self.keysEventType,
-              let data = message.content.data(using: .utf8),
-              let content = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              content["room_id"] as? String == roomId,
-              let keys = content["keys"] as? [String: Any],
-              let keyBase64 = keys["key"] as? String,
-              let key = Self.decodeBase64(keyBase64),
-              let index = (keys["index"] as? NSNumber)?.int32Value,
-              (0..<CallKeyLogic.keyRingSize).contains(index),
-              let member = content["member"] as? [String: Any],
-              let device = member["claimed_device_id"] as? String, !device.isEmpty
-        else { return }
+              let parsed = CallKeyLogic.parseKeyMessage(message.content, roomId: roomId) else { return }
+        let device = parsed.deviceId
         // Element Call's mapping (CallKeyLogic.keyIdentities): the sender's membership decides the
-        // LiveKit identity; a key without one yet waits for it.
-        // `sent_ts` places the key in its sender's membership (ReceivedKeyStore.isStale).
-        let sentTs = (content["sent_ts"] as? NSNumber).flatMap { $0.doubleValue.isFinite && $0.doubleValue > 0 ? UInt64($0.doubleValue) : nil }
-        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: member["id"] as? String, index: index, key: key,
-                         sentTs: sentTs)
+        // LiveKit identity; a key without one yet waits for it. `sent_ts` places the key in its
+        // sender's membership (ReceivedKeyStore.isStale).
+        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: parsed.memberId, index: parsed.index,
+                         key: parsed.key, sentTs: parsed.sentTs)
         applyReceivedKeys()
         if !callDevices.keys.contains(CallDevice(userId: message.senderId, deviceId: device)) {
             scheduleMembershipCheck()
@@ -2366,13 +2427,6 @@ final class CallSession: NSObject, ObservableObject {
         if #available(iOS 27.0, *) { return !BroadcastPicker.isAvailable }
         #endif
         return false
-    }
-
-    /// Element Call sends unpadded base64.
-    private static func decodeBase64(_ string: String) -> Data? {
-        var padded = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        while padded.count % 4 != 0 { padded += "=" }
-        return Data(base64Encoded: padded)
     }
 
     // MARK: Members

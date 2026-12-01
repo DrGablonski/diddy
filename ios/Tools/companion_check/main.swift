@@ -126,5 +126,23 @@ do {
           "older computer: the request's deadline still counts")
 }
 
+// Q3: while the computer has not confirmed, nothing starts; its switches meanwhile count at the start.
+do {
+    check(C.mediaHeld(confirmsJoin: true, started: false), "waiting for the computer: the controls start nothing")
+    check(!C.mediaHeld(confirmsJoin: true, started: true), "confirmed: the controls work")
+    check(!C.mediaHeld(confirmsJoin: false, started: false), "an older computer never holds the media")
+    var wish = C.ControlWish()
+    let requested = C.Media(camera: true, microphone: true, screen: false)
+    check(wish.applied(to: requested) == requested, "no switch: what was asked for")
+    wish.take(C.Control(requestId: "r", microphone: false, camera: nil, end: false))
+    wish.take(C.Control(requestId: "r", microphone: nil, camera: false, end: false))
+    wish.take(C.Control(requestId: "r", microphone: true, camera: nil, end: false))
+    wish.take(C.Control(requestId: "r", microphone: false, camera: nil, end: false))
+    check(wish.applied(to: requested) == C.Media(camera: false, microphone: false, screen: false),
+          "the computer muted and turned the camera off while waiting: the latest of each counts")
+    check(C.ControlWish(microphone: true, camera: nil).applied(to: C.Media(camera: false, microphone: false, screen: true))
+          == C.Media(camera: false, microphone: true, screen: true), "a switch on is kept too; the screen stays as asked")
+}
+
 if failures > 0 { print("\(failures) companion check(s) failed"); exit(1) }
 print("companion checks passed")

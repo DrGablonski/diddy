@@ -192,8 +192,17 @@ struct CompanionCallView: View {
     }
 
     private var controls: some View {
-        controlRow
-            .wholeScreenShareAlert(isPresented: $confirmWholeScreen) { Task { await session.toggleScreenShare() } }
+        VStack(spacing: 8) {
+            controlRow
+                // nothing may start before the computer confirmed the join (Q3)
+                .disabled(session.awaitingComputer)
+                .opacity(session.awaitingComputer ? 0.4 : 1)
+            if session.awaitingComputer {
+                Label("Waiting for your computer to confirm…", systemImage: "hourglass")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+            }
+        }
+        .wholeScreenShareAlert(isPresented: $confirmWholeScreen) { Task { await session.toggleScreenShare() } }
     }
 
     private var controlRow: some View {

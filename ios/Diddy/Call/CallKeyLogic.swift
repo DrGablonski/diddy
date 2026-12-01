@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -85,11 +86,61 @@ enum CallKeyLogic {
         return preferred.contains { $0["type"] as? String == "livekit" }
     }
 
-    private static func number(_ value: Any?) -> UInt64? {
-        guard let number = value as? NSNumber else { return nil }
+    /// A time or duration of a membership (`created_ts`, `expires`) in ms; fractions are cut off.
+    /// nil for anything that is not a non-negative finite number within `maxSafeInteger`: never
+    /// traps on a value outside `UInt64` (Q1).
+    static func number(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, !isBoolean(number) else { return nil }
         let double = number.doubleValue
-        guard double.isFinite, double >= 0, double < 1.8e19 else { return nil }
-        return UInt64(double)
+        guard double.isFinite, double >= 0, double <= Double(maxSafeInteger) else { return nil }
+        return UInt64(exactly: double.rounded(.down))
+    }
+
+    /// The largest integer JSON carries exactly (2^53 - 1, as in JavaScript and canonical JSON).
+    static let maxSafeInteger: UInt64 = 9_007_199_254_740_991
+
+    /// A whole number from received JSON, at most `max`; nil for anything else (a boolean, a
+    /// string, negative, fractional, NaN, infinite or too large). Never traps (Q1).
+    static func wholeNumber(_ value: Any?, max: UInt64 = maxSafeInteger) -> UInt64? {
+        guard let number = value as? NSNumber, !isBoolean(number) else { return nil }
+        guard let whole = UInt64(exactly: number.doubleValue), whole <= max else { return nil }
+        return whole
+    }
+
+    private static func isBoolean(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    /// `io.element.call.encryption_keys` as received: the key, its slot, the sender's device and
+    /// membership id, and when it was sent (`sent_ts`, dropped when it is not a valid time).
+    struct KeyMessage: Equatable {
+        let key: Data
+        let index: Int32
+        let deviceId: String
+        let memberId: String?
+        let sentTs: UInt64?
+    }
+
+    static func parseKeyMessage(_ json: String, roomId: String) -> KeyMessage? {
+        guard let data = json.data(using: .utf8),
+              let content = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              content["room_id"] as? String == roomId,
+              let keys = content["keys"] as? [String: Any],
+              let keyBase64 = keys["key"] as? String,
+              let key = decodeBase64(keyBase64), !key.isEmpty,
+              let slot = wholeNumber(keys["index"], max: UInt64(keyRingSize - 1)),
+              let member = content["member"] as? [String: Any],
+              let device = member["claimed_device_id"] as? String, !device.isEmpty
+        else { return nil }
+        let sentTs = wholeNumber(content["sent_ts"]).flatMap { $0 > 0 ? $0 : nil }
+        return KeyMessage(key: key, index: Int32(slot), deviceId: device, memberId: member["id"] as? String, sentTs: sentTs)
+    }
+
+    /// Element Call sends unpadded base64, sometimes URL-safe.
+    static func decodeBase64(_ string: String) -> Data? {
+        var padded = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while padded.count % 4 != 0 { padded += "=" }
+        return Data(base64Encoded: padded)
     }
 
     // MARK: Who gets the key
@@ -294,18 +345,35 @@ struct ReceivedKeyStore {
 
     /// A key arrived: replaces the one of the same device and slot, the oldest goes beyond `limit`.
     mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data, sentTs: UInt64? = nil) {
-        entries.removeAll { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }
-        entries.append(Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key,
-                             seq: nextSeq, sentTs: sentTs))
-        nextSeq += 1
-        if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        let device = CallDevice(userId: userId, deviceId: deviceId)
+        var entry = Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key,
+                          seq: nextSeq, sentTs: sentTs)
         // The device's membership is known: a key with its own time is placed at once (one sent
         // before that membership was created is an earlier one's). Without a membership (yet),
         // or without a time, it waits for the next look.
-        let device = CallDevice(userId: userId, deviceId: deviceId)
-        if sentTs != nil, let createdTs = generations[device]?.createdTs, let position = entries.indices.last {
-            entries[position].stale = Self.isStale(entries[position], createdTs: createdTs, firstSeq: nil)
+        if sentTs != nil, let createdTs = generations[device]?.createdTs {
+            entry.stale = Self.isStale(entry, createdTs: createdTs, firstSeq: nil)
         }
+        // A late key must not push out the one already there for the same slot (Q6): after a
+        // rejoin the new key of slot 0 may arrive first and the old one later.
+        if let existing = entries.first(where: { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }),
+           !Self.replaces(entry, existing) {
+            return
+        }
+        entries.removeAll { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }
+        entries.append(entry)
+        nextSeq += 1
+        if entries.count > limit { entries.removeFirst(entries.count - limit) }
+    }
+
+    /// Whether `incoming` takes the slot of `existing` (same device and slot):
+    /// - a key of an earlier membership never replaces one of the current membership;
+    /// - with both times known, a key sent earlier never replaces one sent later;
+    /// - otherwise the newest arrival wins (Element Call does the same).
+    static func replaces(_ incoming: Entry, _ existing: Entry) -> Bool {
+        if incoming.stale, !existing.stale { return false }
+        if let new = incoming.sentTs, let old = existing.sentTs, new < old { return false }
+        return true
     }
 
     /// Whether a key belongs to an earlier membership of its device than the one with `createdTs`
@@ -342,10 +410,10 @@ struct ReceivedKeyStore {
         }
     }
 
-    /// The keys to set now (each identity once per key, oldest key first), marked as set. Keys of
-    /// an earlier membership are set too: one entry per device and slot means no newer key of
-    /// that slot exists, so setting it is harmless, and a key wrongly taken for an old one (a
-    /// sender's clock far off) still decrypts. They only do not count in `keysFrom`.
+    /// The keys to set now (each identity once per key, oldest key first), marked as set. A key of
+    /// an earlier membership is set only into a slot that holds no key of the current membership
+    /// for that identity (Q6): it may still decrypt when a sender's clock is far off, but it never
+    /// replaces a valid one. It does not count in `keysFrom`.
     mutating func installs(legacyMembers: Set<CallDevice>, liveKit: Set<String>) -> [Install] {
         var result: [Install] = []
         for position in entries.indices {
@@ -356,12 +424,23 @@ struct ReceivedKeyStore {
                 legacyMember: legacyMembers.contains(device), liveKit: liveKit
             )
             for identity in identities where !entry.installedFor.contains(identity) {
+                let slot = SlotKey(identity: identity, index: entry.index)
+                if entry.stale, let held = slots[slot], !held.stale, held.seq != entry.seq { continue }
                 entries[position].installedFor.insert(identity)
+                slots[slot] = (entry.seq, entry.stale)
                 result.append(Install(identity: identity, index: entry.index, key: entry.key))
             }
         }
         return result
     }
+
+    private struct SlotKey: Hashable {
+        let identity: String
+        let index: Int32
+    }
+
+    /// What was set last per LiveKit identity and slot: which entry, and whether it was stale then.
+    private var slots: [SlotKey: (seq: Int, stale: Bool)] = [:]
 
     /// Every identity a key of its current membership has been set for.
     var keysFrom: Set<String> {
@@ -613,6 +692,14 @@ struct KeyRotation {
         guard pending?.key == key else { return }
         for device in tried { pending?.sentTo[device] = members[device] }
         pending?.served.formUnion(served)
+    }
+
+    /// The pending key may still be used with the memberships as they are now: everyone it was
+    /// sent to still has the membership it had then (Android `candidateStillValid`). A recipient
+    /// that left during the rotation may hold it: it is replaced, never activated (Q5).
+    func stillValid(members: [CallDevice: UInt64]) -> Bool {
+        guard let pending else { return false }
+        return pending.sentTo.allSatisfy { members[$0.key] == $0.value }
     }
 
     /// The pending key may be used: it reached someone, or there is nobody to send it to.

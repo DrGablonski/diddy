@@ -398,5 +398,102 @@ do {
     check(empty.canActivate(members: [:]), "nobody left to send to: used at once")
 }
 
+// MARK: A late old key in the same slot (Q6)
+
+do {
+    let t1: UInt64 = 1_700_000_000_000, t2 = t1 + 60_000
+    let desk = CallDevice(userId: "@alice:hs", deviceId: "DESK")
+    let kOld = Data([0xA1]), kNew = Data([0xB2])
+
+    // rejoin read first: the new key of slot 0 arrives, then the old one of slot 0 late
+    var read = ReceivedKeyStore()
+    read.observe(members: [desk: t1])
+    read.observe(members: [desk: t2])
+    read.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    let first = read.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    read.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    check(read.entries.filter { $0.index == 0 }.map(\.key) == [kNew], "the late old key does not replace the valid one")
+    check(first.map(\.key) == [kNew] && read.installs(legacyMembers: [desk], liveKit: [desk.identity]).isEmpty,
+          "the old key is never set over the new one")
+    check(read.keysFrom == [desk.identity], "their key still counts")
+
+    // membership not read yet: both keys carry times, the later send keeps the slot
+    var unread = ReceivedKeyStore()
+    unread.observe(members: [desk: t1])
+    unread.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    unread.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    check(unread.entries.filter { $0.index == 0 }.map(\.key) == [kNew], "an earlier send never replaces a later one")
+    unread.observe(members: [desk: t2])
+    _ = unread.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(unread.keysFrom == [desk.identity], "and it counts once the new membership is read")
+
+    // a real new key for the slot still replaces the old one
+    var forward = ReceivedKeyStore()
+    forward.observe(members: [desk: t1])
+    forward.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    _ = forward.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    forward.observe(members: [desk: t2])
+    forward.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    let again = forward.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(again == [ReceivedKeyStore.Install(identity: desk.identity, index: 0, key: kNew)], "the new membership's key takes the slot")
+
+    // a stale key with no time does not push out a valid one with a time either
+    var mixed = ReceivedKeyStore()
+    mixed.observe(members: [desk: t2])
+    mixed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    mixed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1)
+    check(mixed.entries.map(\.key) == [kNew], "stale against valid: the valid one stays")
+    check(ReceivedKeyStore.replaces(ReceivedKeyStore.Entry(userId: "u", deviceId: "d", memberId: nil, index: 0, key: kOld),
+                                    ReceivedKeyStore.Entry(userId: "u", deviceId: "d", memberId: nil, index: 0, key: kNew)),
+          "no times, same membership: the newest arrival wins")
+}
+
+// MARK: A recipient leaves during the rotation (Q5)
+
+do {
+    let a = CallDevice(userId: "@a:hs", deviceId: "A"), b = CallDevice(userId: "@b:hs", deviceId: "B")
+    var rotation = KeyRotation(currentIndex: 0)
+    _ = rotation.needed(now: 0)
+    let members: [CallDevice: UInt64] = [a: 10, b: 20]
+    let made = rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: { Data([9]) })
+    rotation.sent(key: made.pending.key, tried: [a, b], served: [a, b], members: members)
+    check(rotation.stillValid(members: members), "everyone it went to is still there: use it")
+    check(!rotation.stillValid(members: [a: 10]), "b left after it got the key: not used")
+    check(!rotation.stillValid(members: [a: 10, b: 21]), "b left and joined again: not used either")
+    check(rotation.stillValid(members: [a: 10, b: 20, CallDevice(userId: "@c:hs", deviceId: "C"): 30]),
+          "someone new joined: still fine (they get it with the next round)")
+    let replaced = rotation.prepare(members: [a: 10], senderFollowsKeyIndex: true, newKey: { Data([10]) })
+    check(replaced.replaced && replaced.pending.index == 2, "the next round makes a new key in the next slot")
+}
+
+// MARK: Numbers from received JSON (Q1)
+
+do {
+    // a finite, positive sent_ts beyond UInt64 crashed the app (UInt64(Double) traps)
+    func message(_ extra: String, index: String = "0") -> K.KeyMessage? {
+        K.parseKeyMessage(#"{"room_id":"!r:hs","keys":{"index":"# + index + #","key":"AQID"},"member":{"claimed_device_id":"D","id":"m"}"# + extra + "}",
+                          roomId: "!r:hs")
+    }
+    check(message(#","sent_ts":1e30"#)?.sentTs == nil && message(#","sent_ts":1e30"#) != nil, "sent_ts beyond UInt64: dropped, the key stays")
+    check(message(#","sent_ts":1.8446744073709552e19"#)?.sentTs == nil, "sent_ts at 2^64: dropped")
+    check(message(#","sent_ts":-5"#)?.sentTs == nil && message(#","sent_ts":0"#)?.sentTs == nil, "negative or zero: dropped")
+    check(message(#","sent_ts":1700000000000.5"#)?.sentTs == nil, "fractional: dropped")
+    check(message(#","sent_ts":true"#)?.sentTs == nil && message(#","sent_ts":"1"#+#"7""#)?.sentTs == nil, "boolean or string: dropped")
+    check(message(#","sent_ts":1700000000000"#)?.sentTs == 1_700_000_000_000, "a real time is kept")
+    check(message("", index: "255")?.index == 255 && message("", index: "256") == nil, "slots 0...255 only")
+    check(message("", index: "4294967299") == nil, "a slot beyond Int32 is not cut down to a small one")
+    check(message("", index: "1e30") == nil && message("", index: "-1") == nil && message("", index: "1.5") == nil, "odd slots refused")
+    check(message("", index: "true") == nil, "a boolean is no slot")
+    check(message("")?.key == Data([1, 2, 3]) && message("")?.deviceId == "D", "the rest read")
+    check(K.parseKeyMessage(#"{"room_id":"!other:hs","keys":{"index":0,"key":"AQID"},"member":{"claimed_device_id":"D"}}"#, roomId: "!r:hs") == nil,
+          "another room's key")
+    check(K.number(1e30) == nil && K.number(-1) == nil && K.number(Double.infinity) == nil && K.number(true) == nil, "membership numbers never trap")
+    check(K.number(1_700_000_000_000.7) == 1_700_000_000_000, "membership times: fraction cut off")
+    let huge = CallMemberEvent(sender: "@a:hs", stateKey: "_@a:hs_A_m.call",
+                               contentJson: #"{"application":"m.call","call_id":"","scope":"m.room","device_id":"A","focus_active":{"type":"livekit"},"created_ts":1e300,"expires":1e300}"#,
+                               timestamp: 5)
+    check(K.member(of: huge, now: 10)?.createdTs == 5, "an absurd created_ts falls back to the event's time, no crash")
+}
+
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }
 print("call key checks passed")

@@ -247,5 +247,43 @@ do {
     check(paths.isRunning(.broadcast), "counted: one of two publishes still runs")
 }
 
+// Q4: "Only Diddy" tapped twice while the first start still closes a waiting broadcast sheet.
+// Serialized and reserved before the first await, the share counts once, and one stop clears it.
+do {
+    @MainActor final class Share {
+        var paths = ScreenCapturePaths()
+        var liveKitSharing = false
+        var receiverWaiting = true
+        func step(_ wantOn: Bool) async {
+            let sharingNow = liveKitSharing || paths.isRunning(.inApp)
+            guard let enable = ScreenCapturePaths.inAppSwitch(wantOn: wantOn, sharingNow: sharingNow) else { return }
+            if enable {
+                guard paths.mayStart(.inApp) else { return }
+                paths.began(.inApp)
+                if receiverWaiting { await sleepMs(40); receiverWaiting = false } // endBroadcast
+                await sleepMs(10) // setScreenShare(true)
+                liveKitSharing = true
+            } else {
+                await sleepMs(10)
+                liveKitSharing = false
+                paths.ended(.inApp)
+            }
+        }
+    }
+    let queue = SerialTaskQueue()
+    let share = Share()
+    async let first: Void = queue.run { await share.step(true) }
+    await sleepMs(5)
+    async let second: Void = queue.run { await share.step(true) }
+    _ = await (first, second)
+    check(share.paths.running[.inApp] == 1, "two Starts count the one share once: \(share.paths.running)")
+    check(!share.paths.mayStart(.broadcast), "the whole screen stays blocked while it runs")
+    await queue.run { await share.step(false) }
+    check(!share.paths.anyRunning && share.paths.mayStart(.broadcast), "one Stop clears it: shield and block go")
+    check(ScreenCapturePaths.inAppSwitch(wantOn: true, sharingNow: false) == true, "start")
+    check(ScreenCapturePaths.inAppSwitch(wantOn: false, sharingNow: true) == false, "stop")
+    check(ScreenCapturePaths.inAppSwitch(wantOn: true, sharingNow: true) == nil, "a second start does nothing")
+}
+
 if failures > 0 { print("\(failures) call lifecycle check(s) failed"); exit(1) }
 print("call lifecycle checks passed")
