@@ -25,17 +25,27 @@ const audioSupport = ipcRenderer.sendSync('diddy:audio-support') ?? { available:
 if (!audioSupport.available && typeof audioSupport.reason === 'string') {
   contextBridge.exposeInMainWorld('__DIDDY_SYS_AUDIO_UNAVAILABLE__', audioSupport.reason);
 }
-if (audioSupport.available) contextBridge.exposeInMainWorld('__DIDDY_SYS_AUDIO__', {
-  start: () => ipcRenderer.invoke('diddy:audio-start'),
-  stop: (id) => ipcRenderer.invoke('diddy:audio-stop', id),
-  subscribe: (listener) => {
-    const receive = (_event, message) => {
-      try { listener(message); } finally { if (message.pcm) ipcRenderer.send('diddy:audio-ack', message.id); }
-    };
-    ipcRenderer.on('diddy:audio-data', receive);
-    return () => ipcRenderer.removeListener('diddy:audio-data', receive);
-  },
-});
+if (audioSupport.available) {
+  contextBridge.exposeInMainWorld('__DIDDY_SYS_AUDIO__', {
+    start: () => ipcRenderer.invoke('diddy:audio-start'),
+    stop: (id) => ipcRenderer.invoke('diddy:audio-stop', id),
+    // Errors of the capture; the PCM itself never passes through here (see below).
+    subscribe: (listener) => {
+      const receive = (_event, message) => listener(message);
+      ipcRenderer.on('diddy:audio-data', receive);
+      return () => ipcRenderer.removeListener('diddy:audio-data', receive);
+    },
+  });
+  // The PCM port of a capture. contextBridge cannot pass MessagePorts, so it goes to the page with
+  // window.postMessage on this very window (the page checks source and origin), and from there to the
+  // AudioWorklet: the page's main thread is not involved per chunk.
+  ipcRenderer.on('diddy:audio-port', (event, message) => {
+    const [port] = event.ports ?? [];
+    if (!port) return;
+    if (typeof message?.id !== 'string') { port.close(); return; }
+    window.postMessage({ type: 'diddy:system-audio-port', id: message.id }, window.location.origin, [port]);
+  });
+}
 
 // Mouse side buttons (back = 3, forward = 4): Electron on Linux does not map them to history.
 // main.cjs checks that there is a page to go to (lib/shellInput.cjs).

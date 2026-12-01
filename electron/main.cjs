@@ -18,6 +18,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  MessageChannelMain,
   nativeImage,
   screen,
   session,
@@ -478,7 +479,18 @@ ipcMain.on('diddy:audio-support', (event) => {
 const audioFor = (contents) => {
   if (!audioCaptures.has(contents.id)) {
     const helper = audioHelper();
-    const audio = createSystemAudio({ helper, log: (line) => diag.writeLine(line), send: (message) => { if (!contents.isDestroyed()) contents.send('diddy:audio-data', message); } });
+    const audio = createSystemAudio({
+      helper,
+      log: (line) => diag.writeLine(line),
+      // Errors only; the PCM goes over the port, straight to the page's AudioWorklet.
+      send: (message) => { if (!contents.isDestroyed()) contents.send('diddy:audio-data', message); },
+      createChannel: () => new MessageChannelMain(),
+      // To the top frame only (the preload of the trusted page forwards it to the page).
+      deliverPort: (id, port) => {
+        if (contents.isDestroyed()) port.close();
+        else contents.postMessage('diddy:audio-port', { id }, [port]);
+      },
+    });
     audioCaptures.set(contents.id, audio);
     bindSystemAudioLifecycle(contents, audio, () => audioCaptures.delete(contents.id));
   }
@@ -491,9 +503,6 @@ ipcMain.handle('diddy:audio-start', (event) => {
 });
 ipcMain.handle('diddy:audio-stop', (event, id) => {
   if (trusted(event)) audioCaptures.get(event.sender.id)?.stop(id);
-});
-ipcMain.on('diddy:audio-ack', (event, id) => {
-  if (trusted(event)) audioCaptures.get(event.sender.id)?.ack(id);
 });
 app.on('before-quit', () => audioCaptures.forEach((audio) => audio.close()));
 app.on('will-quit', () => {
