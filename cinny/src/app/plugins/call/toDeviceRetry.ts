@@ -15,6 +15,9 @@
  *   refuses a message once a newer one of its slot was tracked, also for messages already taken
  *   out of the queue for a batch;
  * - a failed message whose slot has a newer one is not retried.
+ * A call key of a membership that has been replaced (a fast rejoin of the same device) is never
+ * handed over, also not from the queue (`isOutdated`, see `createMembershipHistory`): the page
+ * would set it for the device's current LiveKit identity and push out the right key (R3).
  * Freshness is kept only for slots that still have a message waiting, taken or being handed over,
  * and dropped with the last of them, so a long call does not collect slots.
  *
@@ -34,15 +37,18 @@ export type ToDeviceRetryEntry<T> = {
   dueAt: number;
 };
 
-/** What became of a message the page did not acknowledge. */
-export type ToDeviceRetryOutcome = 'retry' | 'replaced' | 'exhausted';
+/**
+ * What became of a message the page did not acknowledge: queued again, replaced by a newer one of
+ * its slot, out of tries, or outdated (its membership was replaced meanwhile).
+ */
+export type ToDeviceRetryOutcome = 'retry' | 'replaced' | 'exhausted' | 'outdated';
 
 export type ToDeviceRetry<T> = {
   /** Registers a message that just arrived (the newest of its slot). */
   track: (message: T) => ToDeviceRetryEntry<T>;
   /**
-   * Call right before `feedToDevice`: false when a newer message of the slot exists (the entry
-   * is then finished and must not be handed over).
+   * Call right before `feedToDevice`: false when a newer message of the slot exists or the
+   * message is outdated (the entry is then finished and must not be handed over).
    */
   begin: (entry: ToDeviceRetryEntry<T>) => boolean;
   /** The page acknowledged it. */
@@ -67,7 +73,9 @@ type SlotState = { latest: number; live: Set<number> };
 export const createToDeviceRetry = <T>(
   slotOf: (message: T) => string | undefined,
   delays: number[] = TO_DEVICE_RETRY_DELAYS_MS,
-  max = TO_DEVICE_RETRY_MAX
+  max = TO_DEVICE_RETRY_MAX,
+  /** A message that must not reach the page any more (a key of a replaced membership). */
+  isOutdated: (message: T) => boolean = () => false
 ): ToDeviceRetry<T> => {
   let seq = 0;
   let waiting: ToDeviceRetryEntry<T>[] = [];
@@ -106,7 +114,7 @@ export const createToDeviceRetry = <T>(
       return entry;
     },
     begin: (entry) => {
-      if (!isStale(entry)) return true;
+      if (!isStale(entry) && !isOutdated(entry.message)) return true;
       finish(entry);
       return false;
     },
@@ -115,6 +123,10 @@ export const createToDeviceRetry = <T>(
       if (isStale(entry)) {
         finish(entry);
         return 'replaced';
+      }
+      if (isOutdated(entry.message)) {
+        finish(entry);
+        return 'outdated';
       }
       const attempts = entry.attempts + 1;
       if (attempts > delays.length) {
@@ -155,16 +167,22 @@ type RawToDevice = { type?: string; sender?: string; content?: unknown };
 
 type CallKeysContent = {
   room_id?: unknown;
-  member?: { claimed_device_id?: unknown };
+  member?: { claimed_device_id?: unknown; id?: unknown };
   keys?: { index?: unknown };
   session?: { application?: unknown; call_id?: unknown; scope?: unknown };
 };
 
 /**
  * The slot of an `io.element.call.encryption_keys` message: room, call session, sender, claimed
- * device and key index; other messages have none. `member.id` is left out on purpose: Element
- * Call sets a key for the LiveKit identity of the sender's membership, which a new `member.id`
- * of the same device (a rejoin) does not change, so the newest key per device and index must win.
+ * device, `member.id` and key index; other messages have none.
+ *
+ * `member.id` is part of it (R3). The bundled Element Call (matrix-js-sdk RTCEncryptionManager)
+ * orders keys per `user:device(memberId)`, with `memberId = member.id ?? "user:device"`, and keeps
+ * the latest arrival of each. Without the member in the slot, a late key of the old membership
+ * (fast rejoin, same index 0) counted as the newest and pushed the waiting key of the new
+ * membership out of the queue. Keys without `member.id` (legacy senders) get their own slot, in
+ * their own order, just like on the page. That an old membership's key never reaches the page
+ * after a rejoin is `createMembershipHistory`'s job.
  */
 export const callKeySlot = (raw: RawToDevice): string | undefined => {
   if (raw.type !== CALL_KEYS_EVENT_TYPE) return undefined;
@@ -173,6 +191,7 @@ export const callKeySlot = (raw: RawToDevice): string | undefined => {
   const index = content.keys?.index;
   if (typeof device !== 'string' || typeof index !== 'number') return undefined;
   const session = content.session ?? {};
+  const member = typeof content.member?.id === 'string' ? content.member.id : null;
   return JSON.stringify([
     content.room_id,
     session.application,
@@ -180,8 +199,68 @@ export const callKeySlot = (raw: RawToDevice): string | undefined => {
     session.scope,
     raw.sender ?? '',
     device,
+    member,
     index,
   ]);
+};
+
+/** One call membership as the client sees it (matrix-js-sdk `CallMembership`). */
+export type RtcMemberRef = { userId: string; deviceId: string; memberId: string };
+
+export type MembershipHistory = {
+  /** The memberships of the call now (on every change). */
+  update: (members: RtcMemberRef[]) => void;
+  /**
+   * A call key whose `member.id` belongs to a membership of its device that has been replaced or
+   * ended (R3). Keys without `member.id`, and keys of a membership not seen yet (the new one may
+   * arrive before its membership), are never outdated.
+   */
+  isOutdatedKey: (raw: RawToDevice) => boolean;
+  clear: () => void;
+};
+
+const deviceKey = (userId: string, deviceId: string) => JSON.stringify([userId, deviceId]);
+
+/**
+ * Remembers which membership each device of the call has now and which ones it had before. In
+ * Matrix 2.0 mode the bundled Element Call builds the LiveKit identity from `member.id`, and it
+ * adds every key to the device's *current* membership. A late key of the old membership would
+ * therefore replace the right key of the new one, and the device stays silent or black until
+ * its next key change. Only memberships seen to end are counted as old.
+ */
+export const createMembershipHistory = (maxRetired = 500): MembershipHistory => {
+  let current = new Map<string, string>();
+  const retired = new Set<string>();
+  const retiredKey = (device: string, memberId: string) => JSON.stringify([device, memberId]);
+  return {
+    update: (members) => {
+      const next = new Map<string, string>();
+      members.forEach((m) => {
+        if (m.userId && m.deviceId && m.memberId)
+          next.set(deviceKey(m.userId, m.deviceId), m.memberId);
+      });
+      current.forEach((memberId, device) => {
+        if (next.get(device) !== memberId) retired.add(retiredKey(device, memberId));
+      });
+      next.forEach((memberId, device) => retired.delete(retiredKey(device, memberId)));
+      // a long call must not collect ended memberships forever: forget the oldest ones
+      const excess = retired.size - maxRetired;
+      if (excess > 0) [...retired].slice(0, excess).forEach((k) => retired.delete(k));
+      current = next;
+    },
+    isOutdatedKey: (raw) => {
+      if (raw.type !== CALL_KEYS_EVENT_TYPE) return false;
+      const { member } = (raw.content ?? {}) as CallKeysContent;
+      const device = member?.claimed_device_id;
+      if (typeof member?.id !== 'string' || typeof device !== 'string' || !raw.sender) return false;
+      const key = deviceKey(raw.sender, device);
+      return current.get(key) !== member.id && retired.has(retiredKey(key, member.id));
+    },
+    clear: () => {
+      current = new Map();
+      retired.clear();
+    },
+  };
 };
 
 /**
@@ -189,5 +268,4 @@ export const callKeySlot = (raw: RawToDevice): string | undefined => {
  * it must not be queued either, where it would take the place of a valid key.
  */
 export const isCallKeyForOtherRoom = (raw: RawToDevice, roomId: string): boolean =>
-  raw.type === CALL_KEYS_EVENT_TYPE &&
-  ((raw.content ?? {}) as CallKeysContent).room_id !== roomId;
+  raw.type === CALL_KEYS_EVENT_TYPE && ((raw.content ?? {}) as CallKeysContent).room_id !== roomId;

@@ -8,6 +8,7 @@ import {
   Room,
   RoomStateEvent,
 } from 'matrix-js-sdk';
+import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/MatrixRTCSession';
 import {
   ClientWidgetApi,
   IRoomEvent,
@@ -57,7 +58,9 @@ import { createThemeSync, ThemeSync } from './callThemeSync';
 import { diag } from '../diagnostics';
 import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
 import {
+  CALL_KEYS_EVENT_TYPE,
   callKeySlot,
+  createMembershipHistory,
   createToDeviceRetry,
   isCallKeyForOtherRoom,
   ToDeviceRetry,
@@ -120,7 +123,15 @@ export class CallEmbed {
 
   /** To-device messages (call keys) the page did not acknowledge, handed over again (toDeviceRetry). */
   private readonly toDeviceRetry: ToDeviceRetry<{ raw: IRoomEvent; encrypted: boolean }> =
-    createToDeviceRetry((m) => callKeySlot(m.raw));
+    createToDeviceRetry(
+      (m) => callKeySlot(m.raw),
+      undefined,
+      undefined,
+      (m) => this.isOutdatedCallKey(m.raw)
+    );
+
+  /** Which membership each device of the call has, and had before (R3, toDeviceRetry.ts). */
+  private readonly membershipHistory = createMembershipHistory();
 
   private toDeviceRetryTimer?: number;
 
@@ -279,7 +290,16 @@ export class CallEmbed {
     this.disposables.push(() => {
       window.clearTimeout(this.toDeviceRetryTimer);
       this.toDeviceRetry.clear();
+      this.membershipHistory.clear();
     });
+    // Every membership change, so a membership that ended between two looks still counts as old.
+    const rtcSession = mx.matrixRTC.getRoomSession(room);
+    const onMemberships = () => this.refreshMemberships();
+    rtcSession.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
+    this.disposables.push(() =>
+      rtcSession.off(MatrixRTCSessionEvent.MembershipsChanged, onMemberships)
+    );
+    this.refreshMemberships();
 
     const controlState = initialControlState ?? new CallControlState(true, false, true);
     this.control = new CallControl(controlState, call, iframe);
@@ -612,6 +632,14 @@ export class CallEmbed {
       diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} is for another room, ignored`);
       return;
     }
+    // A late key of a membership the device has replaced (fast rejoin): the page would set it for
+    // the new membership and push out the right key (R3).
+    if (this.isOutdatedCallKey(raw)) {
+      diag(
+        `call to-device ${raw.type} from ${raw.sender ?? '?'} is for an old membership, ignored`
+      );
+      return;
+    }
     if (this.heldToDevice.hold({ raw, encrypted: ev.isEncrypted() })) {
       diag(`call to-device ${ev.getType()} held until the call page may receive it`);
       return;
@@ -637,7 +665,7 @@ export class CallEmbed {
     if (this.disposed) return;
     const { raw, encrypted } = entry.message;
     if (!this.toDeviceRetry.begin(entry)) {
-      diag(`call to-device ${raw.type} not handed over again: a newer key replaced it`);
+      diag(`call to-device ${raw.type} not handed over: a newer key or membership replaced it`);
       return;
     }
     try {
@@ -657,10 +685,38 @@ export class CallEmbed {
         );
         this.scheduleToDeviceRetry();
       } else {
-        const why = outcome === 'replaced' ? 'a newer key replaced it' : 'tried enough';
+        const why =
+          outcome === 'replaced'
+            ? 'a newer key replaced it'
+            : outcome === 'outdated'
+            ? 'its membership was replaced'
+            : 'tried enough';
         diag(`call to-device ${raw.type} not acknowledged, given up (${why}): ${String(e)}`);
       }
     }
+  }
+
+  private refreshMemberships(): void {
+    try {
+      const { memberships } = this.mx.matrixRTC.getRoomSession(this.room);
+      this.membershipHistory.update(
+        memberships.flatMap((m) => {
+          try {
+            return [{ userId: m.sender, deviceId: m.deviceId, memberId: m.memberId }];
+          } catch {
+            return []; // a membership kind without a member id
+          }
+        })
+      );
+    } catch (e) {
+      diag(`call: memberships not readable (${String(e)})`);
+    }
+  }
+
+  private isOutdatedCallKey(raw: IRoomEvent): boolean {
+    if (raw.type !== CALL_KEYS_EVENT_TYPE) return false;
+    this.refreshMemberships();
+    return this.membershipHistory.isOutdatedKey(raw);
   }
 
   private scheduleToDeviceRetry(): void {
@@ -683,10 +739,7 @@ export class CallEmbed {
     diag(`call to-device: handing ${entries.length} unacknowledged message(s) over again`);
     // in order: an older key of a slot must not overtake a newer one
     entries
-      .reduce(
-        (previous, entry) => previous.then(() => this.handToPage(entry)),
-        Promise.resolve()
-      )
+      .reduce((previous, entry) => previous.then(() => this.handToPage(entry)), Promise.resolve())
       .finally(() => this.scheduleToDeviceRetry());
   }
 
