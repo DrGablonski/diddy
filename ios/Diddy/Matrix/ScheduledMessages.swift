@@ -36,7 +36,12 @@ final class ScheduledMessageStore: ObservableObject {
     private var timer: Timer?
     private var lastServerSync: Date?
     private var syncing = false
-    private var sendingIds: Set<String> = []
+    /// Local messages taken for sending (due, or "Send Now") until the server took them or the try
+    /// failed: Cancel and Edit wait meanwhile (SendLaterLogic.canChange).
+    @Published private(set) var sendingIds: Set<String> = []
+
+    /// Cancel and Edit are possible for this message now (not while it is being sent).
+    func canChange(_ item: Scheduled) -> Bool { SendLaterLogic.canChange(item, sending: sendingIds) }
 
     private init(account: MatrixAccount) {
         self.account = account
@@ -163,6 +168,11 @@ final class ScheduledMessageStore: ObservableObject {
         var errorDescription: String? { "The server already sent or cancelled this message." }
     }
 
+    /// Thrown by Cancel and Edit while the message is being handed to the server.
+    struct BeingSent: LocalizedError {
+        var errorDescription: String? { "This message is being sent right now." }
+    }
+
     func sendNow(_ item: Scheduled) async throws {
         if item.route == .server, let delayId = item.delayId {
             try await serverAction(delayId, action: "send") { self.remove([item.id]) }
@@ -177,6 +187,8 @@ final class ScheduledMessageStore: ObservableObject {
         if item.route == .server, let delayId = item.delayId {
             try await serverAction(delayId, action: "cancel") { self.remove([item.id]) }
         } else {
+            // On its way already: removing it would only hide a message that still goes out.
+            guard canChange(item) else { throw BeingSent() }
             remove([item.id])
         }
     }
@@ -237,7 +249,12 @@ final class ScheduledMessageStore: ObservableObject {
         sendingIds.formUnion(ids)
         items = SendLaterLogic.markSending(items, ids: ids, now: Date())
         save()
-        for item in batch {
+        for planned in batch {
+            // Cancelled or edited meanwhile (before it was locked): nothing goes out.
+            guard let item = SendLaterLogic.handOver(planned, in: items) else {
+                sendingIds.remove(planned.id)
+                continue
+            }
             let attempt = await sendLocal(item)
             items = SendLaterLogic.afterAttempt(items, id: item.id, attempt: attempt, now: Date())
             save()

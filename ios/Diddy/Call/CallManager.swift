@@ -64,7 +64,7 @@ final class CallManager: ObservableObject {
             // The call takes the audio session over and keeps the app running itself.
             if current != nil { BackgroundKeepAlive.shared.stop(deactivate: false) }
             // Anything that shows secrets hides them while the screen goes out (ScreenShareNotice).
-            shareObserver = current?.$screenSharing.removeDuplicates().sink { [weak self] sharing in
+            shareObserver = current?.$screenMayBeSent.removeDuplicates().sink { [weak self] sharing in
                 self?.refreshCallFlags(currentSharing: sharing)
             }
             refreshCallFlags()
@@ -89,7 +89,7 @@ final class CallManager: ObservableObject {
     private func refreshCallFlags(currentSharing: Bool? = nil) {
         let inCall = current != nil || !closingCalls.isEmpty
         if Sounds.shared.inCall != inCall { Sounds.shared.inCall = inCall }
-        let sharing = (currentSharing ?? current?.screenSharing ?? false) || closingCalls.values.contains(true)
+        let sharing = (currentSharing ?? current?.screenMayBeSent ?? false) || closingCalls.values.contains(true)
         if sharingScreen != sharing { sharingScreen = sharing }
     }
     @Published private(set) var incoming: IncomingCall?
@@ -137,29 +137,36 @@ final class CallManager: ObservableObject {
         // one is newer and this join does not start (no session left running unseen).
         await endCurrent()?.value
         guard requests.isLatest(request), current == nil else { return }
+        // Ending the last call can outlast the computer's wait: its media must not start then.
+        if let companion, !companion.mayStartMedia {
+            DiagLog.shared.write("companion: join dropped, the computer stopped waiting or called it off")
+            error = "Your computer stopped waiting. Ask again from the computer."
+            return
+        }
         guard let room = account.room(roomId) else {
             error = L("ios.errorsExtra.joinTheChannelFirst")
             return
         }
         let session = CallSession(account: account, room: room, roomName: roomName)
         session.companion = companion
+        // Each leaves only this session: a newer join that started meanwhile is not dropped (leave(only:)).
         session.onDropped = { [weak self, weak session] in
             guard let self, let session, self.current === session else { return }
             DiagLog.shared.write("call: connection to the voice server lost")
             self.error = L("ios.errorsExtra.theConnectionToTheVoiceServerWasLost")
             Sounds.shared.play(.connectionLost)
-            Task { await self.leave(silently: true) }
+            Task { await self.leave(silently: true, only: session) }
         }
         session.onCompanionComputerGone = { [weak self, weak session] in
             guard let self, let session, self.current === session else { return }
             self.error = L("ios.errorsExtra.yourComputerIsNoLongerInTheCallSoThisIphoneLeftToo")
-            Task { await self.leave() }
+            Task { await self.leave(only: session) }
         }
         session.onDeclined = { [weak self, weak session] userId in
             guard let self, let session, self.current === session else { return }
             self.error = "\(account.name(of: userId)) declined the call."
             Sounds.shared.play(.callDeclined)
-            Task { await self.leave(silently: true) }
+            Task { await self.leave(silently: true, only: session) }
         }
         current = session
         if present { showCallScreen = true }
@@ -173,7 +180,14 @@ final class CallManager: ObservableObject {
             }
             DiagLog.shared.write("call: connected")
             Sounds.shared.play(.callJoined)
-            if session.companion != nil {
+            if let companion = session.companion {
+                // the deadline may have passed while connecting: the computer no longer waits
+                guard companion.mayStartMedia else {
+                    DiagLog.shared.write("companion: connected after the computer stopped waiting, leaving")
+                    self.error = "Your computer stopped waiting. Ask again from the computer."
+                    await leave(silently: true, only: session)
+                    return
+                }
                 // the computer is in the call already: nobody needs to be rung
                 await session.startCompanion()
             } else {
@@ -191,7 +205,10 @@ final class CallManager: ObservableObject {
         }
     }
 
-    func leave(silently: Bool = false) async {
+    /// - Parameter expected: leave only while this session is the running call (callbacks of a
+    ///   call that may have been replaced meanwhile); checked right before a newer join is dropped.
+    func leave(silently: Bool = false, only expected: CallSession? = nil) async {
+        if let expected, current !== expected { return }
         // Also stops a join that still waits for the last call to end.
         _ = requests.next()
         guard current != nil, let ending = endCurrent() else { return }
@@ -206,7 +223,7 @@ final class CallManager: ObservableObject {
     private func endCurrent() -> Task<Void, Never>? {
         guard let session = current else { return teardown }
         let id = ObjectIdentifier(session)
-        closingCalls[id] = session.screenSharing
+        closingCalls[id] = session.screenMayBeSent
         current = nil
         showCallScreen = false
         DiagLog.shared.write("call: leaving")
@@ -216,6 +233,9 @@ final class CallManager: ObservableObject {
         let task = Task { [weak self] in
             await session.stopMedia()
             self?.closingCalls[id] = nil
+            // Nothing goes out any more and the call let go of the audio session: in the background,
+            // keep running for notifications now, not only after the homeserver answered below.
+            BackgroundKeepAlive.shared.refresh()
             await session.disconnect()
             DiagLog.shared.write("call: left")
             // The call released the audio session; in the background, keep running for notifications.
@@ -317,7 +337,18 @@ final class CallSession: NSObject, ObservableObject {
     @Published private(set) var cameras: [CameraChoice] = []
     /// The camera picked in the menu (`AVCaptureDevice.uniqueID`), kept for later calls.
     @Published private(set) var cameraId: String? = UserDefaults.standard.string(forKey: CallSession.cameraKey)
-    @Published private(set) var screenSharing = false
+    @Published private(set) var screenSharing = false {
+        didSet { updateScreenShield() }
+    }
+    /// The screen may go out right now: sharing, a share that is starting (LiveKit captures before
+    /// its publish returns) or stopping. Secrets stay hidden while it is set (ScreenShield).
+    @Published private(set) var screenMayBeSent = false
+    private var screenShareStarting = false {
+        didSet { updateScreenShield() }
+    }
+    private var screenShareStopping = false {
+        didSet { updateScreenShield() }
+    }
     /// The broadcast sheet is open and Diddy waits for "Diddy" to be picked there.
     @Published private(set) var awaitingBroadcast = false
 
@@ -328,10 +359,21 @@ final class CallSession: NSObject, ObservableObject {
         /// The computer's device id.
         let deviceId: String
         var media: CompanionProtocol.Media
+        /// When the computer stops waiting for the answer (seconds since 1970).
+        var deadline: Double = .infinity
+
+        /// The computer still waits and has not called it off (CompanionProtocol.mayStartMedia).
+        @MainActor var mayStartMedia: Bool {
+            CompanionProtocol.mayStartMedia(deadline: deadline, cancelled: CompanionService.shared.isCancelled(requestId),
+                                            now: Date().timeIntervalSince1970)
+        }
     }
     var companion: Companion?
-    /// Checks that the computer is still in the call and tells it regularly that this phone is.
+    /// Checks that the computer is still in the call.
     private var companionWatch: Task<Void, Never>?
+    /// Tells the computer regularly that this phone is there; apart from the check above, so a
+    /// homeserver that hangs does not hold up leaving when the computer is gone.
+    private var companionHeartbeat: Task<Void, Never>?
     /// When to leave because the computer is not in the call (CompanionProtocol.ComputerWatch).
     private var computerWatch: CompanionProtocol.ComputerWatch?
     /// The computer was found in LiveKit under its legacy identity: LiveKit decides from then on.
@@ -391,6 +433,12 @@ final class CallSession: NSObject, ObservableObject {
     /// Key messages that failed in a row; the next try waits longer (CallKeyLogic.resendDelayMs).
     private var keySendFailures = 0
     private var keyResend: Task<Void, Never>?
+    /// Devices a key did not reach, with the key and slot meant for them (CallKeyLogic.swift).
+    private var keyResendQueue = KeyResendQueue()
+    /// A new key that has been sent and is used shortly (rolloutKey).
+    private var rollingKey: Data?
+    /// Looks again when a key has been missing long enough (MissingKeyWatch.pendingChecks).
+    private var missingKeyChecks: [String: Task<Void, Never>] = [:]
     /// Set once teardown starts: late LiveKit callbacks must not touch the dying room or republish tracks.
     private var closed = false
     private var ownKey = Data()
@@ -408,7 +456,9 @@ final class CallSession: NSObject, ObservableObject {
     private var toDeviceHandle: TaskHandle?
     /// The whole-screen share from the broadcast extension (BroadcastReceiver.swift).
     private var broadcastReceiver: BroadcastReceiver?
-    private var broadcastPublication: LiveKit.LocalTrackPublication?
+    private var broadcastPublication: LiveKit.LocalTrackPublication? {
+        didSet { updateScreenShield() }
+    }
     private var broadcastTimeout: Task<Void, Never>?
     /// Settings > Calls > Screen Sharing when the share started.
     private var broadcastConfig = BroadcastWire.Config.standard
@@ -421,6 +471,9 @@ final class CallSession: NSObject, ObservableObject {
     /// The sound of other apps goes out: it travels in the microphone track (LiveKit's mixer), so
     /// the track stays on and "muted" turns only the microphone's own channel down.
     private var sharingAppSound = false
+    /// Switching the microphone and starting or stopping the shared app sound, one at a time: each
+    /// awaits LiveKit, and an older step that returns late must not undo a newer one.
+    private let audioSwitches = SerialTaskQueue()
     private var agentVoiceHandle: TaskHandle?
     private var reactionHandle: TaskHandle?
     private lazy var agentVoice: RemoteAgentVoiceWatcher = RemoteAgentVoiceWatcher(hooks: .init(
@@ -441,6 +494,10 @@ final class CallSession: NSObject, ObservableObject {
         displayName: { [weak self] userId in self?.account.name(of: userId) ?? userId }
     )
     private var membershipRefresh: Task<Void, Never>?
+    /// The fresh membership of the key recovery (recoverMissingKeys).
+    private var membershipRecovery: Task<Void, Never>?
+    /// Whether a membership write went out, so hanging up takes it back exactly once.
+    private var membershipRetraction = MembershipRetraction()
     private var membershipCreatedTs: UInt64?
     private var transport: (serviceUrl: String, alias: String)?
     private var mutedBeforeDeafen = false
@@ -495,6 +552,16 @@ final class CallSession: NSObject, ObservableObject {
     private var ownIdentity: String { "\(ownUserId):\(ownDeviceId)" }
     private var stateKey: String { "_\(ownUserId)_\(ownDeviceId)_m.call" }
     private var ownDevice: CallDevice { CallDevice(userId: ownUserId, deviceId: ownDeviceId) }
+    /// All membership writes of this device in this room, also those of earlier and later calls.
+    private var membershipWrites: SerialTaskQueue {
+        MembershipWrites.queue(accountId: accountId, roomId: roomId, stateKey: stateKey)
+    }
+
+    private func updateScreenShield() {
+        let raised = ScreenShield.raised(sharing: screenSharing, starting: screenShareStarting,
+                                         stopping: screenShareStopping, broadcast: broadcastPublication != nil)
+        if screenMayBeSent != raised { screenMayBeSent = raised }
+    }
 
     // MARK: Connect / disconnect
 
@@ -567,7 +634,9 @@ final class CallSession: NSObject, ObservableObject {
         // Membership, keys and microphone go out together, so the others hear you sooner.
         let microphone = Task {
             // As the computer's camera only: no microphone (and no error about it).
-            if let companion = self.companion, !companion.media.microphone {
+            // Too late for the computer (it stopped waiting or called it off): nothing starts, the
+            // join leaves once connected.
+            if let companion = self.companion, !companion.media.microphone || !companion.mayStartMedia {
                 self.microphoneOn = false
                 return
             }
@@ -633,8 +702,8 @@ final class CallSession: NSObject, ObservableObject {
     func disconnect() async {
         await stopMedia()
         if companion != nil { await sendCompanionState(joined: false) }
-        // An empty content ends our membership for everyone else.
-        if membershipCreatedTs != nil { await retractMembership() }
+        // An empty content ends our membership for everyone else, after every write still running.
+        await retractMembership()
     }
 
     /// Stops all capture and leaves LiveKit; every caller waits for the same teardown.
@@ -652,6 +721,8 @@ final class CallSession: NSObject, ObservableObject {
         observers.removeAll()
         companionWatch?.cancel()
         companionWatch = nil
+        companionHeartbeat?.cancel()
+        companionHeartbeat = nil
         guard !closed else { return }
         agentVoice.leave()
         closed = true
@@ -670,6 +741,10 @@ final class CallSession: NSObject, ObservableObject {
         screenSharing = false
         state = "Disconnected"
         membershipRefresh?.cancel()
+        membershipRecovery?.cancel()
+        keyResend?.cancel()
+        for check in missingKeyChecks.values { check.cancel() }
+        missingKeyChecks = [:]
         toDeviceHandle?.cancel()
         toDeviceHandle = nil
         roomInfoHandle?.cancel()
@@ -710,10 +785,15 @@ final class CallSession: NSObject, ObservableObject {
         // Deactivating it here raced with the running engine.
     }
 
-    /// Sends the empty membership; also for a membership whose write ended after hanging up.
+    /// Sends the empty membership, once, behind every write that is still running (also one that
+    /// ended after hanging up), and only if a write went out at all.
     private func retractMembership() async {
-        membershipCreatedTs = nil
-        _ = try? await matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: stateKey, content: "{}", requestConfigOverride: nil)
+        await membershipWrites.run { [self] () -> Void in
+            guard self.membershipRetraction.takeRetraction() else { return }
+            self.membershipCreatedTs = nil
+            _ = try? await self.matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: self.stateKey,
+                                                             content: "{}", requestConfigOverride: nil)
+        }
     }
 
     // MARK: Controls
@@ -742,14 +822,38 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The microphone on or off for the others. While the sound of other apps is shared, only the
     /// microphone's channel in the mixer: the track has to keep carrying that sound.
+    /// One switch at a time with the app sound's start and stop (audioSwitches); sets
+    /// `microphoneOn` itself, so the next step in line sees what is wanted now.
     private func switchMicrophone(_ enable: Bool) async throws {
+        let result: Result<Void, Error> = await audioSwitches.run { [self] () -> Result<Void, Error> in
+            do {
+                try await self.switchMicrophoneNow(enable)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        try result.get()
+    }
+
+    private func switchMicrophoneNow(_ enable: Bool) async throws {
+        guard !closed else { throw CancellationError() }
         if sharingAppSound {
-            LiveKit.AudioManager.shared.mixer.micVolume = enable ? 1 : 0
+            microphoneOn = enable
+            applyMicChannel()
             return
         }
         _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: enable)
+        microphoneOn = enable
         // A share's app sound that could not switch the track off left the channel silent.
         if enable, !closed { LiveKit.AudioManager.shared.mixer.micVolume = 1 }
+    }
+
+    /// The microphone's channel for what is wanted now (MicChannel); never while hanging up.
+    private func applyMicChannel() {
+        guard let volume = MicChannel.volume(closed: closed, microphoneOn: microphoneOn, trackRunsForAppSound: sharingAppSound)
+        else { return }
+        LiveKit.AudioManager.shared.mixer.micVolume = volume
     }
 
     /// Discord semantics: deafen silences everyone and mutes the microphone; undeafen restores
@@ -900,8 +1004,19 @@ final class CallSession: NSObject, ObservableObject {
     /// extension (`startWholeScreenShare`). Without the extension, iOS 27 builds made with the
     /// iOS 27 SDK use ScreenCaptureKit here (system picker, other apps too).
     func toggleScreenShare() async {
+        guard !closed else { return }
+        let enable = !screenSharing
+        // LiveKit starts the capture inside setScreenShare, before the publish returns: secrets are
+        // hidden first, and stay hidden until the share stopped for sure or did not start.
+        if enable { screenShareStarting = true } else { screenShareStopping = true }
+        defer {
+            screenShareStarting = false
+            screenShareStopping = false
+        }
         do {
-            _ = try await liveKitRoom.localParticipant.setScreenShare(enabled: !screenSharing)
+            _ = try await liveKitRoom.localParticipant.setScreenShare(enabled: enable)
+            // Hung up meanwhile: the teardown owns the share (and keeps secrets hidden until it is gone).
+            guard !closed else { return }
             let sharing = liveKitRoom.localParticipant.isScreenShareEnabled()
             if sharing != screenSharing {
                 Sounds.shared.play(sharing ? .screenShareStarted : .screenShareStopped)
@@ -1026,7 +1141,28 @@ final class CallSession: NSObject, ObservableObject {
         for identity in seen.arrived {
             DiagLog.shared.write("call: media key from \(identity) arrived late")
         }
+        scheduleMissingKeyChecks(now: now)
         recoverMissingKeys(newlyMissing: seen.missing, waiting: seen.waiting, now: now)
+    }
+
+    /// Looks again once a key has been missing for the watch's delay, also in a quiet call where
+    /// nothing else would (the next membership poll is up to 30 s away). One look per identity;
+    /// cancelled on hang-up.
+    private func scheduleMissingKeyChecks(now: TimeInterval) {
+        let pending = missingKeys.pendingChecks(now: now)
+        for (identity, check) in missingKeyChecks where pending[identity] == nil {
+            check.cancel()
+            missingKeyChecks[identity] = nil
+        }
+        for (identity, due) in pending where missingKeyChecks[identity] == nil {
+            let wait = max(0, due - now) + 0.2
+            missingKeyChecks[identity] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                guard !Task.isCancelled, let self, !self.closed else { return }
+                self.missingKeyChecks[identity] = nil
+                self.noteMissingKeys()
+            }
+        }
     }
 
     /// Element Call cannot be asked for a key (KeyRecovery): our key goes to the device once more,
@@ -1036,21 +1172,21 @@ final class CallSession: NSObject, ObservableObject {
         if !devices.isEmpty {
             Task { [weak self] in
                 guard let self, !self.closed else { return }
+                // Devices it does not reach are kept with this key and sent it again (KeyResendQueue).
                 _ = await self.sendKey(self.ownKey, index: self.ownKeyIndex, to: devices)
             }
         }
         guard keyRecovery.shouldAnnounce(waiting: waiting.count, now: now) else { return }
         DiagLog.shared.write("call: asking for media keys again (fresh membership \(keyRecovery.announces)/\(keyRecovery.maxAnnounces)), missing: \(waiting.joined(separator: ", "))")
-        Task { [weak self] in
+        // Cancelled on hang-up; the write itself waits in line with every other membership write
+        // (MembershipWrites) and is skipped once the call is closed.
+        membershipRecovery = Task { [weak self] in
             guard let self, !self.closed, self.connected else { return }
-            // Without created_ts the membership counts from now: Element Call and Diddy treat it
-            // as a rejoin and send us their current key (or a new one).
-            let previous = self.membershipCreatedTs
-            self.membershipCreatedTs = nil
             do {
-                try await self.sendMembership()
+                // Without created_ts the membership counts from now: Element Call and Diddy treat it
+                // as a rejoin and send us their current key (or a new one).
+                try await self.sendMembership(fresh: true)
             } catch {
-                if self.membershipCreatedTs == nil { self.membershipCreatedTs = previous }
                 DiagLog.shared.write("call: fresh membership failed: \(error.friendlyMessage)")
             }
         }
@@ -1149,6 +1285,8 @@ final class CallSession: NSObject, ObservableObject {
         Sounds.shared.play(.screenShareStarted)
         DiagLog.shared.write("call: sharing the whole screen through the broadcast extension (\(config.maxPixels == 0 ? "full size" : "\(config.maxPixels) px"), \(config.fps) fps, sound \(config.audio ? "on" : "off"))")
         if config.audio { await startAppSound() }
+        // Ended, hung up or replaced while the app sound started: the stats belong to that share.
+        guard broadcastStillWanted(receiver), broadcastPublication === publication else { return }
         startBroadcastStats(receiver)
         refreshMembers()
     }
@@ -1182,33 +1320,37 @@ final class CallSession: NSObject, ObservableObject {
     /// sound through `mixer.capture(appAudio:)` too. So receivers hear it as this phone's voice:
     /// no stream volume, no muting by Watch cards, it lights the speaking ring, voice bitrate.
     private func startAppSound() async {
-        guard let receiver = broadcastReceiver, broadcastPublication != nil, !sharingAppSound, !closed else { return }
-        if microphoneOn {
-            LiveKit.AudioManager.shared.mixer.micVolume = 1
-        } else {
+        await audioSwitches.run { [self] in await self.startAppSoundNow() }
+    }
+
+    /// The app sound is wanted for this receiver right now: its share runs and the setting is on.
+    private func appSoundWanted(_ receiver: BroadcastReceiver) -> Bool {
+        broadcastStillWanted(receiver) && broadcastPublication != nil && broadcastConfig.audio
+    }
+
+    private func startAppSoundNow() async {
+        guard let receiver = broadcastReceiver, appSoundWanted(receiver), !sharingAppSound, !closed else { return }
+        if !microphoneOn {
+            // Muted: the channel goes silent before the track opens for the app sound.
             LiveKit.AudioManager.shared.mixer.micVolume = 0
             do {
                 _ = try await liveKitRoom.localParticipant.setMicrophone(enabled: true)
             } catch {
                 // The track stayed off, so the channel may come up again (not while hanging up).
-                if !closed { LiveKit.AudioManager.shared.mixer.micVolume = 1 }
+                applyMicChannel()
                 lastError = "The sound of other apps needs microphone access for Diddy."
                 return
             }
-            // The share ended or the call was hung up meanwhile: the track opened for the app sound
-            // goes off again (stopAppSound saw nothing to stop).
-            guard broadcastStillWanted(receiver), broadcastPublication != nil else {
-                if microphoneOn {
-                    if !closed { LiveKit.AudioManager.shared.mixer.micVolume = 1 }
-                } else {
-                    await closeMicrophoneTrackAfterAppSound()
-                }
+            // The share ended, the setting went off or the call was hung up meanwhile: the track
+            // opened for the app sound goes off again.
+            guard appSoundWanted(receiver), !closed else {
+                if !microphoneOn { await closeMicrophoneTrackAfterAppSound() } else { applyMicChannel() }
                 return
             }
-            // Another start got there first; the track is on for it.
-            guard !sharingAppSound else { return }
         }
         sharingAppSound = true
+        // What is wanted now, read after the await: muted stays silent, on stays up.
+        applyMicChannel()
         // RNNoise would cut music down to something like a voice
         NoiseSuppression.setPausedForAppSound(true)
         LiveKit.AudioManager.shared.mixer.appVolume = 1
@@ -1217,21 +1359,36 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The sound of other apps stops going out. Muted, the microphone track goes off before its
     /// channel comes back up; if it does not go off, the channel stays silent (AppSoundEnd).
+    /// While hanging up nothing is awaited (the teardown must not wait for a start still running).
     private func stopAppSound(receiver: BroadcastReceiver? = nil) async {
-        guard sharingAppSound else { return }
-        (receiver ?? broadcastReceiver)?.setAudioSink(nil)
+        let target = receiver ?? broadcastReceiver
+        if closed {
+            stopAppSoundNow(receiver: target)
+            return
+        }
+        await audioSwitches.run { [self] () -> Void in
+            guard self.stopAppSoundNow(receiver: target) else { return }
+            switch AppSoundEnd.plan(closed: self.closed, microphoneOn: self.microphoneOn) {
+            case .silence:
+                // Hanging up: beginClosing silenced the channel and releaseMedia brings it back once
+                // LiveKit is left; touching it here could undo that for the next call.
+                break
+            case .raiseChannel:
+                self.applyMicChannel()
+            case .trackOffThenRaise:
+                await self.closeMicrophoneTrackAfterAppSound()
+            }
+        }
+    }
+
+    /// The part of stopping that awaits nothing; false when no app sound was shared.
+    @discardableResult
+    private func stopAppSoundNow(receiver: BroadcastReceiver?) -> Bool {
+        guard sharingAppSound else { return false }
+        receiver?.setAudioSink(nil)
         sharingAppSound = false
         NoiseSuppression.setPausedForAppSound(false)
-        switch AppSoundEnd.plan(closed: closed, microphoneOn: microphoneOn) {
-        case .silence:
-            // Hanging up: beginClosing silenced the channel and releaseMedia brings it back once
-            // LiveKit is left; touching it here could undo that for the next call.
-            break
-        case .raiseChannel:
-            LiveKit.AudioManager.shared.mixer.micVolume = 1
-        case .trackOffThenRaise:
-            await closeMicrophoneTrackAfterAppSound()
-        }
+        return true
     }
 
     /// Muted, the microphone track ran only for the app sound: off with it, then the channel up.
@@ -1280,6 +1437,12 @@ final class CallSession: NSObject, ObservableObject {
         guard let companion else { return }
         DiagLog.shared.write("companion: joined for device \(companion.deviceId)")
         _ = try? await liveKitRoom.localParticipant.set(attributes: [CompanionProtocol.attribute: companion.deviceId])
+        // Right before camera and screen: the computer may have stopped waiting or called it off.
+        guard !closed, companion.mayStartMedia else {
+            DiagLog.shared.write("companion: the computer stopped waiting, nothing started")
+            onCompanionComputerGone?()
+            return
+        }
         if companion.media.camera, !cameraOn { await toggleCamera() }
         if companion.media.screen, !screenSharing {
             if Self.sharesWholeScreen || !BroadcastPicker.isAvailable {
@@ -1289,7 +1452,10 @@ final class CallSession: NSObject, ObservableObject {
             }
         }
         applyPlaybackVolumes()
-        await sendCompanionState(joined: true)
+        guard !closed else { return }
+        // Watching the computer starts before anything is sent to the homeserver (which may hang);
+        // the first "joined" goes out with the heartbeat at once.
+        watchCompanion()
         $microphoneOn.combineLatest($cameraOn, $screenSharing)
             .dropFirst()
             .removeDuplicates { $0 == $1 }
@@ -1310,7 +1476,6 @@ final class CallSession: NSObject, ObservableObject {
                 }
             }
             .store(in: &observers)
-        watchCompanion()
     }
 
     /// Every 5 s: is the computer still in the call? Its LiveKit participant ("@you:server:DEVICE")
@@ -1320,16 +1485,25 @@ final class CallSession: NSObject, ObservableObject {
     /// (`companionParticipantLeft`). Every 20 s the computer hears that this phone is still there.
     private func watchCompanion() {
         companionWatch?.cancel()
+        companionHeartbeat?.cancel()
         computerWatch = CompanionProtocol.ComputerWatch(startedAt: Date().timeIntervalSince1970)
         computerSeenInLiveKit = false
         companionWatch = Task { [weak self] in
-            var seconds: UInt64 = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self, !Task.isCancelled, !self.closed, self.companion != nil else { return }
-                seconds += 5
-                if seconds % CompanionProtocol.heartbeatSeconds == 0 { await self.sendCompanionState(joined: true) }
                 if await self.checkCompanionComputer() { return }
+            }
+        }
+        // Its own task: a send that hangs on the homeserver must not hold up the look above.
+        companionHeartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                if let session = self, !session.closed, session.companion != nil {
+                    await session.sendCompanionState(joined: true)
+                } else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: CompanionProtocol.heartbeatSeconds * 1_000_000_000)
             }
         }
     }
@@ -1359,6 +1533,7 @@ final class CallSession: NSObject, ObservableObject {
         DiagLog.shared.write(watch.seen ? "companion: the computer left the call, leaving too"
                                         : "companion: the computer never showed up in the call, leaving")
         companionWatch?.cancel()
+        companionHeartbeat?.cancel()
         onCompanionComputerGone?()
         return true
     }
@@ -1550,10 +1725,29 @@ final class CallSession: NSObject, ObservableObject {
         return try JSONDecoder().decode(SFUConfig.self, from: data)
     }
 
-    private func sendMembership() async throws {
+    /// Writes our membership, in line with every other membership write of this device in this
+    /// room (MembershipWrites): an older write can never land after a newer one or after the
+    /// empty membership of hanging up. Nothing is written once the call is closed.
+    /// - Parameter fresh: without `created_ts` (key recovery): the others treat it as a rejoin.
+    private func sendMembership(fresh: Bool = false) async throws {
+        let result: Result<Void, Error> = await membershipWrites.run { [self] () -> Result<Void, Error> in
+            do {
+                try await self.writeMembership(fresh: fresh)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        try result.get()
+    }
+
+    private func writeMembership(fresh: Bool) async throws {
         guard let transport else { return }
+        // Hung up already: write nothing (a refresh or recovery that was due, a connect that missed it).
+        try ensureOpen()
         let now = UInt64(Date().timeIntervalSince1970 * 1000)
-        let created = membershipCreatedTs ?? now
+        let previous = fresh ? nil : membershipCreatedTs
+        let created = previous ?? now
         var content: [String: Any] = [
             "application": "m.call",
             "call_id": "",
@@ -1568,25 +1762,15 @@ final class CallSession: NSObject, ObservableObject {
                 "livekit_alias": transport.alias,
             ]],
         ]
-        if membershipCreatedTs != nil { content["created_ts"] = created }
+        if previous != nil { content["created_ts"] = created }
         let json = String(data: try JSONSerialization.data(withJSONObject: content), encoding: .utf8) ?? "{}"
-        // Hung up already: write nothing (a refresh that was due, or a connect that missed it).
-        try ensureOpen()
-        let eventId: String?
-        do {
-            eventId = try await matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: stateKey, content: json, requestConfigOverride: nil)
-        } catch {
-            // Hung up during the write: it may have arrived anyway, and nobody else takes it back.
-            if closed { await retractMembership() }
-            throw error
-        }
+        // From here on the write may arrive, even if it fails: hanging up takes it back, after it.
+        membershipRetraction.willWrite()
+        let eventId = try await matrixRoom.sendStateEventRaw(eventType: Self.memberEventType, stateKey: stateKey, content: json, requestConfigOverride: nil)
         membershipEventId = eventId
         membershipCreatedTs = created
-        // Hung up during the write: disconnect() did not know about it yet (a 4 h membership).
-        if closed {
-            await retractMembership()
-            throw CancellationError()
-        }
+        // Hung up during the write: the empty membership of disconnect() comes after it in line.
+        try ensureOpen()
     }
 
     // MARK: Ringing others
@@ -1744,6 +1928,9 @@ final class CallSession: NSObject, ObservableObject {
         var devices = CallKeyLogic.members(events.map {
             CallMemberEvent(sender: $0.sender, stateKey: $0.stateKey, contentJson: $0.contentJson, timestamp: $0.timestamp)
         }, now: now)
+        devices[ownDevice] = nil
+        // Keys of a membership a device has left (or left and joined again) no longer count.
+        receivedKeys.observe(members: devices)
         // Members of the newer kind (hashed LiveKit identity) are known from their key only.
         let liveKit = remoteIdentities
         for device in receivedKeys.hashedDevices(liveKit: liveKit) where devices[device] == nil {
@@ -1766,8 +1953,10 @@ final class CallSession: NSObject, ObservableObject {
         for install in installs {
             keyProvider.setKey(keyData: install.key, participantId: install.identity, index: install.index)
         }
+        // Exactly the identities with a key of their current membership: an old key of a device
+        // that joined again must not hide that its new one is missing.
         let from = receivedKeys.keysFrom
-        if !from.isSubset(of: keysFrom) { keysFrom.formUnion(from) }
+        if from != keysFrom { keysFrom = from }
     }
 
     /// Element Call's key rollout (matrix-js-sdk RTCEncryptionManager): when a device that had our
@@ -1795,9 +1984,8 @@ final class CallSession: NSObject, ObservableObject {
         guard CallKeyLogic.needsNewKey(sharedWith: keySharedWith, members: members) else {
             let waiting = CallKeyLogic.waitingForKey(sharedWith: keySharedWith, members: members)
             guard !waiting.isEmpty else { return }
-            if await sendKey(ownKey, index: ownKeyIndex, to: waiting) {
-                for device in waiting { keySharedWith[device] = members[device] }
-            }
+            let sent = await sendKey(ownKey, index: ownKeyIndex, to: waiting)
+            for device in sent.served { keySharedWith[device] = members[device] }
             return
         }
         let key: Data
@@ -1809,9 +1997,13 @@ final class CallSession: NSObject, ObservableObject {
         }
         let index = CallKeyLogic.nextKeyIndex(after: ownKeyIndex, senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
         DiagLog.shared.write("call: a device left the call, new media key (index \(index)) for \(members.count) device(s)")
-        // Not sent: the old key stays and the next membership update tries again.
-        guard await sendKey(key, index: index, to: Array(members.keys)), !closed else { return }
-        keySharedWith = members
+        rollingKey = key
+        defer { if rollingKey == key { rollingKey = nil } }
+        let sent = await sendKey(key, index: index, to: Array(members.keys))
+        // Reached nobody: the old key stays and the next membership update tries again.
+        guard !closed, sent.failed.isEmpty || !sent.served.isEmpty else { return }
+        // Who it did not reach gets this key again soon (KeyResendQueue), not marked as served.
+        keySharedWith = members.filter { sent.served.contains($0.key) }
         let delay = CallKeyLogic.useDelayMs(senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
         if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
         guard !closed else { return }
@@ -1822,10 +2014,12 @@ final class CallSession: NSObject, ObservableObject {
         if Self.senderFollowsKeyIndex { keyProvider.setCurrentKeyIndex(index) }
     }
 
-    /// Our media key to `devices` (Element Call's `io.element.call.encryption_keys`).
-    private func sendKey(_ key: Data, index: Int32, to devices: [CallDevice]) async -> Bool {
-        let recipients = CallKeyLogic.recipients(devices, excluding: ownDevice)
-        guard !recipients.isEmpty else { return true }
+    /// Our media key to `devices` (Element Call's `io.element.call.encryption_keys`). Returns who
+    /// got it and who did not; the latter are kept with this key and slot and sent it again soon.
+    private func sendKey(_ key: Data, index: Int32, to devices: [CallDevice]) async -> (served: Set<CallDevice>, failed: Set<CallDevice>) {
+        let targets = Set(devices).subtracting([ownDevice])
+        let recipients = CallKeyLogic.recipients(Array(targets), excluding: ownDevice)
+        guard !recipients.isEmpty else { return ([], []) }
         let content: [String: Any] = [
             "keys": ["index": index, "key": key.base64EncodedString()],
             "room_id": roomId,
@@ -1834,16 +2028,29 @@ final class CallSession: NSObject, ObservableObject {
             "sent_ts": UInt64(Date().timeIntervalSince1970 * 1000),
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: content),
-              let json = String(data: data, encoding: .utf8) else { return false }
+              let json = String(data: data, encoding: .utf8) else { return ([], targets) }
+        var failed: Set<CallDevice>
         do {
-            _ = try await account.client.sendEncryptedToDeviceMessage(eventType: Self.keysEventType, recipients: recipients, content: json)
-            keySendFailures = 0
-            return true
+            let outcome = try await account.client.sendEncryptedToDeviceMessage(eventType: Self.keysEventType, recipients: recipients, content: json)
+            // No error, but the SDK may still list devices it could not send to (unknown to it,
+            // encryption failed): those do not have the key.
+            failed = CallKeyLogic.failedDevices(outcome.failures).intersection(targets)
+            if !failed.isEmpty {
+                DiagLog.shared.write("call: media key (index \(index)) did not reach \(failed.map(\.identity).sorted().joined(separator: ", "))")
+            }
         } catch {
             lastError = "Could not share the call key: \(error.friendlyMessage)"
-            retryKeyDistribution()
-            return false
+            failed = targets
         }
+        let served = targets.subtracting(failed)
+        keyResendQueue.served(served, key: key)
+        if failed.isEmpty {
+            keySendFailures = 0
+        } else {
+            keyResendQueue.failed(failed, key: key, index: index)
+            retryKeyDistribution()
+        }
+        return (served, failed)
     }
 
     /// A key that did not go out is tried again soon (5, 10, 20, then every 30 s), not only at
@@ -1856,7 +2063,23 @@ final class CallSession: NSObject, ObservableObject {
         keyResend = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
             guard !Task.isCancelled, let self, !self.closed else { return }
+            await self.resendFailedKeys()
+            guard !self.closed else { return }
             self.ensureKeyDistribution()
+        }
+    }
+
+    /// The keys that did not reach a device, sent again: each the key and slot that was meant for
+    /// it, to devices still in the call (the normal distribution skips devices marked as served).
+    private func resendFailedKeys() async {
+        var keys = [ownKey]
+        if let rollingKey { keys.append(rollingKey) }
+        for batch in keyResendQueue.take(members: Set(callDevices.keys), validKeys: keys) {
+            guard !closed else { return }
+            let sent = await sendKey(batch.key, index: batch.index, to: batch.devices)
+            if batch.key == ownKey {
+                for device in sent.served { keySharedWith[device] = callDevices[device] }
+            }
         }
     }
 

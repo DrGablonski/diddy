@@ -80,6 +80,25 @@ enum CompanionProtocol {
         return max(0, left)
     }
 
+    /// When the computer stops waiting for this request (seconds since 1970): its arrival here plus
+    /// `answerSeconds`, or earlier when the computer said when it sent it. Kept with the call, so
+    /// the media can be checked against it right before it starts (`mayStartMedia`).
+    static func deadline(_ request: Request, receivedAt: Double) -> Double {
+        receivedAt + secondsLeft(request, receivedAt: receivedAt, now: receivedAt)
+    }
+
+    /// Camera, microphone or screen of a companion call may start: the computer still waits for
+    /// the answer and has not called it off. Checked again right before the media starts, since
+    /// ending the last call or a slow connect can outlast the deadline after "Join" was tapped.
+    static func mayStartMedia(deadline: Double, cancelled: Bool, now: Double) -> Bool {
+        !cancelled && now < deadline
+    }
+
+    /// The computer's `end` for this request: a call that runs for it, or is about to, ends.
+    static func endsRequest(_ control: Control, requestId: String) -> Bool {
+        control.end && control.requestId == requestId
+    }
+
     static func parseControl(_ json: String) -> Control? {
         guard let content = object(json), (content["v"] as? NSNumber)?.intValue == 1,
               let id = text(content["request_id"], max: 64) else { return nil }

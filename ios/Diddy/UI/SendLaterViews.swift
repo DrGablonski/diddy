@@ -187,19 +187,24 @@ struct ScheduledMessagesSheet: View {
                         Text(SendLaterLogic.preview(row.body).isEmpty ? "Message" : SendLaterLogic.preview(row.body))
                             .lineLimit(2)
                         Text(subtitle(row)).font(.footnote).foregroundStyle(Theme.muted)
+                        // being handed to the server: it goes out, Edit and Cancel would only hide it
+                        let locked = row.local.map { !store.canChange($0) } ?? false
                         HStack(spacing: 16) {
                             if let local = row.local {
                                 Button { run(row) { try await store.cancel(local); onEdit(local) } } label: {
                                     Label(L("settings.deviceTile.edit"), systemImage: "pencil")
                                 }
+                                .disabled(locked)
                             }
                             Button { run(row) { try await sendNow(row) } } label: {
                                 Label(L("ios.chatMore.sendNow"), systemImage: "paperplane")
                             }
+                            .disabled(locked)
                             Button(role: .destructive) { run(row) { try await cancel(row) } } label: {
                                 Label(L("settings.deviceTile.cancel"), systemImage: "xmark")
                             }
-                            if busy == row.id { ProgressView() }
+                            .disabled(locked)
+                            if busy == row.id || locked { ProgressView() }
                         }
                         .buttonStyle(.borderless)
                         .font(.footnote.weight(.semibold))
@@ -223,6 +228,7 @@ struct ScheduledMessagesSheet: View {
         var parts = [SendLaterLogic.formatSendAt(row.sendAt, now: Date(), clock: ChatSettings.time),
                      row.route == .server ? "Sent by the server" : "Only while Diddy runs"]
         if row.local == nil { parts.append("scheduled on another device") }
+        if let local = row.local, !store.canChange(local) { parts.append("being sent") }
         return parts.joined(separator: " · ")
     }
 

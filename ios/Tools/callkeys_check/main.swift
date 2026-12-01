@@ -212,5 +212,80 @@ check(!recovery.shouldAnnounce(waiting: 1, now: 500), "bounded per call")
 check(K.resendDelayMs(failures: 1) == 5000 && K.resendDelayMs(failures: 2) == 10_000
       && K.resendDelayMs(failures: 4) == 30_000 && K.resendDelayMs(failures: 50) == 30_000, "send retries back off to 30 s")
 
+// MARK: A rejoin with a new key (S8)
+
+do {
+    // A desktop with the legacy identity joins, sends its key, leaves, joins again with a new
+    // membership; its new key is lost. The old key must not count as "their key arrived".
+    var keys = ReceivedKeyStore()
+    let desk = CallDevice(userId: "@alice:hs", deviceId: "DESK")
+    keys.observe(members: [desk: 100])
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1)
+    _ = keys.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    keys.observe(members: [desk: 100])
+    check(keys.keysFrom == [desk.identity], "first membership: its key counts")
+    keys.observe(members: [desk: 100])
+    check(keys.keysFrom == [desk.identity], "a refresh of the same membership changes nothing")
+    keys.observe(members: [desk: 200])
+    check(keys.keysFrom.isEmpty, "rejoined (new created_ts), new key lost: the identity is missing a key again")
+    check(keys.installs(legacyMembers: [desk], liveKit: [desk.identity]).isEmpty, "the old key is not set again")
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2)
+    _ = keys.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    keys.observe(members: [desk: 200])
+    check(keys.keysFrom == [desk.identity], "the new membership's key counts")
+
+    // left (observed), then back: everything from before the leave is old
+    keys.observe(members: [:])
+    keys.observe(members: [desk: 300])
+    check(keys.keysFrom.isEmpty, "left and back: earlier keys do not count")
+
+    // the new key can arrive before the new membership is read: it stays
+    var early = ReceivedKeyStore()
+    early.observe(members: [desk: 100])
+    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1)
+    early.observe(members: [desk: 100])
+    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2)
+    early.observe(members: [desk: 200])
+    let installed = early.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(installed == [ReceivedKeyStore.Install(identity: desk.identity, index: 1, key: k2)], "only the key that may be the new one is set")
+    check(early.keysFrom == [desk.identity], "a key that came after the last look at the old membership counts")
+}
+
+// MARK: Missing-key look-again times (S8)
+
+do {
+    var watch = MissingKeyWatch(delay: 10)
+    _ = watch.update(remote: ["@x:hs:X"], keysFrom: [], now: 100)
+    check(watch.pendingChecks(now: 100) == ["@x:hs:X": 110], "look again 10 s after the key went missing")
+    check(watch.pendingChecks(now: 110).isEmpty, "due: no longer pending")
+    let later = watch.update(remote: ["@x:hs:X"], keysFrom: [], now: 110.1)
+    check(later.missing == ["@x:hs:X"], "reported when looked at again on time")
+}
+
+// MARK: Keys that did not reach a device (S7)
+
+do {
+    let a = CallDevice(userId: "@a:hs", deviceId: "A"), b = CallDevice(userId: "@b:hs", deviceId: "B")
+    check(K.failedDevices(["@a:hs": ["A"], "@b:hs": ["B", "B2"]]) == [a, b, CallDevice(userId: "@b:hs", deviceId: "B2")],
+          "the SDK's per-device failures")
+    check(K.failedDevices([:]).isEmpty, "no failures: everyone served")
+    var queue = KeyResendQueue()
+    queue.failed([a, b], key: k1, index: 3)
+    queue.served([b], key: k1)
+    check(queue.pending.keys.sorted() == [a], "served on retry: off the list")
+    queue.failed([b], key: k2, index: 4)
+    let batches = queue.take(members: [a, b], validKeys: [k1, k2])
+    check(batches == [KeyResendQueue.Batch(key: k1, index: 3, devices: [a]), KeyResendQueue.Batch(key: k2, index: 4, devices: [b])],
+          "each device gets the key and slot that was meant for it")
+    check(queue.isEmpty, "taken")
+    queue.failed([a, b], key: k1, index: 3)
+    check(queue.take(members: [b], validKeys: [k1]) == [KeyResendQueue.Batch(key: k1, index: 3, devices: [b])], "a device that left gets nothing")
+    queue.failed([a], key: k1, index: 3)
+    check(queue.take(members: [a], validKeys: [k2]).isEmpty, "a key replaced since goes to nobody (the rollout sends the new one)")
+    queue.failed([a], key: k1, index: 3)
+    queue.failed([a], key: k2, index: 4)
+    check(queue.take(members: [a], validKeys: [k1, k2]) == [KeyResendQueue.Batch(key: k2, index: 4, devices: [a])], "the newest key for a device wins")
+}
+
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }
 print("call key checks passed")

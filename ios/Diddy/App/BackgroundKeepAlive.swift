@@ -20,8 +20,10 @@ final class BackgroundKeepAlive {
     private var observers: [NSObjectProtocol] = []
     /// `AVAudioEngineConfigurationChange` of the running engine.
     private var engineObserver: NSObjectProtocol?
-    /// Looks again shortly after a start (`scheduleRecheck`).
+    /// Looks again shortly after a start (`scheduleRecheck`), or tries again after a failed one.
     private var recheck: Task<Void, Never>?
+    /// Starts that failed in a row (the audio session may still belong to a call that is ending).
+    private var failedStarts = 0
     /// The silence plays right now. Read from the engine: a route or sample rate change, or a call
     /// releasing the audio session, stops it without asking, and then it has to start again.
     var isRunning: Bool { engine?.isRunning ?? false }
@@ -97,7 +99,10 @@ final class BackgroundKeepAlive {
             guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
                   let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100),
                   let samples = silence.floatChannelData?[0]
-            else { return }
+            else {
+                scheduleRetry()
+                return
+            }
             silence.frameLength = silence.frameCapacity
             samples.update(repeating: 0, count: Int(silence.frameLength))
             engine.attach(player)
@@ -116,10 +121,27 @@ final class BackgroundKeepAlive {
                     self.refresh()
                 }
             }
+            failedStarts = 0
             scheduleRecheck()
             log.info("running in the background")
         } catch {
             log.error("could not keep running: \(error.localizedDescription, privacy: .public)")
+            scheduleRetry()
+        }
+    }
+
+    /// A start failed (for example while a call that just hung up still holds the audio session):
+    /// try again after 1, 2, 5, 10, then every 30 s, as long as running in the background is needed.
+    private func scheduleRetry() {
+        failedStarts += 1
+        let delays: [UInt64] = [1, 2, 5, 10, 30]
+        let delay = delays[min(failedStarts - 1, delays.count - 1)]
+        recheck?.cancel()
+        recheck = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.shouldRun, !self.isRunning else { return }
+            self.log.info("trying again to keep running (\(self.failedStarts, privacy: .public) failed)")
+            self.refresh()
         }
     }
 
@@ -127,6 +149,7 @@ final class BackgroundKeepAlive {
     func stop(deactivate: Bool) {
         recheck?.cancel()
         recheck = nil
+        failedStarts = 0
         guard engine != nil else { return }
         teardown()
         if deactivate {
