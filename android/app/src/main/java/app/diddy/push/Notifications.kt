@@ -202,7 +202,7 @@ object Notifications {
 
     /** The computer asks this phone to be its camera and microphone, while Diddy is in the background. */
     @SuppressLint("MissingPermission")
-    fun announceCompanion(account: MatrixAccount, roomId: String, roomName: String) {
+    fun announceCompanion(account: MatrixAccount, roomId: String, roomName: String, msLeft: Long) {
         if (!::context.isInitialized || inForeground || !permitted) return
         val notification = NotificationCompat.Builder(context, CHANNEL_CALLS)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
@@ -210,6 +210,8 @@ object Notifications {
             .setContentText("Your computer wants to use this phone as camera and microphone. Open Diddy to join.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
+            // Gone when the computer stops waiting for the answer.
+            .setTimeoutAfter(maxOf(1L, msLeft))
             .setContentIntent(openIntent(account.id, roomId))
             .build()
         runCatching { NotificationManagerCompat.from(context).notify("companion|" + tag(account, roomId), 0, notification) }

@@ -119,6 +119,12 @@ suspend fun startCall(account: MatrixAccount, roomId: String, title: String, nav
 // MARK: - Over everything
 
 /**
+ * The call that asked for the microphone: the answer belongs to it, not to whatever call runs
+ * when it comes. Outside the composition, so it survives the activity being recreated meanwhile.
+ */
+private var microphoneAskedFor: java.lang.ref.WeakReference<CallSession>? = null
+
+/**
  * The call parts that sit over the whole app: the full call screen, an incoming call, "leave your
  * current call?", errors, and the microphone permission when a call starts.
  */
@@ -126,18 +132,22 @@ suspend fun startCall(account: MatrixAccount, roomId: String, title: String, nav
 fun CallOverlay(account: MatrixAccount, navigator: Navigator) {
     val scope = rememberCoroutineScope()
     val session = CallManager.current
-    val context = LocalContext.current
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) CallManager.current?.let { s ->
+        val asker = microphoneAskedFor?.get()
+        microphoneAskedFor = null
+        if (granted && asker != null && CallManager.current === asker) {
             // The call service may now keep the microphone running in the background.
-            app.diddy.call.CallService.start(context, s.roomName)
-            scope.launch { if (!s.microphoneOn) s.toggleMicrophone(true) }
+            CallManager.permissionsChanged(asker)
+            // Only if that call was waiting for it: not as the computer's camera only, not when
+            // deafened or muted on purpose meanwhile.
+            scope.launch { asker.microphonePermissionGranted() }
         }
     }
     var asked by remember { mutableStateOf(false) }
     LaunchedEffect(session) {
         if (session != null && !CallManager.microphoneAllowed && !asked) {
             asked = true
+            microphoneAskedFor = java.lang.ref.WeakReference(session)
             mic.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -464,12 +474,12 @@ private fun ControlBar(session: CallSession) {
     // A new permission: the call service needs the matching type to keep it in the background.
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            app.diddy.call.CallService.start(context, session.roomName)
+            CallManager.permissionsChanged(session)
             scope.launch { session.toggleCamera(true) }
         }
     }
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) app.diddy.call.CallService.start(context, session.roomName)
+        if (granted) CallManager.permissionsChanged(session)
         scope.launch { session.toggleMicrophone(granted) }
     }
     val projection = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->

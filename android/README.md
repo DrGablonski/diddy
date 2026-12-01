@@ -81,7 +81,10 @@ into the APK, so all apps sound and work the same.
 - After *Force stop* in Android's settings nothing arrives until Diddy is opened again; some
   manufacturers' battery savers delay push. There is no FCM build (it needs a Firebase project).
 - App sound with a shared screen works only for apps that allow recording (not for protected
-  videos) and goes with the microphone, so it is silent while you are muted.
+  videos). LiveKit Android has one audio source, so it goes out inside the microphone track: while
+  you are muted the track stays on with only your voice silenced (others see your microphone as on),
+  receivers control it with your voice volume, and noise suppression and auto gain are off while it
+  plays.
 - Not on Android yet: Agent Voice, changing the app icon, and what 1.12.0 added elsewhere
   (push to talk, polls, saved messages, send later).
 
