@@ -72,8 +72,10 @@ class Loop:
         self._error: Optional[Coro] = None
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
-        # restart(): the old run that must end (after_loop included) before the new one begins
+        # A cancelled run that is still ending (after_loop included). No new run begins before it
+        # is done, whichever way the loop is started again. Cleared once it has really ended.
         self._draining: Optional[asyncio.Task] = None
+        # self._task only waits for the draining run and has not begun its own run yet
         self._waiting_old = False
         self._owner: Any = None
         self._cache: dict[int, "Loop"] = {}
@@ -130,8 +132,10 @@ class Loop:
         return self._task is not None and not self._task.done()
 
     def start(self, *args: Any, **kwargs: Any) -> asyncio.Task:
-        """Start the loop in the running event loop. Calling it again does nothing."""
-        if self.is_running():
+        """Start the loop in the running event loop. Calling it again does nothing. A run that
+        was cancelled or stopped and is still ending gets to finish (``after_loop`` included)
+        before the new run begins."""
+        if self.is_running() and self._task is not self._draining:
             assert self._task is not None
             return self._task
         try:
@@ -139,9 +143,11 @@ class Loop:
         except RuntimeError:
             raise RuntimeError("start a loop while the bot runs (@bot.loop, on_start or cog_load)") \
                 from None
+        old = self._old_run()
+        if old is not None:
+            return self._start_after(old, args or self.start_args, kwargs)
         self._stopping = False
         self._waiting_old = False
-        self._draining = None
         self.current_loop = 0
         self._task = asyncio.ensure_future(self._run(args or self.start_args, kwargs))
         return self._task
@@ -149,36 +155,57 @@ class Loop:
     def stop(self) -> None:
         """Let the current run finish, then end."""
         self._stopping = True
-        # a restart still waiting for the old run has nothing running yet: drop it
-        if self._task and (self._sleeping or self._waiting_old):
-            self._task.cancel()
+        if self._waiting_old:
+            # a start still waiting for the old run has nothing running yet: drop it
+            self._drop_pending()
+            return
+        task = self._task
+        if task is not None and not task.done():
+            self._draining = task
+            if self._sleeping:
+                task.cancel()
 
     def cancel(self) -> None:
         """End now, also in the middle of a run."""
-        if self._task:
-            self._task.cancel()
+        if self._waiting_old:
+            self._drop_pending()
+            return
+        task = self._task
+        if task is not None and not task.done():
+            # it still runs after_loop, which the next start has to wait for
+            self._draining = task
+            task.cancel()
 
     def restart(self, *args: Any, **kwargs: Any) -> asyncio.Task:
         """Cancel the running loop and start it again. The new run begins only after the old one
         has ended, ``after_loop`` included, so a hook that closes a shared resource never hits the
         new run."""
-        if self._waiting_old and self._draining is not None:
-            # an earlier restart is still waiting: replace only its pending start
-            old = self._draining
-            if self._task:
-                self._task.cancel()
-        else:
-            old = self._task
-            if old is not None and not old.done():
-                self._stopping = True  # ends the old run even if its body swallows the cancel
-                old.cancel()
+        if self._waiting_old:
+            # an earlier restart is still waiting for the old run: replace only its pending start
+            self._drop_pending()
+        elif self._task is not None and not self._task.done():
+            self._stopping = True  # ends the old run even if its body swallows the cancel
+            self.cancel()
         self._task = None
-        if old is None or old.done():
-            return self.start(*args, **kwargs)
-        self._draining = old
+        return self.start(*args, **kwargs)
+
+    def _old_run(self) -> Optional[asyncio.Task]:
+        """The cancelled or stopped run that is still ending, if any."""
+        if self._draining is not None and self._draining.done():
+            self._draining = None
+        return self._draining
+
+    def _start_after(self, old: asyncio.Task, args: tuple, kwargs: dict) -> asyncio.Task:
         self._waiting_old = True
-        self._task = asyncio.ensure_future(self._run_after(old, args or self.start_args, kwargs))
+        self._task = asyncio.ensure_future(self._run_after(old, args, kwargs))
         return self._task
+
+    def _drop_pending(self) -> None:
+        """Cancel a start that still waits for the old run. The old run keeps its drain."""
+        if self._task is not None:
+            self._task.cancel()
+        self._task = None
+        self._waiting_old = False
 
     @property
     def next_iteration(self) -> Optional[datetime.datetime]:
@@ -204,10 +231,12 @@ class Loop:
             # asyncio.wait neither raises the old run's outcome nor cancels it with us
             await asyncio.wait({old})
         finally:
-            # a later restart() may already have replaced this pending start
+            # a later start may already have replaced this pending one
             if asyncio.current_task() is self._task:
                 self._waiting_old = False
-                self._draining = None
+        # Only now is the old run really over. A cancelled wait keeps the drain for the next start.
+        if self._draining is old:
+            self._draining = None
         self._stopping = False
         self.current_loop = 0
         await self._run(args, kwargs)
@@ -244,10 +273,23 @@ class Loop:
             pass
         finally:
             if self._after:
-                try:
-                    await self._after()
-                except Exception:  # noqa: BLE001
-                    log.exception("after_loop failed")
+                await self._run_after_loop()
+
+    async def _run_after_loop(self) -> None:
+        """Runs after_loop to its end even when the loop is cancelled again meanwhile (a second
+        cancel or restart): the run counts as ended, and the next run may begin, only after it."""
+        assert self._after is not None
+        hook = asyncio.ensure_future(self._after())
+        while True:
+            try:
+                await asyncio.shield(hook)
+                return
+            except asyncio.CancelledError:
+                if hook.done():
+                    return
+            except Exception:  # noqa: BLE001
+                log.exception("after_loop failed")
+                return
 
 
 def loop(*, seconds: float = 0, minutes: float = 0, hours: float = 0, time: TimeArg = None,
