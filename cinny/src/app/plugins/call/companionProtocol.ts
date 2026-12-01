@@ -45,12 +45,20 @@ export type CompanionSnapshot = {
 
 export const IDLE: CompanionSnapshot = { phase: 'idle' };
 
+/** How long the computer waits for the phone to answer; the phone drops older requests too. */
+export const COMPANION_ANSWER_MS = 2 * 60 * 1000;
+
+/**
+ * `sent_at` (ms since 1970) lets the phone drop a request that reaches it after the computer
+ * stopped waiting (a phone that was offline gets it on its next sync).
+ */
 export const makeCompanionRequest = (
   requestId: string,
   roomId: string,
   roomName: string,
   deviceId: string,
-  media: CompanionMedia
+  media: CompanionMedia,
+  sentAt?: number
 ): Record<string, unknown> => ({
   v: 1,
   request_id: requestId,
@@ -60,6 +68,7 @@ export const makeCompanionRequest = (
   camera: media.camera,
   microphone: media.microphone,
   screen: media.screen,
+  ...(sentAt !== undefined ? { sent_at: Math.round(sentAt) } : {}),
 });
 
 /** One of your other devices that could be the phone. */

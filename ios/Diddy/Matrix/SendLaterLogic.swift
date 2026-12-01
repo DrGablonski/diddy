@@ -170,6 +170,9 @@ enum SendLaterLogic {
         /// The composer text, put back when editing.
         var draftText: String
         var replyEventId: String?
+        /// Local ones: being handed to the server since then. Stays saved until the server took
+        /// it, so a message is not lost when the app ends in between (nil in older saves).
+        var sendingSince: Date? = nil
 
         var body: String {
             guard let data = contentJSON.data(using: .utf8),
@@ -187,6 +190,50 @@ enum SendLaterLogic {
     static func nextDueIn(_ items: [Scheduled], now: Date) -> TimeInterval? {
         guard let next = items.filter({ $0.route == .local }).map(\.sendAt).min() else { return nil }
         return max(0, next.timeIntervalSince(now))
+    }
+
+    /// The transaction id of a message this iPhone sends itself: the same for every attempt, so
+    /// a server that got it before the app ended does not post it twice (Matrix deduplicates a
+    /// device's transaction ids). Used where the app sends the event itself (unencrypted rooms).
+    static func transactionId(_ item: Scheduled) -> String { "diddy-later-\(item.id)" }
+
+    /// The due ones are marked as being sent and stay in the list until the server took them.
+    static func markSending(_ items: [Scheduled], ids: Set<String>, now: Date) -> [Scheduled] {
+        items.map { item in
+            guard ids.contains(item.id), item.route == .local else { return item }
+            var sending = item
+            if sending.sendingSince == nil { sending.sendingSince = now }
+            return sending
+        }
+    }
+
+    enum Attempt: Equatable {
+        /// The server took it.
+        case sent
+        /// No network, sync not ready: try again later.
+        case failed
+        /// Can never go out (you left the chat).
+        case impossible
+    }
+
+    /// How long a failed hand-off waits before the next try.
+    static let retryAfter: TimeInterval = 60
+
+    /// After a hand-off: gone when sent or impossible; otherwise due again in a minute. An entry
+    /// cancelled meanwhile is not brought back.
+    static func afterAttempt(_ items: [Scheduled], id: String, attempt: Attempt, now: Date) -> [Scheduled] {
+        switch attempt {
+        case .sent, .impossible:
+            return items.filter { $0.id != id }
+        case .failed:
+            return items.map { item in
+                guard item.id == id else { return item }
+                var retry = item
+                retry.sendingSince = nil
+                retry.sendAt = now.addingTimeInterval(retryAfter)
+                return retry
+            }
+        }
     }
 
     static func wasSentLate(sendAt: Date, sentAt: Date) -> Bool {

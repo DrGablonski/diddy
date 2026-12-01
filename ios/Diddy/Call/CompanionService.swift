@@ -13,10 +13,20 @@ final class CompanionService: ObservableObject {
     struct Pending: Identifiable, Equatable {
         let accountId: String
         let request: CompanionProtocol.Request
+        /// When it reached this phone (seconds since 1970).
+        var receivedAt: Double = Date().timeIntervalSince1970
         var id: String { request.id }
+
+        var expired: Bool {
+            CompanionProtocol.requestExpired(request, receivedAt: receivedAt, now: Date().timeIntervalSince1970)
+        }
     }
 
-    @Published var pending: Pending?
+    @Published var pending: Pending? {
+        didSet { if pending?.id != oldValue?.id { scheduleExpiry() } }
+    }
+    /// Closes the question once the computer stopped waiting for the answer.
+    private var expiry: Task<Void, Never>?
     weak var calls: CallManager?
     private var handles: [String: TaskHandle] = [:]
     private weak var model: AppModel?
@@ -58,8 +68,14 @@ final class CompanionService: ObservableObject {
                 DiagLog.shared.write("companion: ignored a request (not from an own device, or not encrypted)")
                 return
             }
+            let offer = Pending(accountId: account.id, request: request)
+            // a late sync can bring a request the computer gave up on long ago
+            guard !offer.expired else {
+                DiagLog.shared.write("companion: ignored an expired request from device \(request.deviceId)")
+                return
+            }
             DiagLog.shared.write("companion: request for \(request.roomId) from device \(request.deviceId)")
-            pending = Pending(accountId: account.id, request: request)
+            pending = offer
             if UIApplication.shared.applicationState != .active {
                 LocalNotifications.shared.announceCompanion(account: account, roomId: request.roomId,
                                                             roomName: request.roomName)
@@ -79,10 +95,35 @@ final class CompanionService: ObservableObject {
         }
     }
 
+    private func scheduleExpiry() {
+        expiry?.cancel()
+        expiry = nil
+        guard let offer = pending else { return }
+        let left = CompanionProtocol.secondsLeft(offer.request, receivedAt: offer.receivedAt, now: Date().timeIntervalSince1970)
+        expiry = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(left, 0) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.pending?.id == offer.id else { return }
+            DiagLog.shared.write("companion: the computer stopped waiting, request closed")
+            self.pending = nil
+            self.removeNotification(for: offer)
+        }
+    }
+
+    private func removeNotification(for offer: Pending) {
+        guard let account = model?.accounts.first(where: { $0.id == offer.accountId }) else { return }
+        LocalNotifications.shared.removeCompanion(account: account, roomId: offer.request.roomId)
+    }
+
     /// "Join": joins the call as camera, microphone and/or screen of the computer.
     func accept(media: CompanionProtocol.Media) {
         guard let pending, let account = model?.accounts.first(where: { $0.id == pending.accountId }) else { return }
         self.pending = nil
+        // the sheet may have stayed open past the end (app suspended meanwhile)
+        guard !pending.expired else {
+            DiagLog.shared.write("companion: join refused, the computer stopped waiting")
+            removeNotification(for: pending)
+            return
+        }
         let companion = CallSession.Companion(requestId: pending.request.id, deviceId: pending.request.deviceId, media: media)
         let name = pending.request.roomName.isEmpty ? (account.summary(for: pending.request.roomId)?.name ?? "Call") : pending.request.roomName
         Task { await calls?.join(account: account, roomId: pending.request.roomId, roomName: name, showCallScreen: true, companion: companion) }

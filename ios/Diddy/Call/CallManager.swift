@@ -332,6 +332,10 @@ final class CallSession: NSObject, ObservableObject {
     var companion: Companion?
     /// Checks that the computer is still in the call and tells it regularly that this phone is.
     private var companionWatch: Task<Void, Never>?
+    /// When to leave because the computer is not in the call (CompanionProtocol.ComputerWatch).
+    private var computerWatch: CompanionProtocol.ComputerWatch?
+    /// The computer was found in LiveKit under its legacy identity: LiveKit decides from then on.
+    private var computerSeenInLiveKit = false
     /// Diddy is in the background: iOS pauses the camera, the computer says so.
     private var appInBackground = false
     /// The computer is no longer in the call (closed, crashed, offline): this phone leaves too.
@@ -1168,6 +1172,15 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The sound of other apps into the call: through LiveKit's mixer into the microphone track,
     /// which therefore has to run; with your microphone muted only its own channel stays silent.
+    ///
+    /// Not a track of its own (source `.screenShareAudio`) because LiveKit Swift 2.19 has no way to
+    /// make one: `LocalAudioTrack`'s initializer is internal, its only factory `createTrack` fixes
+    /// the source to `.microphone`, and every local audio track gets WebRTC's one audio device
+    /// module as input (microphone plus this mixer), so a second track would carry the same
+    /// sound. There is no buffer-fed audio source like `BufferCapturer` for video, and
+    /// LiveKitWebRTC is imported internally only. LiveKit's own broadcast capturer feeds app
+    /// sound through `mixer.capture(appAudio:)` too. So receivers hear it as this phone's voice:
+    /// no stream volume, no muting by Watch cards, it lights the speaking ring, voice bitrate.
     private func startAppSound() async {
         guard let receiver = broadcastReceiver, broadcastPublication != nil, !sharingAppSound, !closed else { return }
         if microphoneOn {
@@ -1300,34 +1313,82 @@ final class CallSession: NSObject, ObservableObject {
         watchCompanion()
     }
 
-    /// Every 10 s: is the computer still in the call (its LiveKit identity "@you:server:DEVICE")?
-    /// Gone for 30 s after it was there, this phone leaves, so it never keeps sending on its own.
-    /// Every 20 s the computer hears that this phone is still there.
+    /// Every 5 s: is the computer still in the call? Its LiveKit participant ("@you:server:DEVICE")
+    /// decides once found; until then (an identity this phone cannot map) its call membership.
+    /// Not there within a minute, or gone for 10 s after it was there, this phone leaves, so it
+    /// never keeps sending on its own. LiveKit's "participant left" is checked at once
+    /// (`companionParticipantLeft`). Every 20 s the computer hears that this phone is still there.
     private func watchCompanion() {
         companionWatch?.cancel()
+        computerWatch = CompanionProtocol.ComputerWatch(startedAt: Date().timeIntervalSince1970)
+        computerSeenInLiveKit = false
         companionWatch = Task { [weak self] in
             var seconds: UInt64 = 0
-            var computerSeen = false
-            var missing: UInt64 = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard let self, !Task.isCancelled, !self.closed, let companion = self.companion else { return }
-                seconds += 10
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled, !self.closed, self.companion != nil else { return }
+                seconds += 5
                 if seconds % CompanionProtocol.heartbeatSeconds == 0 { await self.sendCompanionState(joined: true) }
-                let computer = "\(self.ownUserId):\(companion.deviceId)"
-                let present = self.liveKitRoom.remoteParticipants.values.contains { $0.identity?.stringValue == computer }
-                if present {
-                    computerSeen = true
-                    missing = 0
-                } else if computerSeen {
-                    missing += 10
-                }
-                if missing >= 30 {
-                    DiagLog.shared.write("companion: the computer left the call, leaving too")
-                    self.onCompanionComputerGone?()
-                    return
-                }
+                if await self.checkCompanionComputer() { return }
             }
+        }
+    }
+
+    /// One look for the computer; true when this phone leaves because it is not there.
+    @discardableResult
+    private func checkCompanionComputer() async -> Bool {
+        guard let companion, !closed, computerWatch != nil else { return false }
+        let computer = companion.deviceId
+        let inLiveKit = liveKitRoom.remoteParticipants.values.contains { participant in
+            guard let identity = participant.identity?.stringValue else { return false }
+            return CompanionProtocol.isComputer(identity: identity, ownUserId: ownUserId, deviceId: computer)
+        }
+        if inLiveKit { computerSeenInLiveKit = true }
+        var inMemberships: Bool?
+        if !inLiveKit, !computerSeenInLiveKit { inMemberships = await computerHasMembership(computer) }
+        // the call may have ended meanwhile, or another look already decided
+        guard !closed, self.companion?.deviceId == computer, var watch = computerWatch else { return false }
+        // while this phone itself reconnects, LiveKit's list says nothing about the computer
+        let present = liveKitRoom.connectionState == .connected
+            ? CompanionProtocol.computerPresent(inLiveKit: inLiveKit, inMemberships: inMemberships,
+                                                seenInLiveKit: computerSeenInLiveKit)
+            : nil
+        let gone = watch.observe(present: present, at: Date().timeIntervalSince1970)
+        computerWatch = gone ? nil : watch
+        guard gone else { return false }
+        DiagLog.shared.write(watch.seen ? "companion: the computer left the call, leaving too"
+                                        : "companion: the computer never showed up in the call, leaving")
+        companionWatch?.cancel()
+        onCompanionComputerGone?()
+        return true
+    }
+
+    /// The computer's Matrix call membership is live; nil when the memberships cannot be read.
+    private func computerHasMembership(_ deviceId: String) async -> Bool? {
+        guard let events = try? await matrixRoom.stateEvents(eventType: .callMember) else { return nil }
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        let devices = CallKeyLogic.members(events.map {
+            CallMemberEvent(sender: $0.sender, stateKey: $0.stateKey, contentJson: $0.contentJson, timestamp: $0.timestamp)
+        }, now: now)
+        return devices[CallDevice(userId: ownUserId, deviceId: deviceId)] != nil
+    }
+
+    /// LiveKit says someone left. When it is the computer (or the computer cannot be told apart
+    /// in LiveKit), look at once and again after the grace instead of waiting for the next round.
+    private func companionParticipantLeft(_ identity: String?) {
+        guard let companion, !closed, computerWatch != nil else { return }
+        let isComputer = identity.map {
+            CompanionProtocol.isComputer(identity: $0, ownUserId: ownUserId, deviceId: companion.deviceId)
+        } ?? false
+        guard isComputer || !computerSeenInLiveKit else { return }
+        if isComputer { DiagLog.shared.write("companion: the computer left LiveKit") }
+        Task { [weak self] in
+            guard let self else { return }
+            let left = await self.checkCompanionComputer()
+            guard !left else { return }
+            try? await Task.sleep(nanoseconds: UInt64((CompanionProtocol.ComputerWatch.graceSeconds + 0.5) * 1_000_000_000))
+            guard !self.closed else { return }
+            await self.checkCompanionComputer()
         }
     }
 
@@ -2006,7 +2067,9 @@ extension CallSession: LiveKit.RoomDelegate {
     }
 
     nonisolated func room(_ room: LiveKit.Room, participantDidDisconnect participant: LiveKit.RemoteParticipant) {
+        let identity = participant.identity?.stringValue
         Task { @MainActor in
+            self.companionParticipantLeft(identity)
             self.scheduleMembershipCheck()
             self.refreshMembers()
             self.playForOthers(.userLeft)
