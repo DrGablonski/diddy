@@ -439,3 +439,65 @@ async def test_restart_starts_the_new_run_after_the_old_after_loop():
     assert events == ["closing", "closed"], events
     assert not job.is_running()
     job.cancel()
+
+
+async def test_no_start_path_overlaps_a_run_that_is_still_ending():
+    events = []
+
+    @tasks.loop(seconds=0.01)
+    async def job():
+        events.append("run")
+
+    @job.before_loop
+    async def opened():
+        events.append("open")
+
+    @job.after_loop
+    async def closed():
+        events.append("closing")
+        await asyncio.sleep(0.05)               # e.g. closing a shared HTTP session
+        events.append("closed")
+
+    async def settle():
+        await asyncio.sleep(0.12)
+
+    def assert_drained_first():
+        assert events[:3] == ["closing", "closed", "open"], events
+        assert events.count("open") == 1, events
+
+    job.start()
+    await asyncio.sleep(0.03)
+
+    # restart -> cancel -> start (the waiting restart is dropped, the drain stays)
+    events.clear()
+    job.restart()
+    job.cancel()
+    assert not job.is_running()
+    job.start()
+    await settle()
+    assert_drained_first()
+
+    # cancel -> start
+    events.clear()
+    job.cancel()
+    job.start()
+    await settle()
+    assert_drained_first()
+
+    # stop -> start
+    events.clear()
+    job.stop()
+    job.start()
+    await settle()
+    assert_drained_first()
+
+    # a second cancel or restart while after_loop runs does not cut the hook short
+    events.clear()
+    job.cancel()
+    await asyncio.sleep(0.01)
+    job.cancel()
+    job.restart()
+    await settle()
+    assert_drained_first()
+    job.cancel()
+    await settle()
