@@ -603,8 +603,9 @@ pub fn helper_main(args: &[String]) -> Option<i32> {
                 }
             };
             resampler = crate::audio_tap::Resampler::new(capture.sample_rate, SAMPLE_RATE as f64);
-            // the new tap took a fresh snapshot of everything
-            let _ = capture.take_changes();
+            // The new tap's snapshot covers what was pending. Its own flags (listeners plus the
+            // re-check after registering them) are changes after that snapshot: they stay and are
+            // taken on the next turn.
             processes_settle.clear();
             output_settle.clear();
         }

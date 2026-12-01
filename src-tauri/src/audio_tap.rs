@@ -376,6 +376,20 @@ fn output_moved(built_for: OutputState, now: Option<OutputState>) -> bool {
     }
 }
 
+/// What changed while a tap was being built: compared once its listeners are registered.
+/// Unreadable values count as changed, so the helper looks again.
+fn start_drift(
+    built_for: OutputState,
+    output_now: Option<OutputState>,
+    excluded: &[AudioObjectID],
+    ours_now: Option<&[AudioObjectID]>,
+) -> TapChangeSet {
+    TapChangeSet {
+        processes: ours_now != Some(excluded),
+        output: output_moved(built_for, output_now),
+    }
+}
+
 fn current_output(tap: AudioObjectID) -> Option<OutputState> {
     let device: AudioObjectID = get_pod(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output device").ok()?;
     let device_rate: f64 = get_pod(device, NOMINAL_SAMPLE_RATE, "output rate").ok()?;
@@ -581,6 +595,24 @@ impl TapCapture {
         }
         let changes = Arc::new(TapChanges::default());
         let watch = watch_tap(&changes, tap, output_device);
+        // A change between the snapshots above and the listeners would otherwise go unnoticed
+        // until the next one: compare again now that the listeners run, and hand any difference
+        // to the helper's loop like a notification.
+        let drift = start_drift(
+            output,
+            current_output(tap),
+            &excluded,
+            our_process_objects(app_pid).ok().as_deref(),
+        );
+        if drift.output {
+            changes.output.store(true, Ordering::SeqCst);
+        }
+        if drift.processes {
+            changes.processes.store(true, Ordering::SeqCst);
+        }
+        if drift != TapChangeSet::default() {
+            crate::system_audio::log(&format!("tap: changed while starting {drift:?}"));
+        }
         let capture = TapCapture {
             tap,
             device,
@@ -897,6 +929,19 @@ fn mic_end_reason(binding: &MicBinding, event: MicEvent) -> Option<&'static str>
     }
 }
 
+/// What changed while the microphone was being opened, read once its listeners run. The values
+/// are what Core Audio says now (None: could not be read).
+fn mic_start_drift(
+    binding: &MicBinding,
+    alive: Option<bool>,
+    default_input: Option<AudioObjectID>,
+    stream_rate: Option<f64>,
+) -> Option<&'static str> {
+    [MicEvent::Alive(alive), MicEvent::DefaultInput(default_input), MicEvent::Rate(stream_rate)]
+        .into_iter()
+        .find_map(|event| mic_end_reason(binding, event))
+}
+
 fn watch_mic(binding: MicBinding, end: EndSignal) -> PropertyWatch {
     let device = binding.device;
     let mut watch = PropertyWatch::new(Arc::new(move |_object, selector| {
@@ -922,6 +967,28 @@ fn watch_mic(binding: MicBinding, end: EndSignal) -> PropertyWatch {
 
 unsafe impl Send for MicCapture {}
 
+/// The device's input stream format (the rate the IOProc delivers at).
+fn input_format(device: AudioObjectID) -> Result<AudioStreamBasicDescription, String> {
+    let mut value = AudioStreamBasicDescription::default();
+    let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+    check(
+        unsafe {
+            AudioObjectGetPropertyData(device, &input_address(DEVICE_STREAM_FORMAT), 0, ptr::null(), &mut size, &mut value as *mut _ as *mut c_void)
+        },
+        "microphone format",
+    )?;
+    Ok(value)
+}
+
+/// How often a microphone start is retried when the device changed while it was being opened.
+const MIC_START_ATTEMPTS: usize = 3;
+
+enum MicOpen {
+    Ready(MicCapture),
+    /// device, default input or rate changed between reading them and listening for changes
+    Moved(&'static str),
+}
+
 impl MicCapture {
     pub fn start(tx: SyncSender<Vec<u8>>, wanted: Option<&str>) -> Result<MicCapture, String> {
         // Without microphone permission Core Audio delivers silence instead of an error. Refuse
@@ -934,29 +1001,41 @@ impl MicCapture {
                 return Err(format!("microphone permission not granted (status {status})"));
             }
         }
+        let mut last = "";
+        for _ in 0..MIC_START_ATTEMPTS {
+            match Self::open(tx.clone(), wanted)? {
+                MicOpen::Ready(capture) => return Ok(capture),
+                MicOpen::Moved(reason) => {
+                    crate::system_audio::log(&format!("microphone changed while opening ({reason}), trying again"));
+                    last = reason;
+                }
+            }
+        }
+        Err(format!("microphone kept changing while opening ({last})"))
+    }
+
+    fn open(tx: SyncSender<Vec<u8>>, wanted: Option<&str>) -> Result<MicOpen, String> {
         let (device, follows_default) = find_input_device(wanted)?;
-        let format: AudioStreamBasicDescription = {
-            let mut value = AudioStreamBasicDescription::default();
-            let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-            check(
-                unsafe {
-                    AudioObjectGetPropertyData(device, &input_address(DEVICE_STREAM_FORMAT), 0, ptr::null(), &mut size, &mut value as *mut _ as *mut c_void)
-                },
-                "microphone format",
-            )?;
-            value
-        };
+        let format = input_format(device)?;
         if format.format_flags & FORMAT_FLAG_IS_FLOAT == 0 || format.bits_per_channel != 32 {
             return Err(format!("unsupported microphone format flags={} bits={}", format.format_flags, format.bits_per_channel));
         }
         // non-interleaved devices deliver channel 0 in the first buffer: mic_proc handles both
         let name = object_name(device).unwrap_or_default();
-        // Listen before starting, then make sure the device did not vanish in between.
+        // Listen before starting, then compare again: a change between the reads above and the
+        // listeners would otherwise keep the old device or rate until the next notification.
         let end = EndSignal::default();
         let binding = MicBinding { device, follows_default, rate: format.sample_rate };
         let watch = watch_mic(binding, end.clone());
-        if get_pod::<u32>(device, DEVICE_IS_ALIVE, "microphone alive") == Ok(0) {
-            return Err("microphone disconnected".into());
+        let drift = mic_start_drift(
+            &binding,
+            get_pod::<u32>(device, DEVICE_IS_ALIVE, "microphone alive").ok().map(|v| v != 0),
+            get_pod(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input").ok(),
+            input_format(device).ok().map(|f| f.sample_rate),
+        );
+        if let Some(reason) = drift {
+            drop(watch);
+            return Ok(MicOpen::Moved(reason));
         }
         let state = Box::into_raw(Box::new(MicState { tx }));
         let mut proc_id: AudioDeviceIOProcID = ptr::null_mut();
@@ -979,7 +1058,7 @@ impl MicCapture {
             capture.stop();
             return Err(format!("microphone start failed ({status})"));
         }
-        Ok(capture)
+        Ok(MicOpen::Ready(capture))
     }
 
     /// Set when the device disappeared, the followed default input moved or the rate changed.
@@ -1144,5 +1223,41 @@ mod tests {
         assert!(seen_by_listener.set("microphone disconnected"));
         assert!(!end.set("microphone sample rate changed"));
         assert_eq!(end.reason().as_deref(), Some("microphone disconnected"));
+    }
+
+    #[test]
+    fn a_microphone_that_changed_while_opening_is_opened_again() {
+        let named = MicBinding { device: 70, follows_default: false, rate: 48_000.0 };
+        let default = MicBinding { device: 70, follows_default: true, rate: 48_000.0 };
+        // nothing changed
+        assert_eq!(mic_start_drift(&default, Some(true), Some(70), Some(48_000.0)), None);
+        // AirPods became the default input before the listener ran
+        assert_eq!(mic_start_drift(&default, Some(true), Some(91), Some(48_000.0)), Some("default microphone changed"));
+        assert_eq!(mic_start_drift(&named, Some(true), Some(91), Some(48_000.0)), None);
+        // the rate moved, or the device vanished
+        assert_eq!(mic_start_drift(&named, Some(true), Some(70), Some(44_100.0)), Some("microphone sample rate changed"));
+        assert_eq!(mic_start_drift(&named, Some(false), Some(70), Some(48_000.0)), Some("microphone disconnected"));
+        assert_eq!(mic_start_drift(&named, None, None, None), Some("microphone disconnected"));
+        // an unreadable default or rate alone is no reason to reopen
+        assert_eq!(mic_start_drift(&default, Some(true), None, None), None);
+    }
+
+    #[test]
+    fn a_tap_that_changed_while_starting_is_flagged_for_the_helper() {
+        let built = OutputState { device: 50, device_rate: 48_000.0, tap_rate: 48_000.0 };
+        let ours = [3, 9];
+        assert_eq!(start_drift(built, Some(built), &ours, Some(&ours)), TapChangeSet::default());
+        // a WebKit process started audio in the window
+        assert_eq!(
+            start_drift(built, Some(built), &ours, Some(&[3, 9, 12])),
+            TapChangeSet { processes: true, output: false }
+        );
+        // the output moved in the window
+        assert_eq!(
+            start_drift(built, Some(OutputState { device: 60, ..built }), &ours, Some(&ours)),
+            TapChangeSet { processes: false, output: true }
+        );
+        // nothing readable: look again
+        assert_eq!(start_drift(built, None, &ours, None), TapChangeSet { processes: true, output: true });
     }
 }
