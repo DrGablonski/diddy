@@ -89,10 +89,16 @@ static PidPlace fake_place(long pid, void *context) {
     return PID_UNKNOWN;
 }
 
+// Fake binaries: PID 150 runs "diddy", PID 160 runs "pacat", 170 cannot be read, the rest "other".
+static int fake_runs(long pid, const char *binary) {
+    if (pid == 170) return -1;
+    return !strcmp(binary, pid == 150 ? "diddy" : pid == 160 ? "pacat" : "other");
+}
+
 static int test_ownership(void) {
     Self self = { "diddy", "machine-a", "host-a", 1 };
     Owner o;
-#define OWNER(...) (o = (Owner){ __VA_ARGS__ }, exclusion(&o, &self, fake_place, NULL))
+#define OWNER(...) (o = (Owner){ __VA_ARGS__ }, exclusion(&o, &self, fake_place, fake_runs, NULL))
     // Diddy's own capture streams and tree: never.
     CHECK(OWNER("app.diddy.desktop.capture", "250", NULL, "x", NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "150", NULL, "chrome", NULL, NULL) != NULL);
@@ -118,25 +124,33 @@ static int test_ownership(void) {
     CHECK(OWNER(NULL, "garbage", NULL, NULL, NULL, NULL) != NULL);
     Self unknown = { "", "machine-a", "host-a", 1 };
     o = (Owner){ NULL, "900006", NULL, "spotify", NULL, NULL };
-    CHECK(exclusion(&o, &unknown, fake_place, NULL) != NULL);
+    CHECK(exclusion(&o, &unknown, fake_place, fake_runs, NULL) != NULL);
     // S11: a sandboxed foreign app in the shared host namespace. Its credentials place it outside
     // Diddy; the PID it reports for itself (its own namespace) collides with one of Diddy's.
     CHECK(OWNER(NULL, "150", "260", "org.example.Player", NULL, NULL) == NULL);
+    // A proxy (pipewire-pulse, PID 270) connects for Diddy's own audio process: the reported PID
+    // is in the tree and runs the binary the stream names, so it stays excluded.
+    CHECK(OWNER(NULL, "160", "270", "pacat", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "150", "270", "diddy", NULL, NULL) != NULL);
+    CHECK(OWNER(NULL, "170", "270", "diddy", NULL, NULL) != NULL);
+    // The same proxy for a foreign client whose own PID collides with one of Diddy's.
+    CHECK(OWNER(NULL, "160", "270", "firefox", NULL, NULL) == NULL);
+    CHECK(OWNER(NULL, "150", "270", NULL, NULL, NULL) == NULL);
     // Credentials that do not resolve here: the reported PID still decides.
     CHECK(OWNER(NULL, "150", "900007", "org.example.Player", NULL, NULL) != NULL);
     CHECK(OWNER(NULL, "250", "900007", "org.example.Player", NULL, NULL) == NULL);
     // A nested (sandboxed) Diddy: credential PIDs mean other processes here and are not used.
     Self nested = { "diddy", "machine-a", "host-a", 0 };
     o = (Owner){ NULL, "150", "260", "diddy", NULL, NULL };
-    CHECK(exclusion(&o, &nested, fake_place, NULL) != NULL);
+    CHECK(exclusion(&o, &nested, fake_place, fake_runs, NULL) != NULL);
     o = (Owner){ NULL, "250", "150", "firefox", NULL, NULL };
-    CHECK(exclusion(&o, &nested, fake_place, NULL) == NULL);
+    CHECK(exclusion(&o, &nested, fake_place, fake_runs, NULL) == NULL);
     // Namespace unknown: either PID in the tree excludes, as before.
     Self unsure = { "diddy", "machine-a", "host-a", -1 };
     o = (Owner){ NULL, "150", "260", "x", NULL, NULL };
-    CHECK(exclusion(&o, &unsure, fake_place, NULL) != NULL);
+    CHECK(exclusion(&o, &unsure, fake_place, fake_runs, NULL) != NULL);
     o = (Owner){ NULL, "250", "150", "x", NULL, NULL };
-    CHECK(exclusion(&o, &unsure, fake_place, NULL) != NULL);
+    CHECK(exclusion(&o, &unsure, fake_place, fake_runs, NULL) != NULL);
     // "NSpid:" values
     CHECK(nspid_levels("\t4242\n") == 1);
     CHECK(nspid_levels("\t4242\t17\n") == 2);
@@ -146,6 +160,7 @@ static int test_ownership(void) {
     CHECK(proc_place(getpid(), &root) == PID_IN_TREE);
     long self_root = getpid();
     CHECK(proc_place(1, &self_root) == PID_OUTSIDE);
+    CHECK(proc_runs(getpid(), "definitely-not-this-binary") == 0);
     CHECK(proc_place(0x7ffffff0, &self_root) == PID_UNKNOWN);
     return 0;
 }

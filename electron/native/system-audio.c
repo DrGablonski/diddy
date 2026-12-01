@@ -251,7 +251,7 @@ static void consider(pa_context *ctx, OwnerRequest *req, pa_proplist *client) {
         prop(req->props, client, PA_PROP_APPLICATION_PROCESS_MACHINE_ID),
         prop(req->props, client, PA_PROP_APPLICATION_PROCESS_HOST),
     };
-    const char *reason = exclusion(&owner, &self, proc_place, &excluded_pid);
+    const char *reason = exclusion(&owner, &self, proc_place, proc_runs, &excluded_pid);
     if (reason && !already_logged(req->index + 1)) {
         char app[64], binary[64], pid[24], sec[24];
         copy_text(app, sizeof(app), pa_proplist_gets(req->props, PA_PROP_APPLICATION_NAME));

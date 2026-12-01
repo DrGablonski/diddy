@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define RATE 48000
 #define CHANNELS 2
@@ -100,6 +101,8 @@ static unsigned blocks_due(uint64_t *deadline, uint64_t now) {
 typedef enum { PID_IN_TREE, PID_OUTSIDE, PID_UNKNOWN } PidPlace;
 /** Where `pid` is relative to Diddy's process tree, as far as this PID namespace can tell. */
 typedef PidPlace (*PidLookup)(long pid, void *context);
+/** Whether process `pid` runs `binary` (basename): 1 yes, 0 no, -1 cannot tell. */
+typedef int (*PidBinary)(long pid, const char *binary);
 
 /** What the sound server says about a playback stream (any field may be NULL). */
 typedef struct {
@@ -147,7 +150,7 @@ static int differs(const char *a, const char *b) { return a && *a && b && *b && 
  * namespace cannot see (Flatpak or Snap apps report PIDs of their own namespace, and a sandboxed
  * Diddy sees none of the host's) no longer excludes a stream unless nothing else tells it apart.
  */
-static const char *exclusion(const Owner *o, const Self *self, PidLookup where, void *context) {
+static const char *exclusion(const Owner *o, const Self *self, PidLookup where, PidBinary runs, void *context) {
     static const char *tree = "part of Diddy's process tree";
     if (o->app_id && !strncmp(o->app_id, "app.diddy.desktop", 17)) return "Diddy's own stream";
     long credential = parse_pid(o->sec_pid), reported = parse_pid(o->pid);
@@ -157,7 +160,16 @@ static const char *exclusion(const Owner *o, const Self *self, PidLookup where, 
         // of Diddy's (it must not exclude a foreign app the credentials place elsewhere).
         PidPlace place = where(credential, context);
         if (place == PID_IN_TREE) return tree;
-        if (place == PID_OUTSIDE) return NULL;
+        if (place == PID_OUTSIDE) {
+            // A proxy such as pipewire-pulse connects on behalf of its clients: the credentials are
+            // then the proxy's, and the reported PID is the real client (Chromium's audio process).
+            // A reported PID in Diddy's tree counts when that process runs the binary the stream
+            // names; a sandboxed app's colliding PID names its own binary, not Diddy's process.
+            if (reported && where(reported, context) == PID_IN_TREE && o->binary && *o->binary
+                && runs(reported, o->binary) != 0)
+                return tree;
+            return NULL;
+        }
     } else if (credential && self->credentials < 0) {
         // Namespace unknown: either PID in the tree excludes (fail closed).
         if (where(credential, context) == PID_IN_TREE) return tree;
@@ -173,6 +185,30 @@ static const char *exclusion(const Owner *o, const Self *self, PidLookup where, 
         return "owner unknown (no visible process, no binary name)";
     if (!strcmp(o->binary, self->binary)) return "process not visible here, binary is Diddy's";
     return NULL;
+}
+
+/** PidBinary over /proc: the basename of /proc/<pid>/exe, else the (15-char) comm name. */
+static int proc_runs(long pid, const char *binary) {
+    char path[64], target[4096];
+    snprintf(path, sizeof(path), "/proc/%ld/exe", pid);
+    ssize_t n = readlink(path, target, sizeof(target) - 1);
+    if (n > 0) {
+        target[n] = 0;
+        // A replaced binary reads "<path> (deleted)".
+        char *deleted = strstr(target, " (deleted)");
+        if (deleted && !deleted[10]) *deleted = 0;
+        const char *base = strrchr(target, '/');
+        return !strcmp(base ? base + 1 : target, binary);
+    }
+    snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+    FILE *file = fopen(path, "r");
+    if (!file) return -1;
+    char comm[64] = { 0 };
+    int read = fgets(comm, sizeof(comm), file) != NULL;
+    fclose(file);
+    if (!read) return -1;
+    comm[strcspn(comm, "\n")] = 0;
+    return !strncmp(comm, binary, 15);
 }
 
 /** Walks /proc parents from `pid`. `context` points to the root PID (long) of Diddy's tree. */
