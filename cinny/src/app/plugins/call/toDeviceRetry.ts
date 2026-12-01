@@ -207,14 +207,23 @@ export const callKeySlot = (raw: RawToDevice): string | undefined => {
 /** One call membership as the client sees it (matrix-js-sdk `CallMembership`). */
 export type RtcMemberRef = { userId: string; deviceId: string; memberId: string };
 
+/**
+ * Where a call key stands against the memberships of its device:
+ * - `current`: its membership runs; also keys without `member.id`, other messages, and keys of a
+ *   membership not seen yet (the new one may arrive before its membership);
+ * - `replaced`: the device runs another membership now (a rejoin with a new `member.id`, R3):
+ *   the key is old and must never reach the page;
+ * - `ended`: its membership ended and the device has none now. Android and iOS rejoin with the
+ *   same `member.id`, so this may be the fresh key of a rejoin whose membership is still on its
+ *   way (Q1): it waits for the next membership change or a short time (`createEndedKeyHold`).
+ */
+export type KeyMembership = 'current' | 'replaced' | 'ended';
+
 export type MembershipHistory = {
   /** The memberships of the call now (on every change). */
   update: (members: RtcMemberRef[]) => void;
-  /**
-   * A call key whose `member.id` belongs to a membership of its device that has been replaced or
-   * ended (R3). Keys without `member.id`, and keys of a membership not seen yet (the new one may
-   * arrive before its membership), are never outdated.
-   */
+  classifyKey: (raw: RawToDevice) => KeyMembership;
+  /** Shorthand for `classifyKey(raw) === 'replaced'`: the only keys that are dropped for good. */
   isOutdatedKey: (raw: RawToDevice) => boolean;
   clear: () => void;
 };
@@ -226,12 +235,26 @@ const deviceKey = (userId: string, deviceId: string) => JSON.stringify([userId, 
  * Matrix 2.0 mode the bundled Element Call builds the LiveKit identity from `member.id`, and it
  * adds every key to the device's *current* membership. A late key of the old membership would
  * therefore replace the right key of the new one, and the device stays silent or black until
- * its next key change. Only memberships seen to end are counted as old.
+ * its next key change. A key is old only when its membership was seen to end *and* the device
+ * runs another one now; a membership that only ended may come back with the same `member.id`
+ * (Android and iOS), see `KeyMembership`.
  */
 export const createMembershipHistory = (maxRetired = 500): MembershipHistory => {
   let current = new Map<string, string>();
   const retired = new Set<string>();
   const retiredKey = (device: string, memberId: string) => JSON.stringify([device, memberId]);
+  const classifyKey = (raw: RawToDevice): KeyMembership => {
+    if (raw.type !== CALL_KEYS_EVENT_TYPE) return 'current';
+    const { member } = (raw.content ?? {}) as CallKeysContent;
+    const device = member?.claimed_device_id;
+    if (typeof member?.id !== 'string' || typeof device !== 'string' || !raw.sender) {
+      return 'current';
+    }
+    const key = deviceKey(raw.sender, device);
+    const now = current.get(key);
+    if (now === member.id || !retired.has(retiredKey(key, member.id))) return 'current';
+    return now === undefined ? 'ended' : 'replaced';
+  };
   return {
     update: (members) => {
       const next = new Map<string, string>();
@@ -248,17 +271,60 @@ export const createMembershipHistory = (maxRetired = 500): MembershipHistory => 
       if (excess > 0) [...retired].slice(0, excess).forEach((k) => retired.delete(k));
       current = next;
     },
-    isOutdatedKey: (raw) => {
-      if (raw.type !== CALL_KEYS_EVENT_TYPE) return false;
-      const { member } = (raw.content ?? {}) as CallKeysContent;
-      const device = member?.claimed_device_id;
-      if (typeof member?.id !== 'string' || typeof device !== 'string' || !raw.sender) return false;
-      const key = deviceKey(raw.sender, device);
-      return current.get(key) !== member.id && retired.has(retiredKey(key, member.id));
-    },
+    classifyKey,
+    isOutdatedKey: (raw) => classifyKey(raw) === 'replaced',
     clear: () => {
       current = new Map();
       retired.clear();
+    },
+  };
+};
+
+/** How long a key of an ended membership waits for the device's next membership (Q1). */
+export const ENDED_KEY_HOLD_MS = 4000;
+
+export type EndedKeyHold<T> = {
+  hold: (message: T, now: number) => void;
+  /**
+   * Looks at the held keys again (a membership change, or the timer): a key whose device now runs
+   * another membership is dropped, one whose membership is back or whose wait is over is handed
+   * on, in arrival order. The rest keeps waiting.
+   */
+  release: (now: number, classify: (message: T) => KeyMembership) => { deliver: T[]; drop: T[] };
+  nextDueAt: () => number | undefined;
+  size: () => number;
+  clear: () => void;
+};
+
+/**
+ * Keys of an ended membership (see `KeyMembership`). Never dropped just because their membership
+ * ended: after the wait they go to the page, which keeps keys of devices without a membership
+ * until one arrives.
+ */
+export const createEndedKeyHold = <T>(waitMs = ENDED_KEY_HOLD_MS, max = 100): EndedKeyHold<T> => {
+  let held: { message: T; until: number }[] = [];
+  return {
+    hold: (message, now) => {
+      held.push({ message, until: now + waitMs });
+      // a page that never gets memberships must not collect keys forever: the oldest go on early
+      if (held.length > max) held = held.slice(held.length - max);
+    },
+    release: (now, classify) => {
+      const deliver: T[] = [];
+      const drop: T[] = [];
+      held = held.filter((entry) => {
+        const state = classify(entry.message);
+        if (state === 'replaced') drop.push(entry.message);
+        else if (state === 'current' || now >= entry.until) deliver.push(entry.message);
+        else return true;
+        return false;
+      });
+      return { deliver, drop };
+    },
+    nextDueAt: () => (held.length === 0 ? undefined : Math.min(...held.map((e) => e.until))),
+    size: () => held.length,
+    clear: () => {
+      held = [];
     },
   };
 };

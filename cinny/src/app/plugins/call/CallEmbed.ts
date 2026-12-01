@@ -60,7 +60,9 @@ import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
 import {
   CALL_KEYS_EVENT_TYPE,
   callKeySlot,
+  createEndedKeyHold,
   createMembershipHistory,
+  KeyMembership,
   createToDeviceRetry,
   isCallKeyForOtherRoom,
   ToDeviceRetry,
@@ -134,6 +136,11 @@ export class CallEmbed {
   private readonly membershipHistory = createMembershipHistory();
 
   private toDeviceRetryTimer?: number;
+
+  /** Keys of an ended membership, waiting for the device's next one (Q1, toDeviceRetry.ts). */
+  private readonly endedKeys = createEndedKeyHold<{ raw: IRoomEvent; encrypted: boolean }>();
+
+  private endedKeysTimer?: number;
 
   static getIntent(dm: boolean, ongoing: boolean, video?: boolean): ElementCallIntent {
     if (dm && ongoing) {
@@ -289,12 +296,18 @@ export class CallEmbed {
     this.disposables.push(this.listenEvent('ready', () => this.retryToDevice(true)));
     this.disposables.push(() => {
       window.clearTimeout(this.toDeviceRetryTimer);
+      window.clearTimeout(this.endedKeysTimer);
       this.toDeviceRetry.clear();
       this.membershipHistory.clear();
+      this.endedKeys.clear();
     });
     // Every membership change, so a membership that ended between two looks still counts as old.
     const rtcSession = mx.matrixRTC.getRoomSession(room);
-    const onMemberships = () => this.refreshMemberships();
+    const onMemberships = () => {
+      this.refreshMemberships();
+      // a rejoin's membership arrived: its key that came first goes to the page now (Q1)
+      this.releaseEndedKeys();
+    };
     rtcSession.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
     this.disposables.push(() =>
       rtcSession.off(MatrixRTCSessionEvent.MembershipsChanged, onMemberships)
@@ -632,19 +645,64 @@ export class CallEmbed {
       diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} is for another room, ignored`);
       return;
     }
+    const message = { raw, encrypted: ev.isEncrypted() };
+    const membership = this.classifyCallKey(raw);
     // A late key of a membership the device has replaced (fast rejoin): the page would set it for
     // the new membership and push out the right key (R3).
-    if (this.isOutdatedCallKey(raw)) {
+    if (membership === 'replaced') {
       diag(
         `call to-device ${raw.type} from ${raw.sender ?? '?'} is for an old membership, ignored`
       );
       return;
     }
-    if (this.heldToDevice.hold({ raw, encrypted: ev.isEncrypted() })) {
-      diag(`call to-device ${ev.getType()} held until the call page may receive it`);
+    // Its membership ended and none runs now: Android and iOS rejoin with the same member.id, so
+    // this may be the fresh key of a rejoin whose membership is still on its way. It waits for the
+    // next membership change or a short time, and is never dropped for that alone (Q1).
+    if (membership === 'ended') {
+      diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} waits for its membership`);
+      this.endedKeys.hold(message, Date.now());
+      this.scheduleEndedKeys();
       return;
     }
-    await this.handToPage(this.toDeviceRetry.track({ raw, encrypted: ev.isEncrypted() }));
+    await this.forwardToDevice(message);
+  }
+
+  /** Hands a message on: held while the page may not receive it yet, else to the page. */
+  private async forwardToDevice(message: { raw: IRoomEvent; encrypted: boolean }): Promise<void> {
+    if (this.heldToDevice.hold(message)) {
+      diag(`call to-device ${message.raw.type} held until the call page may receive it`);
+      return;
+    }
+    await this.handToPage(this.toDeviceRetry.track(message));
+  }
+
+  private releaseEndedKeys(): void {
+    if (this.disposed || this.endedKeys.size() === 0) return;
+    const { deliver, drop } = this.endedKeys.release(Date.now(), (m) =>
+      this.classifyCallKey(m.raw)
+    );
+    if (drop.length > 0) {
+      diag(`call to-device: ${drop.length} waiting key(s) of a replaced membership dropped`);
+    }
+    if (deliver.length > 0) {
+      diag(`call to-device: handing ${deliver.length} waiting key(s) to the call page`);
+      deliver.reduce(
+        (previous, message) => previous.then(() => this.forwardToDevice(message)),
+        Promise.resolve()
+      );
+    }
+    this.scheduleEndedKeys();
+  }
+
+  private scheduleEndedKeys(): void {
+    window.clearTimeout(this.endedKeysTimer);
+    this.endedKeysTimer = undefined;
+    const next = this.endedKeys.nextDueAt();
+    if (next === undefined || this.disposed) return;
+    this.endedKeysTimer = window.setTimeout(
+      () => this.releaseEndedKeys(),
+      Math.max(0, next - Date.now())
+    );
   }
 
   /**
@@ -713,10 +771,15 @@ export class CallEmbed {
     }
   }
 
-  private isOutdatedCallKey(raw: IRoomEvent): boolean {
-    if (raw.type !== CALL_KEYS_EVENT_TYPE) return false;
+  private classifyCallKey(raw: IRoomEvent): KeyMembership {
+    if (raw.type !== CALL_KEYS_EVENT_TYPE) return 'current';
     this.refreshMemberships();
-    return this.membershipHistory.isOutdatedKey(raw);
+    return this.membershipHistory.classifyKey(raw);
+  }
+
+  /** Only a key of a replaced membership is outdated; one of an ended membership is not (Q1). */
+  private isOutdatedCallKey(raw: IRoomEvent): boolean {
+    return this.classifyCallKey(raw) === 'replaced';
   }
 
   private scheduleToDeviceRetry(): void {
