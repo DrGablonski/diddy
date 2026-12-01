@@ -239,6 +239,7 @@ object CallManager {
         } catch (e: Exception) {
             DiagLog.write("call: join failed: ${e.friendlyMessage}")
             if (e !is kotlinx.coroutines.CancellationException) error = e.friendlyMessage
+            // Local media end at once; the membership is ended in the background (CallSession.disconnect).
             session.disconnect()
             if (current === session) {
                 current = null
@@ -261,10 +262,15 @@ object CallManager {
         leave(only = session)
     }
 
-    /** Leaves the running call; with [only], just when that call is still the running one. */
+    /**
+     * Leaves the running call; with [only], just when that call is still the running one. Returns
+     * once media and the service stopped; the Matrix cleanup (the computer's status, the
+     * membership's `{}`) goes on outside the call switch, bounded per request, so a slow
+     * homeserver never holds up a hang-up (also from the notification) or the next call.
+     */
     suspend fun leave(silently: Boolean = false, only: CallSession? = null) = switching.withLock { leaveLocked(silently, only) }
 
-    private suspend fun leaveLocked(silently: Boolean, only: CallSession?) {
+    private fun leaveLocked(silently: Boolean, only: CallSession?) {
         val session = current ?: return
         if (only != null && session !== only) return
         current = null

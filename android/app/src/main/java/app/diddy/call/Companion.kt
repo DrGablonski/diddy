@@ -61,11 +61,14 @@ object CompanionProtocol {
     fun deadline(request: Request, receivedAt: Long): Long = receivedAt + msLeft(request, receivedAt, receivedAt)
 
     /**
-     * Camera, microphone or screen of a companion call may start: the computer still waits and has
-     * not called it off (`end`). Ending the last call or a slow connect can outlast the deadline
-     * after "Join" was tapped (ios CompanionProtocol.mayStartMedia).
+     * Camera, microphone or screen of a companion call may start: the computer has not called it
+     * off (`end`, also before or while joining), and while the join is pending (not [active] yet:
+     * still connecting, the first status not out) it still waits. Ending the last call, a slow
+     * connect or the share dialog can outlast the deadline after "Join" was tapped (ios
+     * CompanionProtocol.mayStartMedia). Once the companion runs, the watchdog decides instead.
      */
-    fun mayStartMedia(deadline: Long, cancelled: Boolean, now: Long): Boolean = !cancelled && now < deadline
+    fun mayStartMedia(deadline: Long, cancelled: Boolean, now: Long, active: Boolean = false): Boolean =
+        !cancelled && (active || now < deadline)
 
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
     /** [sentAt]: when the computer sent it (`sent_at`, ms since 1970); older computers do not say. */
@@ -81,7 +84,8 @@ object CompanionProtocol {
         if (!version1(c)) return null
         val id = text(c["request_id"], 64) ?: return null
         val roomId = text(c["room_id"], 255)?.takeIf { it.startsWith("!") } ?: return null
-        val deviceId = text(c["device_id"], 255) ?: return null
+        // One device: `*` would send our answers to every device of the account.
+        val deviceId = text(c["device_id"], 255)?.takeIf { CallLogic.concreteDevice(it) } ?: return null
         val media = Media(c["camera"] as? Boolean ?: false, c["microphone"] as? Boolean ?: false, c["screen"] as? Boolean ?: false)
         if (!media.camera && !media.microphone && !media.screen) return null
         val sentAt = (c["sent_at"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0 }?.toLong()
@@ -127,9 +131,12 @@ object CompanionService {
     /** Requests the computer called off (`end`), also before this phone joined for them. */
     private val cancelled = ArrayDeque<String>()
 
-    /** The computer still waits for this role's answer and has not called it off. */
-    fun mayStartMedia(role: CompanionRole): Boolean =
-        CompanionProtocol.mayStartMedia(role.deadline, cancelled.contains(role.requestId), System.currentTimeMillis())
+    /** The computer has not called it off and, unless the companion already runs ([active]), still waits. */
+    fun mayStartMedia(role: CompanionRole, active: Boolean = false): Boolean =
+        CompanionProtocol.mayStartMedia(role.deadline, cancelled.contains(role.requestId), System.currentTimeMillis(), active)
+
+    /** The computer called this request off (`end`). */
+    fun isCancelled(role: CompanionRole): Boolean = cancelled.contains(role.requestId)
 
     fun attach(account: MatrixAccount) {
         if (handles.containsKey(account.id)) return
