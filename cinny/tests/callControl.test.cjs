@@ -439,3 +439,100 @@ test('deafen always asks for the microphone off, also when it is reported off al
   await wait(5);
   assert.deepEqual(sent, [{ audio_enabled: false, video_enabled: false }]);
 });
+
+const sessionModule = (() => {
+  const out = ts.transpileModule(
+    fs.readFileSync(path.join(__dirname, '../src/app/plugins/agentVoice/session.ts'), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2016 } }
+  ).outputText;
+  const mod = {};
+  vm.runInNewContext(out, { exports: mod });
+  return mod;
+})();
+
+/** The agent voice microphone of AgentVoiceSync.tsx, over a real CallControl. */
+const agentMic = (control) => ({
+  isLive: () => control.wantedMicrophone,
+  isOpen: () => control.microphone,
+  setLive: (live) => {
+    control.setMicrophone(live);
+  },
+  isDeafened: () => !control.sound,
+  setDeafened: (deafened) => {
+    if (control.sound === deafened) control.toggleSound(true);
+  },
+  hold: (held) => control.holdMicrophone(held),
+});
+
+const agentSession = (control) => {
+  const timers = [];
+  const mic = agentMic(control); // one stable object per call, as in AgentVoiceSync.tsx
+  const session = new sessionModule.AgentVoiceSession({
+    timers: { set: (run) => timers.push(run), clear: () => {} },
+    getMic: () => mic,
+    muteMode: () => 'mute',
+    onActiveChange: () => {},
+  });
+  return session;
+};
+
+test('agent voice after the restart off-echo: the restart does not open the mic mid-dictation (R1)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control, diagnostics } = setup({ call: recordingCall(sent), state });
+  const echo = (on) =>
+    control.onMediaState({ detail: { data: { audio_enabled: on, video_enabled: false } } });
+  const restart = control.restartMicrophone();
+  await until(() => sent.length === 1);
+  echo(false); // the page confirms the restart's temporary off
+  assert.equal(control.wantedMicrophone, true, "the restart's off is not your wish");
+  const session = agentSession(control);
+  session.set('hotkey', true); // dictation starts
+  await restart;
+  await wait(10);
+  assert.ok(
+    sent.slice(1).every((s) => s.audio_enabled === false),
+    `no request to open the microphone during the dictation: ${JSON.stringify(sent)}`
+  );
+  assert.ok(diagnostics.some((d) => /microphone restart not finished/.test(d)));
+  // the dictation ends: your microphone comes back
+  session.reset();
+  await wait(10);
+  assert.equal(sent[sent.length - 1].audio_enabled, true);
+});
+
+test('agent voice holds the microphone: a waiting restart does not re-enable it (R1)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const restart = control.restartMicrophone();
+  await until(() => sent.length === 1);
+  control.holdMicrophone(true); // e.g. mode "off" never sends a request, the hold alone blocks
+  await restart;
+  await wait(10);
+  assert.deepEqual(
+    sent.map((s) => s.audio_enabled),
+    [false]
+  );
+  control.holdMicrophone(false);
+});
+
+test('deafen after the restart off-echo: undeafen brings the microphone back (R1)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (on) =>
+    control.onMediaState({ detail: { data: { audio_enabled: on, video_enabled: false } } });
+  const restart = control.restartMicrophone();
+  await until(() => sent.length === 1);
+  echo(false); // the page confirms the restart's temporary off
+  control.toggleSound(true); // deafen
+  await restart;
+  await wait(10);
+  assert.equal(control.sound, false, 'still fully muted');
+  assert.ok(!sent.some((s) => s.audio_enabled), 'the restart did not switch the microphone on');
+  control.toggleSound(true); // undeafen
+  await wait(10);
+  assert.equal(control.sound, true);
+  assert.equal(sent[sent.length - 1].audio_enabled, true, 'the microphone you had on is back');
+});

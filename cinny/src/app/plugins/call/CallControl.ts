@@ -52,6 +52,17 @@ export class CallControl extends EventEmitter implements CallControlState {
   private requestedMicrophone: boolean | undefined;
 
   /**
+   * Your own microphone wish: mute keys, push-to-talk, agent voice, deafen. Diddy's automatic
+   * requests (the off and on of a microphone restart, a re-mute while deafened) never change it,
+   * so a restart's temporary "off" is not taken as your wish (R1). The confirmed device state is
+   * `state.microphone`; the request on its way is `requestedMicrophone`.
+   */
+  private userMicrophone: boolean | undefined;
+
+  /** Agent voice holds the microphone: no automatic re-enable while it talks to the agent. */
+  private agentHold = false;
+
+  /**
    * Whether that request came from Diddy itself (microphone restart, re-mute) rather than from
    * you. Only your own "on" may lift the full mute when its echo arrives (deafenGuard.ts).
    */
@@ -144,7 +155,15 @@ export class CallControl extends EventEmitter implements CallControlState {
    * asked yet. Unlike `microphone` it changes at once, not only with the page's echo.
    */
   public get wantedMicrophone(): boolean {
-    return this.requestedMicrophone ?? this.state.microphone;
+    return this.userMicrophone ?? this.state.microphone;
+  }
+
+  /**
+   * Agent voice holds the microphone while you talk to the agent. A microphone restart that is
+   * still waiting does not switch it on again meanwhile (R1).
+   */
+  public holdMicrophone(held: boolean): void {
+    this.agentHold = held;
   }
 
   public get video(): boolean {
@@ -243,6 +262,7 @@ export class CallControl extends EventEmitter implements CallControlState {
   ): Promise<boolean> {
     this.requestedMicrophone = state.audio_enabled;
     this.requestIsAutomatic = automatic;
+    if (!automatic) this.userMicrophone = state.audio_enabled;
     this.mediaRequests += 1;
     try {
       await this.call.transport.send(ElementWidgetActions.DeviceMute, state);
@@ -405,19 +425,23 @@ export class CallControl extends EventEmitter implements CallControlState {
   public async restartMicrophone(): Promise<void> {
     if (this.restarting || this.disposed || !this.microphone || !this.sound) return;
     this.restarting = true;
+    // The restart's own off and on are automatic: your wish stays what it was (on).
+    this.userMicrophone ??= this.microphone;
     const wait = (ms: number) =>
       new Promise<void>((resolve) => {
         window.setTimeout(resolve, ms);
       });
     const withTimeout = (promise: Promise<unknown>) => Promise.race([promise, wait(2000)]);
     try {
-      const off = this.setMicrophone(false);
+      const off = this.setMediaState({ audio_enabled: false, video_enabled: this.video }, true);
       const ticket = this.mediaRequests;
       await withTimeout(off);
       await wait(250);
       const reason = restartAbortReason({
         disposed: this.disposed,
         sound: this.sound,
+        held: this.agentHold,
+        wanted: this.wantedMicrophone,
         requestsSince: this.mediaRequests - ticket,
       });
       if (reason) {

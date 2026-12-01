@@ -41,4 +41,17 @@ test('a microphone restart switches back on only when nothing changed in between
   assert.match(mod.restartAbortReason({ disposed: true, sound: true, requestsSince: 0 }), /ended/);
   assert.match(mod.restartAbortReason({ disposed: false, sound: false, requestsSince: 0 }), /fully muted/);
   assert.match(mod.restartAbortReason({ disposed: false, sound: true, requestsSince: 1 }), /switched/);
+  // R1: agent voice holds the microphone, or your own wish is off
+  assert.match(
+    mod.restartAbortReason({ disposed: false, sound: true, held: true, requestsSince: 0 }),
+    /agent voice/
+  );
+  assert.match(
+    mod.restartAbortReason({ disposed: false, sound: true, wanted: false, requestsSince: 0 }),
+    /you muted/
+  );
+  assert.equal(
+    mod.restartAbortReason({ disposed: false, sound: true, held: false, wanted: true, requestsSince: 0 }),
+    undefined
+  );
 });
