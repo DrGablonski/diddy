@@ -39,5 +39,45 @@ check(!C.accepts(sender: "@other:hs", ownUserId: "@me:hs", encrypted: true, requ
 check(!C.accepts(sender: "@me:hs", ownUserId: "@me:hs", encrypted: false, requestDevice: "DESK", ownDeviceId: "PHONE"), "unencrypted refused")
 check(!C.accepts(sender: "@me:hs", ownUserId: "@me:hs", encrypted: true, requestDevice: "PHONE", ownDeviceId: "PHONE"), "own device refused")
 
+// requests the computer no longer waits for
+let fresh = C.parseRequest(#"{"v":1,"request_id":"r","room_id":"!a:b","device_id":"D","camera":true,"sent_at":1700000000000}"#)!
+check(fresh.sentAtMs == 1_700_000_000_000, "sent_at read")
+check(C.parseRequest(#"{"v":1,"request_id":"r","room_id":"!a:b","device_id":"D","camera":true,"sent_at":"x"}"#)?.sentAtMs == nil, "bad sent_at ignored")
+let sent = 1_700_000_000.0
+check(!C.requestExpired(fresh, receivedAt: sent + 1, now: sent + 60), "a minute old: still open")
+check(C.requestExpired(fresh, receivedAt: sent + 1, now: sent + 1 + C.answerSeconds), "open as long as the computer waits")
+check(C.requestExpired(fresh, receivedAt: sent + 600, now: sent + 601), "delivered on a late sync: expired")
+check(!C.requestExpired(fresh, receivedAt: sent + 20, now: sent + 21), "slightly late delivery is fine")
+check(!C.requestExpired(fresh, receivedAt: sent - 3600, now: sent - 3599) , "computer clock an hour ahead: sent_at ignored")
+check(C.requestExpired(fresh, receivedAt: sent - 3600, now: sent - 3600 + C.answerSeconds), "then the phone's own time counts")
+let undated = C.parseRequest(#"{"v":1,"request_id":"r","room_id":"!a:b","device_id":"D","camera":true}"#)!
+check(!C.requestExpired(undated, receivedAt: 100, now: 219), "older computer: phone time, still open")
+check(C.requestExpired(undated, receivedAt: 100, now: 220), "older computer: phone time, expired")
+check(C.secondsLeft(undated, receivedAt: 100, now: 130) == 90, "seconds left from phone time")
+check(C.secondsLeft(fresh, receivedAt: sent + 100, now: sent + 100) == C.answerSeconds + C.clockSlackSeconds - 100, "seconds left from sent_at")
+check(C.secondsLeft(fresh, receivedAt: sent + 600, now: sent + 600) == 0, "nothing left when expired")
+
+// is the computer still in the call?
+check(C.isComputer(identity: "@me:hs:DESK", ownUserId: "@me:hs", deviceId: "DESK"), "legacy identity matches")
+check(!C.isComputer(identity: "@me:hs:PHONE", ownUserId: "@me:hs", deviceId: "DESK"), "other device")
+check(C.computerPresent(inLiveKit: true, inMemberships: false, seenInLiveKit: false) == true, "in LiveKit")
+check(C.computerPresent(inLiveKit: false, inMemberships: true, seenInLiveKit: true) == false, "left LiveKit, membership lingers: gone")
+check(C.computerPresent(inLiveKit: false, inMemberships: true, seenInLiveKit: false) == true, "hashed identity: membership decides")
+check(C.computerPresent(inLiveKit: false, inMemberships: false, seenInLiveKit: false) == false, "no membership: gone")
+check(C.computerPresent(inLiveKit: false, inMemberships: nil, seenInLiveKit: false) == nil, "unknown")
+
+var watch = C.ComputerWatch(startedAt: 0)
+check(!watch.observe(present: false, at: 30), "not there yet")
+check(!watch.observe(present: nil, at: 70), "unknown decides nothing")
+check(watch.observe(present: false, at: C.ComputerWatch.appearSeconds), "never appeared: leave")
+watch = C.ComputerWatch(startedAt: 0)
+check(!watch.observe(present: true, at: 5), "there")
+check(!watch.observe(present: false, at: 500), "gone, grace starts")
+check(!watch.observe(present: true, at: 505), "back after a reconnect")
+check(!watch.observe(present: false, at: 600), "gone again")
+check(!watch.observe(present: false, at: 609), "within the grace")
+check(watch.observe(present: false, at: 610), "gone for the grace: leave")
+check(C.ComputerWatch.graceSeconds < 30, "a crashed computer is noticed faster than before")
+
 if failures > 0 { print("\(failures) companion check(s) failed"); exit(1) }
 print("companion checks passed")

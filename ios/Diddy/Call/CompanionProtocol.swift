@@ -25,6 +25,8 @@ enum CompanionProtocol {
         var roomName: String
         var deviceId: String
         var media: Media
+        /// When the computer sent it (`sent_at`, ms since 1970); older computers do not say.
+        var sentAtMs: Double? = nil
     }
 
     /// The computer changes what the phone sends, or ends it.
@@ -45,8 +47,37 @@ enum CompanionProtocol {
                           microphone: content["microphone"] as? Bool ?? false,
                           screen: content["screen"] as? Bool ?? false)
         guard media.camera || media.microphone || media.screen else { return nil }
+        let sentAt = (content["sent_at"] as? NSNumber)?.doubleValue
         return Request(id: id, roomId: roomId, roomName: text(content["room_name"], max: 200) ?? "",
-                       deviceId: deviceId, media: media)
+                       deviceId: deviceId, media: media,
+                       sentAtMs: sentAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
+    }
+
+    /// The computer stops waiting for an answer after this long (companion.ts `COMPANION_ANSWER_MS`).
+    /// A request answered later would start camera or microphone for nobody.
+    static let answerSeconds: Double = 120
+    /// Clocks of two devices differ a little; `sent_at` is trusted only within this.
+    static let clockSlackSeconds: Double = 30
+
+    /// The request is too old to answer: on this phone longer than the computer waits, or (when the
+    /// computer said when it sent it) sent longer ago than that, e.g. delivered on a late sync.
+    /// A `sent_at` far in the future comes from a wrong clock and is ignored. Times in seconds.
+    static func requestExpired(_ request: Request, receivedAt: Double, now: Double) -> Bool {
+        if now - receivedAt >= answerSeconds { return true }
+        guard let sentAtMs = request.sentAtMs else { return false }
+        let sentAt = sentAtMs / 1000
+        if sentAt - now > clockSlackSeconds { return false }
+        return now - sentAt >= answerSeconds + clockSlackSeconds
+    }
+
+    /// Seconds until the request expires (0 when it has), to close the question on the phone then.
+    static func secondsLeft(_ request: Request, receivedAt: Double, now: Double) -> Double {
+        if requestExpired(request, receivedAt: receivedAt, now: now) { return 0 }
+        var left = answerSeconds - (now - receivedAt)
+        if let sentAtMs = request.sentAtMs, sentAtMs / 1000 - now <= clockSlackSeconds {
+            left = min(left, answerSeconds + clockSlackSeconds - (now - sentAtMs / 1000))
+        }
+        return max(0, left)
     }
 
     static func parseControl(_ json: String) -> Control? {
@@ -75,6 +106,52 @@ enum CompanionProtocol {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: content, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The computer's LiveKit identity in Element Call's legacy mode: "@you:server:DEVICE".
+    static func isComputer(identity: String, ownUserId: String, deviceId: String) -> Bool {
+        identity == "\(ownUserId):\(deviceId)"
+    }
+
+    /// Whether the computer is in the call right now, from what this phone can see: its LiveKit
+    /// participant (when its identity is the legacy one) and its Matrix call membership (`nil`:
+    /// not readable right now). Once the computer was found in LiveKit, LiveKit decides: a crashed
+    /// computer keeps its membership for a while, but leaves LiveKit. Until then (an identity
+    /// this phone cannot map, e.g. a hashed one) the membership decides. `nil`: unknown.
+    static func computerPresent(inLiveKit: Bool, inMemberships: Bool?, seenInLiveKit: Bool) -> Bool? {
+        if inLiveKit { return true }
+        if seenInLiveKit { return false }
+        return inMemberships
+    }
+
+    /// When this phone leaves because its computer is not in the call (any more): never appeared
+    /// within `appearSeconds` after joining, or gone for `graceSeconds` after it was there. The
+    /// grace covers a short reconnect of the computer. Times in seconds.
+    struct ComputerWatch: Equatable {
+        static let appearSeconds: Double = 60
+        static let graceSeconds: Double = 10
+
+        let startedAt: Double
+        private(set) var seen = false
+        private(set) var missingSince: Double?
+
+        init(startedAt: Double) {
+            self.startedAt = startedAt
+        }
+
+        /// One look at the call (`present` nil: unknown, nothing changes). True: leave now.
+        mutating func observe(present: Bool?, at now: Double) -> Bool {
+            guard let present else { return false }
+            if present {
+                seen = true
+                missingSince = nil
+                return false
+            }
+            guard seen else { return now - startedAt >= Self.appearSeconds }
+            let since = missingSince ?? now
+            missingSince = since
+            return now - since >= Self.graceSeconds
+        }
     }
 
     /// Only your own other devices may ask, and only encrypted (the sender is then attested).

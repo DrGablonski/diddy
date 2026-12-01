@@ -25,6 +25,12 @@ test('the request carries room, computer and what to send', () => {
     plain(mod.makeCompanionRequest('r1', '!a:hs', 'Gaming', 'DESK', { camera: true, microphone: false, screen: true })),
     { v: 1, request_id: 'r1', room_id: '!a:hs', room_name: 'Gaming', device_id: 'DESK', camera: true, microphone: false, screen: true }
   );
+  assert.equal(
+    plain(mod.makeCompanionRequest('r1', '!a:hs', 'Gaming', 'DESK', { camera: true, microphone: false, screen: false }, 1700000000000.4)).sent_at,
+    1700000000000,
+    'the phone can tell how old the request is'
+  );
+  assert.equal(mod.COMPANION_ANSWER_MS, 120000, 'iOS CompanionProtocol.answerSeconds matches');
   assert.deepEqual(plain(mod.makeCompanionControl('r1', { microphone: false })), { v: 1, request_id: 'r1', microphone: false });
 });
 

@@ -10,6 +10,7 @@ import { useSyncExternalStore } from 'react';
 import { diag } from '../diagnostics';
 import {
   ANY_COMPANION_DEVICE,
+  COMPANION_ANSWER_MS,
   applyCompanionState,
   COMPANION_CONTROL,
   COMPANION_REQUEST,
@@ -26,8 +27,6 @@ import {
   parseCompanionState,
 } from './companionProtocol';
 
-/** How long the computer waits for the phone to answer. */
-const ANSWER_TIMEOUT_MS = 2 * 60 * 1000;
 
 /** How long the notice "your iPhone left" stays before it clears itself. */
 const ENDED_NOTICE_MS = 20 * 1000;
@@ -160,14 +159,14 @@ export const requestCompanion = async (
     if (snapshot.requestId === requestId && snapshot.phase === 'waiting') {
       set({ ...snapshot, phase: 'timeout' });
     }
-  }, ANSWER_TIMEOUT_MS);
+  }, COMPANION_ANSWER_MS);
   diag(`companion: asking ${recipients.length} own device(s) for room ${roomId}`);
   try {
     await sendEncrypted(
       mx,
       COMPANION_REQUEST,
       recipients,
-      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media)
+      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media, Date.now())
     );
   } catch (e) {
     set(IDLE);

@@ -123,6 +123,13 @@ final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
         post(content, id: "companion|" + Self.identifier(account, roomId), account: account, roomId: roomId)
     }
 
+    /// The computer stopped waiting: its question goes from the notification center too.
+    func removeCompanion(account: MatrixAccount, roomId: String) {
+        let id = "companion|" + Self.identifier(account, roomId)
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+    }
+
     func removeCall(account: MatrixAccount, roomId: String) {
         let id = "call|" + Self.identifier(account, roomId)
         center.removeDeliveredNotifications(withIdentifiers: [id])
