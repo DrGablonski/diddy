@@ -62,7 +62,69 @@ export const isShareVolumeVm = (vm: unknown): vm is ShareVolumeVm => {
   );
 };
 
-type Fiber = { memoizedProps?: { vm?: unknown } | null; return?: Fiber | null };
+type Fiber = {
+  memoizedProps?: { vm?: unknown } | null;
+  return?: Fiber | null;
+  alternate?: Fiber | null;
+  child?: Fiber | null;
+  sibling?: Fiber | null;
+  stateNode?: { current?: Fiber | null } | null;
+};
+
+const isChildOf = (parent: Fiber, fiber: Fiber): boolean => {
+  for (let { child } = parent; child; child = child.sibling) if (child === fiber) return true;
+  return false;
+};
+
+/**
+ * The committed (current) version of a fiber. React keeps two versions of every fiber and does
+ * not update the DOM node's fiber reference on a re-render, so the tile's fiber and the `return`
+ * pointers above it can be the old version with an old `vm` (S12). Same walk as React's
+ * findCurrentFiberUsingSlowPath; anything unexpected keeps the fiber as it is.
+ */
+export const currentFiber = (fiber: Fiber): Fiber => {
+  const { alternate } = fiber;
+  if (!alternate) return fiber;
+  let a: Fiber = fiber;
+  let b: Fiber = alternate;
+  for (let guard = 0; guard < 10000; guard += 1) {
+    const parentA = a.return;
+    if (!parentA) break;
+    const { alternate: parentB } = parentA;
+    if (!parentB) {
+      const next = parentA.return;
+      if (!next) break;
+      a = next;
+      b = next;
+    } else if (parentA.child === parentB.child) {
+      // both versions share the children: the one listed there is the current one
+      for (let { child } = parentA; child; child = child.sibling) {
+        if (child === a) return fiber;
+        if (child === b) return alternate;
+      }
+      return fiber;
+    } else if (a.return !== b.return) {
+      a = parentA;
+      b = parentB;
+    } else if (isChildOf(parentA, a)) {
+      a = parentA;
+      b = parentB;
+    } else if (isChildOf(parentA, b)) {
+      b = parentA;
+      a = parentB;
+    } else if (isChildOf(parentB, a)) {
+      a = parentB;
+      b = parentA;
+    } else if (isChildOf(parentB, b)) {
+      b = parentB;
+      a = parentA;
+    } else {
+      return fiber;
+    }
+  }
+  // `a` is the root now: it is the committed one when the root points back at it
+  return a.stateNode?.current === a ? fiber : alternate;
+};
 
 /** How far up from the tile's element the owner with the `vm` prop may be. */
 const MAX_DEPTH = 30;
@@ -74,9 +136,11 @@ export const shareVmOfTile = (tile: object | null | undefined): ShareVolumeVm | 
   let fiber = key ? ((tile as Record<string, unknown>)[key] as Fiber | undefined) : undefined;
   const id = (tile as { getAttribute?: (name: string) => string | null }).getAttribute?.('data-id');
   for (let depth = 0; fiber && depth < MAX_DEPTH; depth += 1) {
-    const vm = fiber.memoizedProps?.vm;
+    // the committed version at every level: a re-render may have left old versions on the path
+    const current = currentFiber(fiber);
+    const vm = current.memoizedProps?.vm;
     if (isShareVolumeVm(vm) && vm.id === id) return vm;
-    fiber = fiber.return ?? undefined;
+    fiber = current.return ?? undefined;
   }
   return undefined;
 };
@@ -97,6 +161,9 @@ export const findShareVolumeVm = (
   return shareVmOfTile(tile);
 };
 
+/** How often a followed share model is looked up again without a DOM change. */
+const FOLLOW_INTERVAL_MS = 1000;
+
 type ObservedDoc = TileDoc & { body?: unknown; documentElement?: unknown };
 type ObserverClass = new (callback: () => void) => {
   observe: (target: never, options: MutationObserverInit) => void;
@@ -114,7 +181,11 @@ export const followShareVolumeVm = (
   shareId: string | undefined,
   current: ShareVolumeVm | undefined,
   onChange: (vm: ShareVolumeVm | undefined) => void,
-  Observer: ObserverClass | undefined
+  Observer: ObserverClass | undefined,
+  every: (run: () => void) => () => void = (run) => {
+    const timer = setInterval(run, FOLLOW_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }
 ): (() => void) => {
   const root = doc?.documentElement ?? doc?.body;
   if (!doc || !shareId || !Observer || !root) return () => undefined;
@@ -132,8 +203,13 @@ export const followShareVolumeVm = (
     attributes: true,
     attributeFilter: ['data-id'],
   });
+  // A re-render can hand the tile a new model without touching the DOM: look again now and then.
+  const stopTimer = every(check);
   check();
-  return () => observer.disconnect();
+  return () => {
+    observer.disconnect();
+    stopTimer();
+  };
 };
 
 export type ShareVolumeState = {

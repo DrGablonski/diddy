@@ -403,7 +403,11 @@ test('a share model Element Call re-creates for the same share is followed', () 
   const first = shareVm();
   tiles = [tileWith(first)];
   const seen = [];
-  const stop = mod.followShareVolumeVm(doc, SHARE_ID, first, (m) => seen.push(m), Observer);
+  let timerStopped = false;
+  const every = () => () => {
+    timerStopped = true;
+  };
+  const stop = mod.followShareVolumeVm(doc, SHARE_ID, first, (m) => seen.push(m), Observer, every);
   assert.equal(observers.length, 1);
   assert.equal(observers[0].options.subtree, true);
   assert.deepEqual(seen, [], 'unchanged: no update');
@@ -422,6 +426,7 @@ test('a share model Element Call re-creates for the same share is followed', () 
   assert.equal(seen.length, 2);
   stop();
   assert.equal(observers[0].connected, false);
+  assert.equal(timerStopped, true);
   // no document or no observer: nothing to follow, nothing breaks
   mod.followShareVolumeVm(null, SHARE_ID, undefined, () => assert.fail(), Observer)();
   mod.followShareVolumeVm(doc, SHARE_ID, undefined, () => {}, undefined)();
@@ -432,4 +437,79 @@ test('the share volume hook looks the model up again before each use', () => {
   assert.match(hook, /followShareVolumeVm\(doc, shareId, first, setVm, Observer\)/);
   assert.match(hook, /const model = live\(\);/);
   assert.doesNotMatch(hook, /useMemo\(\(\) => findShareVolumeVm/);
+});
+
+/**
+ * React's two versions of a subtree after a re-render that reused the tile's DOM node: the node
+ * still points at the old host fiber, whose owner carries the old model (S12).
+ */
+const twoVersions = (oldVm, newVm, { sharedChild = false } = {}) => {
+  const fiberRoot = {};
+  const root = { tag: 3, stateNode: fiberRoot, return: null };
+  const rootOld = { tag: 3, stateNode: fiberRoot, return: null, alternate: root };
+  root.alternate = rootOld;
+  fiberRoot.current = root;
+  const owner = { memoizedProps: { vm: newVm }, return: root };
+  const ownerOld = { memoizedProps: { vm: oldVm }, return: rootOld, alternate: owner };
+  owner.alternate = ownerOld;
+  root.child = owner;
+  rootOld.child = ownerOld;
+  const host = { memoizedProps: { className: 'tile' } };
+  const hostOld = { memoizedProps: { className: 'tile' }, alternate: host };
+  host.alternate = hostOld;
+  if (sharedChild) {
+    // the subtree bailed out: both owner versions list the same child, whose return is stale
+    owner.child = host;
+    ownerOld.child = host;
+    host.return = ownerOld;
+    hostOld.return = ownerOld;
+  } else {
+    owner.child = host;
+    ownerOld.child = hostOld;
+    host.return = owner;
+    hostOld.return = ownerOld;
+  }
+  return {
+    '__reactFiber$abc': hostOld,
+    getAttribute: (name) => (name === 'data-id' ? SHARE_ID : null),
+  };
+};
+
+test('the model comes from the committed fiber, not the old one the tile still points at (S12)', () => {
+  const oldVm = shareVm();
+  const newVm = shareVm();
+  assert.equal(mod.shareVmOfTile(twoVersions(oldVm, newVm)), newVm);
+  assert.equal(mod.shareVmOfTile(twoVersions(oldVm, newVm, { sharedChild: true })), newVm);
+  // a restored volume goes to the live model
+  const storage = memoryStorage({ '@gho:x.org': { volume: 0.25, muted: false } });
+  const doc = { querySelectorAll: () => [twoVersions(oldVm, newVm)] };
+  mod.restoreShareVolumes(doc, () => '@gho:x.org', storage);
+  assert.equal(mod.readShareVolume(newVm).volume, 0.25);
+  assert.equal(mod.readShareVolume(oldVm).volume, 1);
+});
+
+test('a new model without any DOM change is found by the periodic look (S12)', () => {
+  let tile;
+  const doc = { documentElement: {}, querySelectorAll: () => [tile] };
+  class Observer {
+    observe() {}
+
+    disconnect() {}
+  }
+  let tick;
+  const every = (run) => {
+    tick = run;
+    return () => {};
+  };
+  const first = shareVm();
+  tile = tileWith(first);
+  const seen = [];
+  mod.followShareVolumeVm(doc, SHARE_ID, first, (m) => seen.push(m), Observer, every);
+  // React re-rendered: same DOM node, the committed fiber now carries a new model
+  const second = shareVm();
+  const replaced = twoVersions(first, second);
+  tile[Object.keys(tile)[0]] = replaced['__reactFiber$abc'];
+  tick();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0], second);
 });
