@@ -27,6 +27,14 @@ object CompanionProtocol {
     /** LiveKit attribute of the phone's participant: the device it works for. */
     const val ATTRIBUTE = "diddy.companion_of"
     const val HEARTBEAT_SECONDS = 20
+    /** The computer waits this long for an answer (desktop companion.ts ANSWER_TIMEOUT_MS). */
+    const val OFFER_MAX_AGE_MS = 2 * 60 * 1000L
+
+    /**
+     * Whether an offer may still be shown or accepted. The request carries no time, so its arrival
+     * counts; a clock that jumped back (arrival in the future) counts as expired too.
+     */
+    fun offerFresh(receivedAt: Long, now: Long) = now >= receivedAt && now - receivedAt < OFFER_MAX_AGE_MS
 
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
     data class Request(val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media)
@@ -76,10 +84,8 @@ data class CompanionRole(val requestId: String, val deviceId: String, val media:
 object CompanionService {
     data class Pending(val accountId: String, val request: CompanionProtocol.Request, val receivedAt: Long = System.currentTimeMillis()) {
         /** The computer stops waiting after a while; an old request is not offered anymore. */
-        val fresh: Boolean get() = System.currentTimeMillis() - receivedAt < MAX_AGE_MS
+        val fresh: Boolean get() = CompanionProtocol.offerFresh(receivedAt, System.currentTimeMillis())
     }
-
-    private const val MAX_AGE_MS = 2 * 60 * 1000L
 
     var pending by mutableStateOf<Pending?>(null)
     private val handles = mutableMapOf<String, TaskHandle>()
@@ -120,7 +126,7 @@ object CompanionService {
                 if (session.companion?.requestId != control.requestId) return
                 if (control.end) {
                     DiagLog.write("companion: the computer ended it")
-                    AppModel.scope.launch { CallManager.leave() }
+                    AppModel.scope.launch { CallManager.leave(only = session) }
                     return
                 }
                 AppModel.scope.launch { session.applyCompanionControl(control) }

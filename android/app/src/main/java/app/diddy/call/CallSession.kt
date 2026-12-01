@@ -96,8 +96,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     var outgoing by mutableStateOf(OutgoingRing.NONE)
         private set
     var lastError by mutableStateOf<String?>(null)
-    /** People whose screen share this device shows big. */
-    var watchedShare by mutableStateOf<String?>(null)
+    /** The participant (LiveKit identity) whose screen share this device shows big; only its sound plays. */
+    var watchedShare: String?
+        get() = watchedShareState
+        set(value) {
+            if (value == watchedShareState) return
+            watchedShareState = value
+            applyVolumes()
+        }
+    private var watchedShareState by mutableStateOf<String?>(null)
 
     enum class OutgoingRing { NONE, RINGING, NO_ANSWER }
 
@@ -137,6 +144,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var refreshJob: Job? = null
     private var ringTimeout: Job? = null
     private var mutedBeforeDeafen = false
+    /** The microphone is off only because the permission was missing when the call started. */
+    private var waitingForMicrophone = false
+    private val voiceGate = VoiceGate()
 
     /** The shared YouTube video of this call (Watch Together). */
     val watchTogether = WatchTogetherSession(
@@ -189,11 +199,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 adaptiveStream = true,
                 dynacast = true,
                 e2eeOptions = if (encrypted) E2EEOptions(keyProvider = keyProvider) else null,
-                audioTrackCaptureDefaults = LocalAudioTrackOptions(
-                    noiseSuppression = CallPrefs.noiseSuppression,
-                    echoCancellation = CallPrefs.voiceProcessing,
-                    autoGainControl = CallPrefs.voiceProcessing,
-                ),
+                audioTrackCaptureDefaults = captureOptions(appSound = false),
             ),
         )
         eventsJob = scope.launch { liveKitRoom.events.collect { onEvent(it) } }
@@ -205,6 +211,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             keyProvider.install(identity, ownKeyIndex, ownKey)
         }
         applySpeaker()
+        // Whoever is in the call already: their shares start silent, deafen and own devices apply.
+        applyVolumes()
         refreshMembers()
         ensureOpen()
         try {
@@ -253,19 +261,21 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         keysJob?.cancel()
         ownKey.fill(0)
         companionJob?.cancel()
-        if (companion != null) runCatching { sendCompanionState(joined = false) }
         watchTogether.stop()
         toDeviceHandle?.cancel()
         toDeviceHandle = null
+        // Stop sending first: microphone, camera, screen and app sound end here, before any
+        // network wait below. Room.disconnect() stops and unpublishes every local track at once
+        // (no suspending publish lock, unlike setCameraEnabled/setScreenShareEnabled).
+        stopAppAudio()
+        eventsJob?.cancel()
+        runCatching { liveKitRoom.disconnect() }.onFailure { DiagLog.write("call: media disconnect failed: ${it.javaClass.simpleName}") }
+        // Then tell the others; these may hang on a slow homeserver without anything going out.
+        if (companion != null) runCatching { sendCompanionState(joined = false) }
         if (wasConnected || membershipCreatedTs != null) {
             // An empty content ends our membership for everyone else.
             runCatching { matrixRoom.sendStateEventRaw(CallLogic.MEMBER_EVENT_TYPE, stateKey, "{}") }
         }
-        stopAppAudio()
-        runCatching { liveKitRoom.localParticipant.setScreenShareEnabled(false) }
-        runCatching { liveKitRoom.localParticipant.setCameraEnabled(false) }
-        eventsJob?.cancel()
-        liveKitRoom.disconnect()
         liveKitRoom.release()
         scope.cancel()
     }
@@ -284,10 +294,10 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             deafened = false
             applyVolumes()
         }
+        // A deliberate choice: a late microphone permission must not override it.
+        waitingForMicrophone = false
         try {
-            liveKitRoom.localParticipant.setMicrophoneEnabled(enable)
-            microphoneOn = enable
-            if (enable) attachSoundboard()
+            setMicrophone(enable)
             Sounds.play(if (enable) Sound.UNMUTE else Sound.MUTE)
         } catch (e: Exception) {
             lastError = e.friendlyMessage
@@ -302,8 +312,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         Sounds.play(if (deafened) Sound.DEAFEN else Sound.UNDEAFEN)
         val enable = !deafened && !mutedBeforeDeafen
         try {
-            liveKitRoom.localParticipant.setMicrophoneEnabled(enable)
-            microphoneOn = enable
+            setMicrophone(enable)
         } catch (e: Exception) {
             lastError = e.friendlyMessage
         }
@@ -378,10 +387,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      * lets other apps record: media, games and unknown sound, never calls, and never apps that
      * opt out or protected (DRM) content. Diddy's own sound (the call, the soundboard, Watch
      * Together) is left out, so nobody hears themselves back.
+     *
+     * LiveKit Android 2.30 has one audio source for all local tracks (the microphone of its
+     * JavaAudioDeviceModule), so app sound cannot go out as its own SCREEN_SHARE_AUDIO track; it
+     * is mixed into the microphone track. While it plays, a muted microphone keeps the track on
+     * with its voice part silenced (setMicrophone), and noise suppression and auto gain are off.
      */
     // RECORD_AUDIO is checked right below (CallManager.microphoneAllowed).
     @android.annotation.SuppressLint("MissingPermission")
-    private fun startAppAudio() {
+    private suspend fun startAppAudio() {
         if (android.os.Build.VERSION.SDK_INT < 29 || !CallPrefs.shareAppAudio || companion != null || !CallManager.microphoneAllowed) return
         val track = liveKitRoom.localParticipant.getTrackPublication(Track.Source.SCREEN_SHARE)?.track as? LocalScreencastVideoTrack ?: return
         val projection = (track.capturer as? ScreenCapturerAndroid)?.mediaProjection ?: return
@@ -393,29 +407,48 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 builder.excludeUid(android.os.Process.myUid())
             }
             sharingAppAudio = true
-            attachSoundboard()
+            applyCaptureOptions()
+            // A muted microphone keeps its track on now, with only the voice silenced.
+            runCatching { setMicrophone(microphoneOn) }
             DiagLog.write("call: app sound shared with the screen")
         } catch (e: Exception) {
             screenAudio = null
+            sharingAppAudio = false
             DiagLog.write("call: app sound not available: ${e.javaClass.simpleName}")
         }
     }
 
+    /** Ends app sound; the voice gate stays as it is, so a muted microphone stays silent. */
     private fun stopAppAudio() {
         val capturer = screenAudio ?: return
         screenAudio = null
         sharingAppAudio = false
         attachSoundboard()
+        applyCaptureOptions()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { capturer.releaseAudioResources() }
     }
 
     suspend fun stopScreenShare() {
         if (!screenSharing) return
         stopAppAudio()
+        // Without app sound a muted microphone is a muted track again.
+        if (!closed) runCatching { setMicrophone(microphoneOn) }
         runCatching { liveKitRoom.localParticipant.setScreenShareEnabled(false) }
         screenSharing = false
         Sounds.play(Sound.SCREEN_SHARE_STOPPED)
         refreshMembers()
+    }
+
+    /** Voice processing of the microphone track as set, minus what would damage app sound. */
+    private fun captureOptions(appSound: Boolean): LocalAudioTrackOptions {
+        val rule = CallRules.capture(CallPrefs.noiseSuppression, CallPrefs.voiceProcessing, appSound)
+        return LocalAudioTrackOptions(noiseSuppression = rule.noiseSuppression, echoCancellation = rule.echoCancellation, autoGainControl = rule.autoGainControl)
+    }
+
+    private fun applyCaptureOptions() {
+        val track = liveKitRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? io.livekit.android.room.track.LocalAudioTrack ?: return
+        track.applyOptions(captureOptions(appSound = screenAudio != null))
+            .onFailure { DiagLog.write("call: capture options not applied: ${it.javaClass.simpleName}") }
     }
 
     /** Volume of one person, 0 to 2 (remembered per user like on desktop). */
@@ -424,13 +457,26 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         applyVolumes()
     }
 
+    /**
+     * Plays everybody by CallRules.playback: deafened, as the computer's camera and for your own
+     * other devices nothing; a screen share's sound only while you watch it. Applied on every
+     * participant, publication and subscription event, so a new share starts silent.
+     */
     private fun applyVolumes() {
+        if (closed) return
+        val watched = watchedShareState
         for (participant in liveKitRoom.remoteParticipants.values) {
-            val userId = participant.identity?.value?.let { CallLogic.split(it)?.first } ?: continue
-            // As the computer's camera and microphone the phone plays nothing: the call sounds on the computer.
-            val volume = if (deafened || companion != null) 0.0 else CallPrefs.volume(userId)
-            for (publication in participant.audioTrackPublications) {
-                (publication.second as? RemoteAudioTrack)?.setVolume(volume)
+            val identity = participant.identity?.value
+            val userId = CallRules.playbackUser(identity) ?: participant.sid.value
+            val volume = CallPrefs.volume(userId)
+            val watching = watched != null && (identity ?: participant.sid.value) == watched
+            for ((publication, track) in participant.audioTrackPublications) {
+                val shareAudio = publication.source == Track.Source.SCREEN_SHARE_AUDIO
+                val rule = CallRules.playback(userId, ownUserId, deafened, companion != null, shareAudio, watching, volume)
+                (track as? RemoteAudioTrack)?.setVolume(rule.volume)
+                // An unwatched share's sound is not even received; watching subscribes it again.
+                val remote = publication as? io.livekit.android.room.track.RemoteTrackPublication ?: continue
+                if (shareAudio && remote.isDesired != rule.enabled) remote.setSubscribed(rule.enabled)
             }
         }
     }
@@ -502,17 +548,50 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private suspend fun startMicrophone(allowed: Boolean) {
         if (!allowed) {
             microphoneOn = false
+            waitingForMicrophone = true
             lastError = "Microphone access is off. You can listen, and allow it in Android's settings."
             return
         }
         try {
-            liveKitRoom.localParticipant.setMicrophoneEnabled(true)
-            microphoneOn = true
-            attachSoundboard()
+            setMicrophone(true)
         } catch (e: Exception) {
             microphoneOn = false
             lastError = "The microphone could not be started: ${e.friendlyMessage}"
         }
+    }
+
+    /** The microphone permission came while this call was waiting for it (CallOverlay). */
+    suspend fun microphonePermissionGranted() {
+        // Still joining: connect() reads the permission itself when it gets there.
+        if (!connected) return
+        val wanted = CallRules.microphoneAfterPermission(waitingForMicrophone, closed, deafened, companion?.media?.microphone)
+        waitingForMicrophone = false
+        if (!wanted || microphoneOn) return
+        lastError = null
+        startMicrophone(true)
+        refreshMembers()
+    }
+
+    /**
+     * Switches what you send from the microphone. While app sound is mixed into the microphone
+     * track, "off" keeps the track on and silences only the voice, so the app sound goes on.
+     */
+    private suspend fun setMicrophone(on: Boolean) {
+        val published = liveKitRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE) != null
+        val rule = CallRules.microphoneTrack(on, screenAudio != null, published)
+        // Gate first, so no voice slips out between the two steps.
+        voiceGate.silenced = rule.voiceSilenced
+        attachSoundboard()
+        try {
+            liveKitRoom.localParticipant.setMicrophoneEnabled(rule.trackOn)
+        } catch (e: Exception) {
+            voiceGate.silenced = !microphoneOn
+            throw e
+        }
+        microphoneOn = on
+        // A track published just now gets the mixers (and the gate) too.
+        attachSoundboard()
+        if (rule.trackOn) applyCaptureOptions()
     }
 
     // MARK: Companion
@@ -527,27 +606,43 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         companionSent = CompanionProtocol.Media(cameraOn, microphoneOn, screenSharing)
         sendCompanionState(joined = true)
         companionJob = scope.launch {
-            var seconds = 0
-            var computerSeen = false
-            var missing = 0
-            val computer = CallLogic.identity(ownUserId, role.deviceId)
+            // Never there within 30 s (a stale offer, the computer left meanwhile), or gone for
+            // 30 s without a leave event: the phone must not go on sending on its own.
+            var watch = CallRules.CompanionWatch().step(computerPresent(role), 0)
+            var sinceHeartbeat = 0L
             while (true) {
-                delay(10_000)
-                seconds += 10
-                if (seconds % CompanionProtocol.HEARTBEAT_SECONDS == 0) sendCompanionState(joined = true)
-                if (liveKitRoom.remoteParticipants.values.any { it.identity?.value == computer }) {
-                    computerSeen = true
-                    missing = 0
-                } else if (computerSeen) {
-                    missing += 10
+                delay(CallRules.COMPANION_TICK_MS)
+                sinceHeartbeat += CallRules.COMPANION_TICK_MS
+                if (sinceHeartbeat >= CompanionProtocol.HEARTBEAT_SECONDS * 1000L) {
+                    sinceHeartbeat = 0
+                    sendCompanionState(joined = true)
                 }
-                if (missing >= 30) {
-                    DiagLog.write("companion: the computer left the call, leaving too")
-                    onCompanionComputerGone?.invoke()
+                watch = watch.step(computerPresent(role), CallRules.COMPANION_TICK_MS)
+                if (watch.leave) {
+                    DiagLog.write(if (watch.seen) "companion: the computer left the call, leaving too" else "companion: the computer never joined the call, leaving")
+                    companionComputerGone()
                     return@launch
                 }
             }
         }
+    }
+
+    private fun computerPresent(role: CompanionRole, except: Participant? = null): Boolean =
+        liveKitRoom.remoteParticipants.values.any { it !== except && CallRules.isDevice(it.identity?.value, ownUserId, role.deviceId) }
+
+    private fun companionComputerGone() {
+        if (closed || leaving) return
+        companionJob?.cancel()
+        onCompanionComputerGone?.invoke()
+    }
+
+    /** The computer left the media server: leave at once (no other connection of it is left). */
+    private fun companionParticipantLeft(participant: Participant) {
+        val role = companion ?: return
+        if (!connected || !CallRules.isDevice(participant.identity?.value, ownUserId, role.deviceId)) return
+        if (computerPresent(role, except = participant)) return
+        DiagLog.write("companion: the computer left the call, leaving too")
+        companionComputerGone()
     }
 
     /** The computer switched the microphone or camera. */
@@ -567,11 +662,14 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         }
     }
 
-    /** Soundboard clips, and app sound while the screen is shared, are mixed into the microphone track. */
+    /**
+     * Soundboard clips, and app sound while the screen is shared, are mixed into the microphone
+     * track, after the voice gate (which silences the voice while you are muted).
+     */
     private fun attachSoundboard() {
         val track = liveKitRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? io.livekit.android.room.track.LocalAudioTrack
         val app = screenAudio
-        track?.setAudioBufferCallback(if (app == null) ClipMixer else MixedAudio(listOf(ClipMixer, app)))
+        track?.setAudioBufferCallback(MixedAudio(listOfNotNull(voiceGate, ClipMixer, app)))
     }
 
     // MARK: Ringing others
@@ -722,6 +820,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 if (connected && !deafened && !leaving) Sounds.play(Sound.USER_LEFT)
             }
             is RoomEvent.TrackSubscribed -> applyVolumes()
+            // A new share's sound is unsubscribed as soon as it is announced (autoSubscribe is on),
+            // and set to silent the moment its track arrives (TrackSubscribed above).
+            is RoomEvent.TrackPublished -> applyVolumes()
             is RoomEvent.Disconnected -> if (!leaving) {
                 DiagLog.write("call: disconnected (${event.reason})")
                 onDropped?.invoke()
@@ -730,6 +831,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             is RoomEvent.Reconnected -> state = "Voice connected"
             else -> {}
         }
+        if (event is RoomEvent.ParticipantDisconnected) companionParticipantLeft(event.participant)
         refreshMembers()
     }
 
@@ -821,6 +923,16 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             }
             return order.mapNotNull { byUser[it] }
         }
+    }
+}
+
+/** Silences the voice part of the microphone track; the mixers after it add their sound. */
+private class VoiceGate : AudioBufferCallback {
+    @Volatile var silenced = false
+
+    override fun onBuffer(buffer: java.nio.ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long): Long {
+        if (silenced) CallRules.silence(buffer, bytesRead, audioFormat == android.media.AudioFormat.ENCODING_PCM_8BIT)
+        return captureTimeNs
     }
 }
 

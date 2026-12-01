@@ -34,6 +34,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.matrix.rustcomponents.sdk.EventOrTransactionId
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.Timeline
@@ -165,50 +167,61 @@ object CallManager {
         join(request.account, request.roomId, request.roomName, request.showCallScreen)
     }
 
+    /**
+     * Joining and leaving one at a time: a second join waits until the first has ended the old
+     * call and made its own, so no session is overwritten without being ended and no old leave
+     * stops the service of a newer call. Connecting runs outside the lock, so hanging up while
+     * connecting still works.
+     */
+    private val switching = Mutex()
+
     suspend fun join(account: MatrixAccount, roomId: String, roomName: String, present: Boolean = false, companion: CompanionRole? = null) {
-        if (current?.roomId == roomId && companion == null) {
+        val session = switching.withLock {
+            if (current?.roomId == roomId && companion == null) {
+                if (present) showCallScreen = true
+                return
+            }
+            if (incoming?.roomId == roomId) endRinging()
+            leaveLocked(silently = true, only = null)
+            val room = account.room(roomId) ?: run {
+                error = "Join the channel first."
+                return
+            }
+            val session = CallSession(context, account, room, roomName)
+            session.companion = companion
+            session.onCompanionComputerGone = {
+                if (current === session) {
+                    error = "Your computer is no longer in the call, so this phone left too."
+                    scope.launch { leave(only = session) }
+                }
+            }
+            session.onDropped = {
+                if (current === session) {
+                    error = "The connection to the voice server was lost."
+                    Sounds.play(Sound.CONNECTION_LOST)
+                    scope.launch { leave(silently = true, only = session) }
+                }
+            }
+            session.onDeclined = { userId ->
+                if (current === session) {
+                    error = "${account.name(userId)} declined the call."
+                    Sounds.play(Sound.CALL_DECLINED)
+                    scope.launch { leave(silently = true, only = session) }
+                }
+            }
+            current = session
+            Sounds.inCall = true
             if (present) showCallScreen = true
-            return
+            CallService.start(context, session.roomName, session)
+            session
         }
-        if (incoming?.roomId == roomId) endRinging()
-        leave(silently = true)
-        val room = account.room(roomId) ?: run {
-            error = "Join the channel first."
-            return
-        }
-        val session = CallSession(context, account, room, roomName)
-        session.companion = companion
-        session.onCompanionComputerGone = {
-            if (current === session) {
-                error = "Your computer is no longer in the call, so this phone left too."
-                scope.launch { leave() }
-            }
-        }
-        session.onDropped = {
-            if (current === session) {
-                error = "The connection to the voice server was lost."
-                Sounds.play(Sound.CONNECTION_LOST)
-                scope.launch { leave(silently = true) }
-            }
-        }
-        session.onDeclined = { userId ->
-            if (current === session) {
-                error = "${account.name(userId)} declined the call."
-                Sounds.play(Sound.CALL_DECLINED)
-                scope.launch { leave(silently = true) }
-            }
-        }
-        current = session
-        Sounds.inCall = true
-        if (present) showCallScreen = true
-        CallService.start(context, session.roomName)
         DiagLog.write("call: joining")
         try {
             session.connect()
             DiagLog.write("call: connected")
             Sounds.play(Sound.CALL_JOINED)
             // As the computer's camera, nobody needs to be rung: the computer is in the call already.
-            if (companion != null) session.startCompanion() else session.notifyRoom()
+            if (session.companion != null) session.startCompanion() else session.notifyRoom()
         } catch (e: Exception) {
             DiagLog.write("call: join failed: ${e.friendlyMessage}")
             if (e !is kotlinx.coroutines.CancellationException) error = e.friendlyMessage
@@ -217,20 +230,29 @@ object CallManager {
                 current = null
                 showCallScreen = false
                 Sounds.inCall = false
-                CallService.stop(context)
             }
+            CallService.stop(context, session)
         }
     }
 
-    suspend fun leave(silently: Boolean = false) {
+    /** A new permission: the running call's service needs the matching type to keep it in the background. */
+    fun permissionsChanged(session: CallSession) {
+        if (current === session) CallService.start(context, session.roomName, session)
+    }
+
+    /** Leaves the running call; with [only], just when that call is still the running one. */
+    suspend fun leave(silently: Boolean = false, only: CallSession? = null) = switching.withLock { leaveLocked(silently, only) }
+
+    private suspend fun leaveLocked(silently: Boolean, only: CallSession?) {
         val session = current ?: return
+        if (only != null && session !== only) return
         current = null
         showCallScreen = false
         Sounds.inCall = false
         DiagLog.write("call: leaving")
         Soundboard.stopAll()
         session.disconnect()
-        CallService.stop(context)
+        CallService.stop(context, session)
         if (!silently) Sounds.play(Sound.CALL_LEFT)
     }
 
@@ -370,11 +392,18 @@ class CallService : Service() {
     companion object {
         private const val EXTRA_TITLE = "title"
 
-        fun start(context: Context, title: String) {
+        /** The call the service runs for; only that call may stop it. */
+        private var owner: Any? = null
+
+        fun start(context: Context, title: String, session: Any) {
+            owner = session
             runCatching { ContextCompat.startForegroundService(context, Intent(context, CallService::class.java).putExtra(EXTRA_TITLE, title)) }
         }
 
-        fun stop(context: Context) {
+        /** Stops the service, unless a newer call has taken it over meanwhile. */
+        fun stop(context: Context, session: Any) {
+            if (owner !== session) return
+            owner = null
             context.stopService(Intent(context, CallService::class.java))
         }
     }

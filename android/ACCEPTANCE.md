@@ -27,7 +27,15 @@ and a device with manufacturer battery restrictions; test real ARM 16-KB hardwar
   (airplane mode while ringing) does not ring. Hang up from the ongoing-call notification.
 - [ ] App sound with a shared screen (Android 10+): a YouTube app and a game are heard by the other
   side; Diddy's own sound (call, soundboard, Watch Together) does not come back; the switch in
-  Settings > Calls turns it off.
+  Settings > Calls turns it off. Muted, the app sound still goes out and the voice does not; after
+  the share ends a muted microphone is a muted track again. Music is not chopped by noise suppression.
+- [ ] Someone else shares a screen with sound: silent until you open it big, audible while watched,
+  silent again when closed. Deafen, your own other device (your computer in the same call) and the
+  phone as the computer's camera play nothing.
+- [ ] Hang up while the homeserver is slow (airplane mode right before leaving): microphone, camera
+  and screen stop at once. Switch calls twice quickly: one call and one call notification remain.
+- [ ] Phone as camera only, microphone permission granted late: the microphone stays off. The
+  computer leaves the call: the phone leaves at once; an old offer whose call is over leaves within 30 s.
 - [ ] Install from F-Droid over a GitHub install (and the reverse): it updates in place, session kept.
 - [ ] Thirty-minute encrypted call with locked screen, app switching and Wi-Fi/mobile handover.
   Check microphone, echo, speaker, Bluetooth/USB/wired route changes and interruption by phone call.

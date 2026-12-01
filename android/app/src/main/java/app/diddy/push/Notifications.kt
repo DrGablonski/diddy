@@ -210,6 +210,8 @@ object Notifications {
             .setContentText("Your computer wants to use this phone as camera and microphone. Open Diddy to join.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
+            // The computer stops waiting after two minutes; the offer is gone then.
+            .setTimeoutAfter(app.diddy.call.CompanionProtocol.OFFER_MAX_AGE_MS)
             .setContentIntent(openIntent(account.id, roomId))
             .build()
         runCatching { NotificationManagerCompat.from(context).notify("companion|" + tag(account, roomId), 0, notification) }
