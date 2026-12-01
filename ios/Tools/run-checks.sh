@@ -51,6 +51,7 @@ timeout_check|Diddy/Matrix/HomeserverTimeout.swift|
 watchtogether_check|Diddy/Call/WatchTogetherLogic.swift|
 call_audio_check|Diddy/Call/CallAudioLogic.swift Diddy/Call/CallVolumeMemory.swift Diddy/Call/CallReactionLogic.swift Diddy/Call/AgentVoice.swift|
 callkeys_check|Diddy/Call/CallKeyLogic.swift|
+ring_check|Diddy/Call/RingLogic.swift|
 richtext_check|Diddy/Matrix/RichText.swift Diddy/Matrix/MessageEmbeds.swift|
 badge_check|Diddy/Matrix/DiddyJSONSize.swift Diddy/Matrix/DiddyEvents.swift Diddy/Matrix/DiddyTrust.swift Diddy/Matrix/DiddyProfileDecor.swift Diddy/Matrix/DiddyProfileDraft.swift Diddy/Matrix/DiddyBadgeLogic.swift|
 diddyzip_check|Diddy/Matrix/DiddyJSONSize.swift Diddy/Matrix/DiddyProfileDecor.swift Diddy/Matrix/DiddyProfileDraft.swift Diddy/Matrix/DiddyZip.swift Diddy/Matrix/DiddyDecorImport.swift|

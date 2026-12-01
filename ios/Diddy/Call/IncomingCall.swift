@@ -15,8 +15,8 @@ final class IncomingCall: Identifiable {
     private var timeline: Timeline?
     private var listener: TaskHandle?
     private var items: [TimelineItem] = []
-    /// A notification older than this belongs to an earlier call. Same as Element Call's upper limit.
-    private static let maximumAgeMs: UInt64 = 120_000
+    /// When the call membership made this device ring (ms since 1970), see RingLogic.
+    private let ringStartedMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
     init(account: MatrixAccount, roomId: String, callerId: String) {
         self.account = account
@@ -45,14 +45,20 @@ final class IncomingCall: Identifiable {
 
     private func apply(_ diffs: [TimelineDiff]) {
         for diff in diffs { ListDiff<TimelineItem>(diff).apply(to: &items) }
+        // who is in the call now; the caller at least, should the room list lag behind
+        let callers = Set((account.summary(for: roomId)?.callParticipants ?? []) + [callerId])
         for item in items.reversed() {
             guard let event = item.asEvent(), !event.isOwn,
                   case .rtcNotification(_, let declinedBy, _, _, _) = event.content,
                   case .eventId(let eventId) = event.eventOrTransactionId else { continue }
-            let now = UInt64(Date().timeIntervalSince1970 * 1000)
-            if now > UInt64(event.timestamp) + Self.maximumAgeMs || declinedBy.contains(account.userId) {
+            // an earlier call's notification (the new one may still be decrypting) ends nothing
+            switch RingLogic.judge(sentMs: UInt64(event.timestamp), sender: event.sender, declinedBy: declinedBy,
+                                   ownUserId: account.userId, callers: Array(callers), ringStartedMs: ringStartedMs) {
+            case .ignore:
+                continue
+            case .declined:
                 onCancelled?()
-            } else {
+            case .belongs:
                 notificationEventId = eventId
             }
             return
