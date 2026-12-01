@@ -43,6 +43,17 @@ check(judge(start - 5_000, reference: nil) == .belongs, "no reference, sent with
 check(judge(start, reference: "$x", generation: R.Generation(eventIds: [], createdMs: start - 1_000)) == .belongs,
       "membership without event id: the time decides")
 
+// R8: Bob calls, you decline on another device, Bob calls again 5 s later. The old notification
+// has no usable reference and shows up first: within the time slack it must still end nothing.
+let quickFirst: UInt64 = start - 5_000
+check(judge(quickFirst + 200, declinedBy: ["@me:hs"], reference: nil) == .ignore,
+      "a fast callback: an old decline without a reference does not end the new ring")
+check(judge(start + 300, declinedBy: ["@me:hs"], reference: nil) == .ignore,
+      "a decline without a reference is never clearly this call's: the ring goes on")
+check(judge(start, declinedBy: ["@me:hs"], reference: "$x", generation: R.Generation(eventIds: [], createdMs: start - 1_000)) == .ignore,
+      "memberships without event ids: a decline cannot be tied to this call")
+check(judge(quickFirst + 200, reference: nil) == .belongs, "an undeclined one within the slack can still be the one to decline")
+
 check(R.reference(originalJson: #"{"content":{"m.relates_to":{"rel_type":"m.reference","event_id":"$m1"}}}"#) == "$m1", "reference read")
 check(R.reference(originalJson: #"{"content":{"m.relates_to":{"rel_type":"m.thread","event_id":"$m1"}}}"#) == nil, "other relations are not")
 check(R.reference(originalJson: nil) == nil && R.reference(originalJson: "{") == nil, "nothing readable")

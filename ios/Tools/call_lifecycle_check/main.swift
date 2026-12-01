@@ -35,8 +35,6 @@ check(AppSoundEnd.plan(closed: true, microphoneOn: true) == .silence, "hanging u
 check(AppSoundEnd.plan(closed: true, microphoneOn: false) == .silence, "hanging up while muted keeps it silent too")
 check(AppSoundEnd.plan(closed: false, microphoneOn: true) == .raiseChannel, "microphone on: channel up")
 check(AppSoundEnd.plan(closed: false, microphoneOn: false) == .trackOffThenRaise, "muted: track off before the channel")
-check(AppSoundEnd.volumeAfterTrackOff(succeeded: true) == 1, "the track is off: the channel may come up")
-check(AppSoundEnd.volumeAfterTrackOff(succeeded: false) == 0, "the track is still on: a muted person stays silent")
 
 // MARK: Broadcast receiver
 
@@ -82,7 +80,7 @@ do {
         mixer.channel = 0; mixer.check()
         await sleepMs(60) // setMicrophone(enabled: false) takes long
         mixer.trackOn = false; mixer.check()
-        mixer.channel = MicChannel.volume(closed: false, microphoneOn: microphoneOn, trackRunsForAppSound: false) ?? mixer.channel
+        mixer.channel = MicChannel.volume(closed: false, wanted: microphoneOn) ?? mixer.channel
         mixer.check()
     }
     await sleepMs(5)
@@ -90,7 +88,7 @@ do {
         mixer.channel = 0; mixer.check()
         await sleepMs(10) // setMicrophone(enabled: true)
         mixer.trackOn = true; mixer.check()
-        mixer.channel = MicChannel.volume(closed: false, microphoneOn: microphoneOn, trackRunsForAppSound: true) ?? mixer.channel
+        mixer.channel = MicChannel.volume(closed: false, wanted: microphoneOn) ?? mixer.channel
         mixer.check()
     }
     _ = await (stop, start)
@@ -98,10 +96,73 @@ do {
     check(mixer.trackOn && mixer.channel == 0, "app sound runs again, the muted channel is silent")
 }
 
-check(MicChannel.volume(closed: true, microphoneOn: true, trackRunsForAppSound: true) == nil, "hanging up: the teardown owns the channel")
-check(MicChannel.volume(closed: false, microphoneOn: true, trackRunsForAppSound: true) == 1, "microphone on: channel up")
-check(MicChannel.volume(closed: false, microphoneOn: false, trackRunsForAppSound: true) == 0, "muted with app sound: silent")
-check(MicChannel.volume(closed: false, microphoneOn: false, trackRunsForAppSound: false) == 1, "muted, track off: channel up for later")
+check(MicChannel.volume(closed: true, wanted: true) == nil, "hanging up: the teardown owns the channel")
+check(MicChannel.volume(closed: false, wanted: true) == 1, "wanted: channel up")
+check(MicChannel.volume(closed: false, wanted: false) == 0, "muted or deafened: silent, also with the track on for app sound")
+
+// R1: an unmute is running (LiveKit is slow to open the track) and Deafen is tapped meanwhile.
+// The wish turns off and the channel goes silent at once; the unmute's step, when it returns,
+// opens the channel only for the wish as it is then; the deafen's step closes the track.
+@MainActor final class Mic {
+    var wish = MicWish(wanted: false)
+    var channel: Float = 0
+    var trackOn = false
+    var heardUnwanted = false
+    func observe() { if trackOn && channel > 0 && !wish.wanted { heardUnwanted = true } }
+    /// The switch the call makes: the wish at once (outside the queue), then the queued step.
+    func request(_ on: Bool) -> Int {
+        let token = wish.set(on)
+        if !on { channel = MicChannel.volume(closed: false, wanted: false) ?? channel }
+        observe()
+        return token
+    }
+    func step(openMs: UInt64) async {
+        let enable = wish.wanted
+        await sleepMs(openMs) // setMicrophone(enabled:)
+        trackOn = enable; observe()
+        channel = MicChannel.volume(closed: false, wanted: wish.wanted) ?? channel
+        observe()
+    }
+}
+
+do {
+    let queue = SerialTaskQueue()
+    let mic = Mic()
+    _ = mic.request(true)
+    async let unmute: Void = queue.run { await mic.step(openMs: 80) }
+    await sleepMs(10)
+    _ = mic.request(false) // Deafen
+    check(mic.channel == 0, "deafen silences the channel at once, not after the running unmute")
+    async let deafen: Void = queue.run { await mic.step(openMs: 10) }
+    _ = await (unmute, deafen)
+    check(!mic.heardUnwanted, "the older unmute never makes the microphone heard after deafen")
+    check(!mic.trackOn && mic.channel == 0, "deafened: track off, channel silent")
+    _ = mic.request(true)
+    await queue.run { await mic.step(openMs: 5) }
+    check(mic.trackOn && mic.channel == 1, "undeafen: the channel opens after the track")
+}
+
+do {
+    // R1, join: the join's microphone start goes through the same queue and wish. Muted while the
+    // call still connects: the start step finds the wish off and opens nothing.
+    let queue = SerialTaskQueue()
+    let mic = Mic()
+    _ = mic.request(true) // the join wants the microphone
+    _ = mic.request(false) // muted before its turn
+    await queue.run { await mic.step(openMs: 5) }
+    check(!mic.trackOn && mic.channel == 0 && !mic.heardUnwanted, "muted during the join: nothing opens")
+}
+
+do {
+    var wish = MicWish(wanted: false)
+    let first = wish.set(true)
+    wish.failed(token: first, inEffect: false)
+    check(!wish.wanted, "a failed unmute falls back to off")
+    let older = wish.set(true)
+    wish.set(false)
+    wish.failed(token: older, inEffect: true)
+    check(!wish.wanted, "a failure of an older switch does not undo a newer wish")
+}
 
 // MARK: Membership writes (S2)
 
@@ -125,6 +186,32 @@ do {
     check(!old.takeRetraction(), "the old call takes its membership back only once")
 }
 
+// R5: you hang up and join the same room again at once. The old call's empty membership takes
+// its place in line when hanging up begins (before its media stopped and before the companion
+// sign-off, which may hang); the new call does not wait for it, and its first write still lands last.
+do {
+    let queue = MembershipWrites.queue(accountId: "a", roomId: "!r5:hs", stateKey: "_@me:hs_DEV_m.call")
+    @MainActor final class Server { var membership = "old"; var log: [String] = [] }
+    let server = Server()
+    var retraction = MembershipRetraction()
+    retraction.willWrite()
+    let mediaStopped = Task { @MainActor in await sleepMs(30); server.log.append("media stopped") }
+    // beginClosing: in line at once, waits for the media inside its turn
+    let empty = queue.enqueue {
+        await mediaStopped.value
+        if retraction.takeRetraction() { await sleepMs(40); server.membership = "{}"; server.log.append("{}") }
+    }
+    // the companion sign-off of the old call hangs; the new call starts after the media stopped
+    await mediaStopped.value
+    server.log.append("new call starts")
+    await queue.run { server.membership = "new"; server.log.append("new") }
+    await empty.value
+    check(server.membership == "new", "an old {} never clears the newer call's membership: \(server.membership)")
+    check(server.log == ["media stopped", "new call starts", "{}", "new"], "order: \(server.log)")
+}
+check(MembershipWrites.retryLimit <= 3 && MembershipWrites.attemptTimeoutMs * (MembershipWrites.retryLimit + 1) <= 60_000,
+      "a membership write is bounded (no minutes-long wait behind a slow homeserver)")
+
 do {
     var never = MembershipRetraction()
     check(!never.takeRetraction(), "nothing written: nothing to take back")
@@ -134,10 +221,31 @@ do {
 
 // MARK: Recovery-key shield (S3)
 
-check(ScreenShield.raised(sharing: false, starting: true, stopping: false, broadcast: false), "raised before the capture starts")
-check(ScreenShield.raised(sharing: false, starting: false, stopping: true, broadcast: false), "kept until the stop is confirmed")
-check(ScreenShield.raised(sharing: false, starting: false, stopping: false, broadcast: true), "the whole-screen share")
-check(!ScreenShield.raised(sharing: false, starting: false, stopping: false, broadcast: false), "lowered after a failed start or a stop")
+check(ScreenShield.raised(sharing: false, starting: true, stopping: false, capturing: false), "raised before the capture starts")
+check(ScreenShield.raised(sharing: false, starting: false, stopping: true, capturing: false), "kept until the stop is confirmed")
+check(ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: true), "a capture path still runs")
+check(!ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: false), "lowered after a failed start or a stop")
+
+// R3: "Only Diddy" runs; the broadcast extension connects from Control Center meanwhile. It may
+// not publish a second track, and its end must not lower the shield while "Only Diddy" goes on.
+do {
+    var paths = ScreenCapturePaths()
+    check(paths.mayStart(.inApp) && paths.mayStart(.broadcast), "nothing runs: either may start")
+    paths.began(.inApp)
+    check(!paths.mayStart(.broadcast), "one capture path at a time: the extension does not publish")
+    check(paths.mayStart(.inApp), "the same path may start again (a restart overlapping its own stop)")
+    // even if both ran (an older build, a race), the end of one keeps the shield for the other
+    paths.began(.broadcast)
+    paths.ended(.broadcast)
+    check(paths.anyRunning && ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: paths.anyRunning),
+          "the broadcast ended, Only Diddy still runs: secrets stay hidden")
+    paths.ended(.inApp)
+    check(!paths.anyRunning, "every path confirmed its end: the shield may go")
+    paths.ended(.inApp)
+    check(!paths.anyRunning && paths.running.isEmpty, "an extra end changes nothing")
+    paths.began(.broadcast); paths.began(.broadcast); paths.ended(.broadcast)
+    check(paths.isRunning(.broadcast), "counted: one of two publishes still runs")
+}
 
 if failures > 0 { print("\(failures) call lifecycle check(s) failed"); exit(1) }
 print("call lifecycle checks passed")

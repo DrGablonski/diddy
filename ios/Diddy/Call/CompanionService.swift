@@ -35,6 +35,10 @@ final class CompanionService: ObservableObject {
     private var cancelled: [String] = []
 
     func isCancelled(_ requestId: String) -> Bool { cancelled.contains(requestId) }
+    /// Requests the computer confirmed after this phone joined (`confirmed`, CompanionProtocol.joinGate).
+    private var confirmed: [String] = []
+
+    func isConfirmed(_ requestId: String) -> Bool { confirmed.contains(requestId) }
 
     private init() {}
 
@@ -99,6 +103,10 @@ final class CompanionService: ObservableObject {
                     removeNotification(for: offer)
                 }
             }
+            if control.confirmed, !control.end {
+                confirmed.append(control.requestId)
+                if confirmed.count > 32 { confirmed.removeFirst(confirmed.count - 32) }
+            }
             guard let session = calls?.current, session.companion?.requestId == control.requestId else { return }
             if control.end {
                 DiagLog.shared.write("companion: the computer ended it")
@@ -143,7 +151,8 @@ final class CompanionService: ObservableObject {
         }
         // The deadline goes with the call: checked again right before camera and microphone start.
         let companion = CallSession.Companion(requestId: pending.request.id, deviceId: pending.request.deviceId, media: media,
-                                              deadline: CompanionProtocol.deadline(pending.request, receivedAt: pending.receivedAt))
+                                              deadline: CompanionProtocol.deadline(pending.request, receivedAt: pending.receivedAt),
+                                              confirmsJoin: pending.request.confirmsJoin)
         let name = pending.request.roomName.isEmpty ? (account.summary(for: pending.request.roomId)?.name ?? "Call") : pending.request.roomName
         Task { await calls?.join(account: account, roomId: pending.request.roomId, roomName: name, showCallScreen: true, companion: companion) }
     }

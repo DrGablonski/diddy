@@ -33,9 +33,9 @@ enum AppSoundEnd {
     enum Plan: Equatable {
         /// Hanging up: the microphone channel stays silent until LiveKit is gone.
         case silence
-        /// The microphone is on: its channel comes back up.
+        /// The microphone is on: its channel stays up (MicChannel).
         case raiseChannel
-        /// Muted: the track goes off first; the channel comes up only once that worked.
+        /// Muted: the track goes off; the channel follows the wish afterwards (MicChannel).
         case trackOffThenRaise
     }
 
@@ -43,10 +43,6 @@ enum AppSoundEnd {
         if closed { return .silence }
         return microphoneOn ? .raiseChannel : .trackOffThenRaise
     }
-
-    /// The channel's volume after switching the track off: a track that is still on keeps it at
-    /// 0, or the room would hear a muted person.
-    static func volumeAfterTrackOff(succeeded: Bool) -> Float { succeeded ? 1 : 0 }
 }
 
 /// When the whole-screen share's receiver reports that the broadcast ended.
@@ -78,13 +74,21 @@ final class SerialTaskQueue {
 
     /// Runs `operation` once everything queued before it has finished, and returns its result.
     func run<T>(_ operation: @escaping @MainActor () async -> T) async -> T {
+        await enqueue(operation).value
+    }
+
+    /// Takes the place in line now (without awaiting anything), runs `operation` in its turn.
+    /// For a step whose order matters before its caller can await (the empty membership of
+    /// hanging up must be in line before the next call's first write).
+    @discardableResult
+    func enqueue<T>(_ operation: @escaping @MainActor () async -> T) -> Task<T, Never> {
         let previous = tail
         let task = Task { @MainActor () -> T in
             await previous?.value
             return await operation()
         }
         tail = Task { @MainActor in _ = await task.value }
-        return await task.value
+        return task
     }
 
     /// Waits for everything queued so far.
@@ -97,9 +101,18 @@ final class SerialTaskQueue {
 /// across calls: the first write, the 3-hourly refresh, the fresh membership of the key
 /// recovery and the empty one of hanging up go out strictly in order. So a write of a call that
 /// ended can never land after the first write of the next call in the same room.
+///
+/// Each write is bounded (R5): a slow or rate-limiting homeserver (HTTP 429) cannot hold the line
+/// for minutes. The SDK gives up after `retryLimit` retries of at most `attemptTimeoutMs` each;
+/// the write is never abandoned while it may still land, so the order holds.
 @MainActor
 enum MembershipWrites {
     private static var queues: [String: SerialTaskQueue] = [:]
+
+    /// Retries of one membership write after the first try (Rust SDK `RequestConfigOverride`).
+    nonisolated static let retryLimit: UInt64 = 2
+    /// One attempt of a membership write, in ms.
+    nonisolated static let attemptTimeoutMs: UInt64 = 10_000
 
     static func key(accountId: String, roomId: String, stateKey: String) -> String {
         "\(accountId)\n\(roomId)\n\(stateKey)"
@@ -132,23 +145,78 @@ struct MembershipRetraction {
     }
 }
 
-/// The microphone's own channel in LiveKit's mixer while the sound of other apps is shared in
-/// the microphone track. Read again after every await: what is wanted may have changed meanwhile.
+/// What the person wants from the microphone (mute, deafen, push-to-talk, the join's start), apart
+/// from what LiveKit has done so far. Set at once, before anything is awaited; every queued switch
+/// applies the wish as it is when its turn comes, so an older unmute still running cannot leave
+/// the microphone open after a newer mute or deafen.
+struct MicWish {
+    private(set) var wanted: Bool
+    private(set) var generation = 0
+
+    init(wanted: Bool = true) { self.wanted = wanted }
+
+    /// A new wish; returns its token.
+    @discardableResult
+    mutating func set(_ on: Bool) -> Int {
+        wanted = on
+        generation += 1
+        return generation
+    }
+
+    /// The switch for `token` failed: when nothing newer was wished, the wish falls back to what
+    /// is in effect (so the channel does not stay open for a track that is off, or the other way).
+    mutating func failed(token: Int, inEffect: Bool) {
+        if token == generation { wanted = inEffect }
+    }
+}
+
+/// The microphone's own channel in LiveKit's mixer (`micVolume`). It is lowered at once when the
+/// wish turns off (outside the queue of switches), and raised only after a LiveKit call returned,
+/// from the wish as it is then. The sound of other apps shares the microphone track, so this
+/// channel is what keeps a muted microphone out while that sound goes on.
 enum MicChannel {
-    /// nil: hanging up, the teardown owns the channel. Muted with the track running for app
-    /// sound: silent. Otherwise up.
-    static func volume(closed: Bool, microphoneOn: Bool, trackRunsForAppSound: Bool) -> Float? {
+    /// nil: hanging up, the teardown owns the channel. Otherwise open only while wanted.
+    static func volume(closed: Bool, wanted: Bool) -> Float? {
         if closed { return nil }
-        if microphoneOn { return 1 }
-        return trackRunsForAppSound ? 0 : 1
+        return wanted ? 1 : 0
+    }
+}
+
+/// The two ways this device can send its screen: LiveKit's in-app capture ("Only Diddy", or
+/// ScreenCaptureKit) and the broadcast extension (the whole screen). Only one may run at a time,
+/// and each counts from the moment it starts capturing until its end is confirmed (the in-app
+/// capture stopped, the extension's track unpublished), so the recovery-key shield holds until
+/// every path is over (R3).
+struct ScreenCapturePaths {
+    enum Path: Hashable { case inApp, broadcast }
+
+    private(set) var running: [Path: Int] = [:]
+
+    /// `path` may start: no other path runs (the same path may overlap with its own end).
+    func mayStart(_ path: Path) -> Bool {
+        running.allSatisfy { $0.key == path }
+    }
+
+    func isRunning(_ path: Path) -> Bool { running[path] != nil }
+
+    var anyRunning: Bool { !running.isEmpty }
+
+    mutating func began(_ path: Path) {
+        running[path, default: 0] += 1
+    }
+
+    /// One start of `path` has ended for sure.
+    mutating func ended(_ path: Path) {
+        guard let count = running[path] else { return }
+        running[path] = count > 1 ? count - 1 : nil
     }
 }
 
 /// The screen may go out: secrets (the recovery key) stay hidden. Raised before the capture
 /// starts (LiveKit starts it inside `setScreenShare` before the publish returns) and kept until
-/// the share stopped for sure or failed to start.
+/// the share stopped for sure or failed to start, on every capture path (ScreenCapturePaths).
 enum ScreenShield {
-    static func raised(sharing: Bool, starting: Bool, stopping: Bool, broadcast: Bool) -> Bool {
-        sharing || starting || stopping || broadcast
+    static func raised(sharing: Bool, starting: Bool, stopping: Bool, capturing: Bool) -> Bool {
+        sharing || starting || stopping || capturing
     }
 }

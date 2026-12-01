@@ -38,6 +38,8 @@ enum RingLogic {
     ///   - generation: the sender's memberships that ring now; nil when they could not be read.
     ///     Then a declined notification may be an earlier call's (the same person calling again
     ///     soon after) and is passed over: it must not end the new ring.
+    /// A decline from another device ends the ring only when the notification refers to one of
+    /// the ringing memberships (`m.reference`); without that it may belong to an earlier call.
     static func judge(sentMs: UInt64, sender: String, declinedBy: [String], ownUserId: String,
                       callers: [String], ringStartedMs: UInt64,
                       reference: String? = nil, generation: Generation? = nil) -> Verdict {
@@ -47,10 +49,15 @@ enum RingLogic {
         guard let generation else { return declined ? .ignore : .belongs }
         if let reference, !generation.eventIds.isEmpty {
             guard generation.eventIds.contains(reference) else { return .ignore }
-        } else if let created = generation.createdMs, sentMs + createdSlackMs < created {
-            return .ignore
+            return declined ? .declined : .belongs
         }
-        return declined ? .declined : .belongs
+        // Not tied to the ringing membership by a reference: the time alone cannot tell this
+        // call's notification from one of a call a few seconds earlier (the same person calling
+        // again 5 s after you declined). Such a decline ends nothing; the ring stops when you
+        // pick up elsewhere, the caller leaves, or it times out.
+        if declined { return .ignore }
+        if let created = generation.createdMs, sentMs + createdSlackMs < created { return .ignore }
+        return .belongs
     }
 
     /// The membership event a notification refers to, from its raw JSON (`content.m.relates_to`

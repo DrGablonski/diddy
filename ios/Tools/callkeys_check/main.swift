@@ -212,43 +212,103 @@ check(!recovery.shouldAnnounce(waiting: 1, now: 500), "bounded per call")
 check(K.resendDelayMs(failures: 1) == 5000 && K.resendDelayMs(failures: 2) == 10_000
       && K.resendDelayMs(failures: 4) == 30_000 && K.resendDelayMs(failures: 50) == 30_000, "send retries back off to 30 s")
 
-// MARK: A rejoin with a new key (S8)
+// MARK: A rejoin with a new key (S8, R7)
 
 do {
     // A desktop with the legacy identity joins, sends its key, leaves, joins again with a new
     // membership; its new key is lost. The old key must not count as "their key arrived".
+    // Times in ms like the real ones: memberships created at t1 and t2, keys carry `sent_ts`.
+    let t1: UInt64 = 1_700_000_000_000, t2 = t1 + 60_000
     var keys = ReceivedKeyStore()
     let desk = CallDevice(userId: "@alice:hs", deviceId: "DESK")
-    keys.observe(members: [desk: 100])
-    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1)
+    keys.observe(members: [desk: t1])
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1, sentTs: t1 + 200)
     _ = keys.installs(legacyMembers: [desk], liveKit: [desk.identity])
-    keys.observe(members: [desk: 100])
+    keys.observe(members: [desk: t1])
     check(keys.keysFrom == [desk.identity], "first membership: its key counts")
-    keys.observe(members: [desk: 100])
+    keys.observe(members: [desk: t1])
     check(keys.keysFrom == [desk.identity], "a refresh of the same membership changes nothing")
-    keys.observe(members: [desk: 200])
+    keys.observe(members: [desk: t2])
     check(keys.keysFrom.isEmpty, "rejoined (new created_ts), new key lost: the identity is missing a key again")
     check(keys.installs(legacyMembers: [desk], liveKit: [desk.identity]).isEmpty, "the old key is not set again")
-    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2)
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2, sentTs: t2 + 100)
     _ = keys.installs(legacyMembers: [desk], liveKit: [desk.identity])
-    keys.observe(members: [desk: 200])
+    keys.observe(members: [desk: t2])
     check(keys.keysFrom == [desk.identity], "the new membership's key counts")
 
     // left (observed), then back: everything from before the leave is old
     keys.observe(members: [:])
-    keys.observe(members: [desk: 300])
+    keys.observe(members: [desk: t2 + 60_000])
     check(keys.keysFrom.isEmpty, "left and back: earlier keys do not count")
 
-    // the new key can arrive before the new membership is read: it stays
+    // R7: the new key arrives before the new membership, and a further read still shows the old
+    // membership (the state lags behind the to-device message). The next read must not take the
+    // new key for the old membership's.
     var early = ReceivedKeyStore()
-    early.observe(members: [desk: 100])
-    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1)
-    early.observe(members: [desk: 100])
-    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2)
-    early.observe(members: [desk: 200])
-    let installed = early.installs(legacyMembers: [desk], liveKit: [desk.identity])
-    check(installed == [ReceivedKeyStore.Install(identity: desk.identity, index: 1, key: k2)], "only the key that may be the new one is set")
-    check(early.keysFrom == [desk.identity], "a key that came after the last look at the old membership counts")
+    early.observe(members: [desk: t1])
+    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1, sentTs: t1 + 200)
+    early.observe(members: [desk: t1])
+    early.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2, sentTs: t2 + 50)
+    early.observe(members: [desk: t1]) // the intermediate read: old membership, new key already here
+    _ = early.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    early.observe(members: [desk: t2])
+    check(early.keysFrom == [desk.identity], "the early new key counts after the intermediate read")
+    check(early.entries.first(where: { $0.index == 1 })?.stale == false, "the new key is the new membership's")
+    check(early.entries.first(where: { $0.index == 0 })?.stale == true, "the old key is the old membership's")
+    check(early.entries.allSatisfy { !$0.installedFor.isEmpty }, "both keys are set (an old key in its own slot is harmless)")
+
+    // within the clock slack a key counts for the new membership
+    var slack = ReceivedKeyStore()
+    slack.observe(members: [desk: t1])
+    slack.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1, sentTs: t2 - 3_000)
+    slack.observe(members: [desk: t2])
+    _ = slack.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(slack.keysFrom == [desk.identity], "a sender clock a little behind: the key still counts")
+
+    // a key with a time, arriving while the old membership is shown, is placed by its time at once
+    var placed = ReceivedKeyStore()
+    placed.observe(members: [desk: t2])
+    placed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1, sentTs: t1)
+    _ = placed.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(placed.keysFrom.isEmpty, "a delayed key of an earlier membership does not count")
+
+    // Without sent_ts the read order cannot tell: the same intermediate read keeps the key counted,
+    // and LiveKit's decryption state (KeyDecryption) decides what is shown.
+    var untimed = ReceivedKeyStore()
+    untimed.observe(members: [desk: 100])
+    untimed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: k1)
+    untimed.observe(members: [desk: 100])
+    untimed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 1, key: k2)
+    untimed.observe(members: [desk: 100])
+    _ = untimed.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    untimed.observe(members: [desk: 200])
+    check(untimed.keysFrom == [desk.identity], "no times: an early new key is not marked stale by the intermediate read")
+    untimed.observe(members: [:])
+    check(untimed.keysFrom.isEmpty, "no times, left: nothing counts")
+    untimed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 2, key: k3)
+    untimed.observe(members: [desk: 300])
+    _ = untimed.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(untimed.keysFrom == [desk.identity], "no times: a key that came after the leave counts for the return")
+    check(untimed.entries.filter { !$0.stale }.map(\.index) == [2], "keys from before the leave stay old")
+}
+
+// MARK: LiveKit's decryption state (R7)
+
+do {
+    var decryption = KeyDecryption()
+    let desk = "@alice:hs:DESK", phone = "@alice:hs:PHONE", bob = "@bob:hs:B"
+    decryption.update(identity: desk, track: "TR_a", state: .failing)
+    decryption.update(identity: phone, track: "TR_b", state: .decrypting)
+    check(decryption.usable(keysFrom: [desk, bob]) == [bob, phone],
+          "a key set but its track cannot be decrypted: missing; a track that decrypts: there")
+    decryption.update(identity: desk, track: "TR_a", state: .decrypting)
+    check(decryption.usable(keysFrom: []) == [desk, phone], "decrypts again: counts")
+    decryption.update(identity: desk, track: "TR_v", state: .failing)
+    check(!decryption.usable(keysFrom: [desk]).contains(desk), "one failing track is enough")
+    decryption.update(identity: desk, track: "TR_v", state: .unknown)
+    check(decryption.usable(keysFrom: []).contains(desk), "the failing track went away")
+    decryption.retain([bob])
+    check(decryption.usable(keysFrom: []).isEmpty, "participants that left are forgotten")
 }
 
 // MARK: Missing-key look-again times (S8)
@@ -285,6 +345,57 @@ do {
     queue.failed([a], key: k1, index: 3)
     queue.failed([a], key: k2, index: 4)
     check(queue.take(members: [a], validKeys: [k1, k2]) == [KeyResendQueue.Batch(key: k2, index: 4, devices: [a])], "the newest key for a device wins")
+}
+
+// MARK: A rotation that does not get out (R2, R6)
+
+do {
+    let a = CallDevice(userId: "@a:hs", deviceId: "A"), b = CallDevice(userId: "@b:hs", deviceId: "B")
+    var made = 0
+    func newKey() -> Data { made += 1; return Data([UInt8(made)]) }
+    var rotation = KeyRotation(currentIndex: 4)
+    check(rotation.needed(now: 1_000), "a rotation starts its deadline")
+    check(!rotation.needed(now: 2_000), "only once")
+    check(!rotation.shouldPause(now: 4_999) && rotation.shouldPause(now: 5_000), "sending pauses after 4 s without the new key in use")
+    let members: [CallDevice: UInt64] = [a: 10, b: 20]
+    let first = rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: newKey)
+    check(first.pending.index == 5 && !first.replaced, "the next slot")
+    // R6: the send reached nobody (but the homeserver may have taken it)
+    rotation.sent(key: first.pending.key, tried: [a, b], served: [], members: members)
+    check(!rotation.canActivate(members: members), "reached nobody: not used yet")
+    check(KeyResendQueue().isEmpty && rotation.unserved(members) == [a, b], "both still need it")
+    let retry = rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: newKey)
+    check(retry.pending.key == first.pending.key && retry.pending.index == 5 && !retry.replaced,
+          "the retry sends the same bytes in the same slot")
+    rotation.sent(key: retry.pending.key, tried: [a], served: [a], members: members)
+    check(rotation.unserved(members) == [b], "a has it now")
+    check(rotation.canActivate(members: members), "reached someone: used")
+    check(rotation.resendDelayMs(failures: 4) == 5_000, "retried every 5 s while due")
+    rotation.activated()
+    check(!rotation.isNeeded && !rotation.shouldPause(now: 99_000), "in use: no pause")
+    check(rotation.resendDelayMs(failures: 4) == 30_000, "back to the normal back-off")
+
+    // a device the pending key went to leaves: replaced deliberately, in a fresh slot
+    _ = rotation.needed(now: 10_000)
+    let second = rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: newKey)
+    check(second.pending.index == 6, "slots are not reused")
+    rotation.sent(key: second.pending.key, tried: [a, b], served: [b], members: members)
+    let without = rotation.prepare(members: [a: 10], senderFollowsKeyIndex: true, newKey: newKey)
+    check(without.replaced && without.pending.index == 7 && without.pending.key != second.pending.key,
+          "b, who may hold it, left: a new key in the next slot")
+    let rejoined = rotation.prepare(members: [a: 11], senderFollowsKeyIndex: true, newKey: newKey)
+    check(rejoined.replaced == false, "not sent to anyone yet: kept, even when a member changed")
+
+    // the device came back: no rotation needed any more; the slot stays used up
+    rotation.dropped()
+    check(!rotation.isNeeded && rotation.pending == nil, "dropped")
+    _ = rotation.needed(now: 20_000)
+    check(rotation.prepare(members: members, senderFollowsKeyIndex: true, newKey: newKey).pending.index == 8,
+          "a dropped key's slot is never filled with other bytes")
+    var empty = KeyRotation(currentIndex: 0)
+    _ = empty.needed(now: 0)
+    _ = empty.prepare(members: [:], senderFollowsKeyIndex: true, newKey: newKey)
+    check(empty.canActivate(members: [:]), "nobody left to send to: used at once")
 }
 
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }

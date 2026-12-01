@@ -183,14 +183,31 @@ final class ScheduledMessageStore: ObservableObject {
         }
     }
 
+    /// Cancels the entry as the row showed it. Throws `AlreadyGone` when it was sent, cancelled or
+    /// replaced meanwhile (a late tap of an old row), so Edit never loads a sent message.
     func cancel(_ item: Scheduled) async throws {
+        _ = try await take(item)
+    }
+
+    /// Edit: takes the message off the schedule and returns the saved entry, only once it was
+    /// really removed (here, and on the server for server ones).
+    func takeForEdit(_ item: Scheduled) async throws -> Scheduled {
+        try await take(item)
+    }
+
+    private func take(_ item: Scheduled) async throws -> Scheduled {
+        switch SendLaterLogic.cancelCheck(item, in: items, sending: sendingIds) {
+        case .gone: throw AlreadyGone()
+        // On its way already: removing it would only hide a message that still goes out.
+        case .beingSent: throw BeingSent()
+        case .remove: break
+        }
         if item.route == .server, let delayId = item.delayId {
             try await serverAction(delayId, action: "cancel") { self.remove([item.id]) }
         } else {
-            // On its way already: removing it would only hide a message that still goes out.
-            guard canChange(item) else { throw BeingSent() }
             remove([item.id])
         }
+        return item
     }
 
     func sendNow(other: SendLaterLogic.ServerMessage) async throws {
