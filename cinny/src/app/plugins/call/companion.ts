@@ -229,13 +229,28 @@ export const controlCompanion = async (
   }
 };
 
-/** Ends it: the phone leaves the call. Also calls off a request nobody answered yet. */
+/**
+ * Ends it: the phone leaves the call. Also calls off a request nobody answered yet. The request
+ * ends here at once, before anything is sent: a phone's "joined, waiting" that arrives while the
+ * `end` is still being encrypted and queued gets `end` too, never another `confirmed` (Q2).
+ */
 export const endCompanion = async (mx: MatrixClient): Promise<void> => {
   const before = snapshot;
-  if (before.phase === 'connected') await controlCompanion(mx, { end: true });
   set(IDLE);
-  if (before.requestId && companionRequestNeedsEnd(before.phase, IDLE.phase)) {
-    endRequest(mx, before.requestId);
+  const { requestId, phoneDeviceId } = before;
+  if (requestId && companionRequestNeedsEnd(before.phase, IDLE.phase)) {
+    endRequest(mx, requestId);
+  }
+  if (before.phase !== 'connected' || !requestId || !phoneDeviceId) return;
+  try {
+    await sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: phoneDeviceId }],
+      makeCompanionControl(requestId, { end: true })
+    );
+  } catch (e) {
+    diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`);
   }
 };
 
@@ -256,8 +271,19 @@ const watchPhone = (mx: MatrixClient) => {
   watch = window.setInterval(() => {
     if (!companionLost(snapshot, lastHeard, Date.now())) return;
     diag('companion: no word from the iPhone, taking microphone and camera back');
-    controlCompanion(mx, { end: true });
+    const { requestId, phoneDeviceId } = snapshot;
+    // ended here first (Q2), then told
     set({ ...snapshot, phase: 'ended', endReason: 'lost' });
+    if (requestId && phoneDeviceId) {
+      sendEncrypted(
+        mx,
+        COMPANION_CONTROL,
+        [{ userId: mx.getSafeUserId(), deviceId: phoneDeviceId }],
+        makeCompanionControl(requestId, { end: true })
+      ).catch((e) =>
+        diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`)
+      );
+    }
   }, WATCH_MS);
 };
 
