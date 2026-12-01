@@ -54,6 +54,8 @@ function setup({ bridge = true, worklet, native, unavailable, enabled = true } =
   const calls = [], contexts = [], sockets = [], diagnostics = [], timers = new Map();
   const acquisitions = [], processors = [], workers = [], blobs = new Map(), listeners = [];
   let timerId = 0, statsStopped = 0, nodes = 0, modules = 0, blobId = 0;
+  // The page's clock (deadlines); timers above never fire by themselves.
+  const clock = { now: 1_000_000 };
   const window = {
     ...(native ? { __DIDDY_SYS_AUDIO__: native } : {}),
     ...(!native && bridge ? { __CINNY_SYS_AUDIO__: { port: 1, token: 'mock-fixture' } } : {}),
@@ -129,6 +131,7 @@ function setup({ bridge = true, worklet, native, unavailable, enabled = true } =
     close() { this.closed = true; }
     format() { this.onmessage?.({ data: JSON.stringify({ type: 'format' }) }); }
     busy() { this.onmessage?.({ data: JSON.stringify({ type: 'error', message: 'busy' }) }); }
+    text(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
     frame(buffer) { this.onmessage?.({ data: buffer }); }
   }
   class Worker {
@@ -155,6 +158,7 @@ function setup({ bridge = true, worklet, native, unavailable, enabled = true } =
   let stored = enabled ? null : 'false';
   vm.runInNewContext(compiled, {
     exports, window, AudioContext, AudioWorkletNode, WebSocket, Worker, MessageChannel, DOMException, Error, Blob, Event, URL,
+    Date: { now: () => clock.now }, Math,
     localStorage: { getItem: () => stored, setItem: (_key, value) => { stored = value; } },
     require: (id) => { if (!(id in mocks)) throw new Error(id); return mocks[id]; },
   }, { filename });
@@ -167,7 +171,7 @@ function setup({ bridge = true, worklet, native, unavailable, enabled = true } =
   /** The main-process end of a native capture's port; its other end goes to the page. */
   const deliverPort = (id) => { const channel = new MessageChannel(); postPort(id, channel.port2); return channel.port1; };
   return {
-    ...exports, calls, contexts, sockets, diagnostics, timers, acquisitions, processors, workers, runTimers, postPort, deliverPort,
+    ...exports, calls, contexts, sockets, diagnostics, timers, acquisitions, processors, workers, runTimers, postPort, deliverPort, clock,
     capture: (options = { video: true, audio: true }) => navigator.mediaDevices.getDisplayMedia(options),
     statsStopped: () => statsStopped,
     nodes: () => nodes,
@@ -301,27 +305,35 @@ test('a busy audio bridge is retried with a short backoff, then audio connects',
   stream.video.stop();
 });
 
-test('a bridge that stays busy falls back to live video and releases audio resources', async () => {
+test('a bridge that stays busy is retried until the setup deadline, then falls back to live video', async () => {
   const env = setup();
   const capture = env.capture(), stream = new Stream();
   env.acquisitions[0].resolve(stream);
   await flush();
+  const started = env.clock.now;
+  const budgets = [];
   let retries = 0;
   for (;;) {
+    budgets.push(Number(new URL(env.sockets.at(-1).url).searchParams.get('budget')));
     env.sockets.at(-1).busy();
     await flush();
-    // only the backoff timer may be pending besides the setup timeout
-    const before = env.sockets.length;
-    const backoff = [...env.timers.entries()].at(-1);
-    if (env.timers.size < 2) break;
-    env.timers.delete(backoff[0]);
-    backoff[1]();
+    if (env.timers.size < 2) break; // no backoff timer: given up
+    const [id, backoff] = [...env.timers.entries()].at(-1);
+    env.timers.delete(id);
+    env.clock.now += 500; // the backoff plus the bridge's own 750 ms claim wait, roughly
+    backoff();
     await flush();
-    assert.equal(env.sockets.length, before + 1);
     retries += 1;
-    assert.ok(retries < 20, 'retries are bounded');
+    assert.ok(retries < 100, 'retries are bounded');
   }
-  assert.ok(retries >= 3);
+  // far more than the old fixed 6 retries (about 7 s): the page waits as long as its deadline allows
+  assert.ok(retries > 20, `retries=${retries}`);
+  assert.ok(env.clock.now - started > 12000);
+  assert.ok(env.clock.now - started <= 15000);
+  // every attempt tells the bridge how long the page still waits, shrinking with the deadline
+  assert.equal(budgets[0], 15000 - 500);
+  assert.ok(budgets.every((budget, i) => i === 0 || budget < budgets[i - 1]));
+  assert.ok(budgets.at(-1) >= 1000);
   assert.equal(await capture, stream);
   assert.equal(stream.video.readyState, 'live');
   assert.equal(stream.audio.length, 0);
@@ -389,7 +401,7 @@ function nativeBridge() {
   const listeners = new Set(), stopped = [], starts = [];
   return {
     starts, stopped, listeners,
-    start() { const d = deferred(); starts.push(d); return d.promise; },
+    start(id) { const d = deferred(); d.id = id; starts.push(d); return d.promise; },
     stop(id) { stopped.push(id); return Promise.resolve(); },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     emit(message) { listeners.forEach((listener) => listener(message)); },
@@ -581,10 +593,13 @@ test('turning system sound off during the handshake publishes no track and shows
   const native = nativeBridge(), env = setup({ native });
   const capture = env.capture(), stream = new Stream(); env.acquisitions[0].resolve(stream); await flush();
   env.screenShareAudio.setEnabled(false);
-  native.starts[0].resolve('linux-1'); await flush();
+  const { id } = native.starts[0];
+  // the main process gets the stop for the id it is starting right away
+  assert.deepEqual(native.stopped, [id]);
+  native.starts[0].resolve(id); await flush();
   assert.equal(await capture, stream);
   assert.equal(stream.audio.length, 0);
-  assert.deepEqual(native.stopped, ['linux-1']);
+  assert.deepEqual(native.stopped, [id]);
   assert.equal(env.screenShareAudio.getSnapshot().error, undefined);
   stream.video.stop();
 });
@@ -671,7 +686,7 @@ test('socket worker: frames go straight to the worklet port, bounded by unacknow
   const env = setup();
   const stream = await env.complete(env.capture());
   const socket = env.sockets[0];
-  assert.match(socket.url, /^ws:\/\/127\.0\.0\.1:1\/\?token=mock-fixture$/);
+  assert.match(socket.url, /^ws:\/\/127\.0\.0\.1:1\/\?token=mock-fixture&budget=\d+$/);
   socket.frame(pcm(480));
   await flush();
   assert.equal(env.processors[0].size, 480);
@@ -709,5 +724,79 @@ test('a socket that closes after the handshake ends the share sound for LiveKit'
   assert.deepEqual(ended, ['ended']);
   assert.equal(env.screenShareAudio.getSnapshot().active, false);
   assert.equal(stream.video.readyState, 'live');
+  stream.video.stop();
+});
+
+// S5: READY and an ERROR in the same moment. The error reaches the page before the start answer.
+test('a helper error that arrives before the start answer still fails the handshake', async () => {
+  const native = nativeBridge(), env = setup({ native });
+  const capture = env.capture(), stream = new Stream();
+  env.acquisitions[0].resolve(stream); await flush();
+  const { id } = native.starts[0];
+  assert.equal(typeof id, 'string');
+  assert.ok(id.length >= 8);
+  const main = env.deliverPort(id); // the port comes first, before READY
+  native.emit({ id, error: 'driver disconnected' });
+  native.starts[0].resolve(id);
+  assert.equal(await capture, stream);
+  assert.equal(stream.audio.length, 0);
+  const snapshot = env.screenShareAudio.getSnapshot();
+  assert.equal(snapshot.active, false);
+  assert.equal(snapshot.error, 'driver disconnected');
+  assert.deepEqual(native.stopped, [id]);
+  await flush();
+  assert.equal(main.other.closed, true, 'the dead port is not kept');
+  stream.video.stop();
+});
+test('the page picks a new capture id for every start', async () => {
+  const native = nativeBridge(), env = setup({ native });
+  const capture = env.capture(); env.acquisitions[0].resolve(new Stream()); await flush();
+  const first = native.starts[0].id;
+  native.starts[0].resolve(first); env.deliverPort(first);
+  const stream = await capture;
+  env.screenShareAudio.setEnabled(false);
+  env.screenShareAudio.setEnabled(true);
+  assert.notEqual(native.starts[1].id, first);
+  stream.video.stop();
+});
+
+// S16: a failed start must not leave the port the main process already sent.
+test('a rejected start closes the port that came before it, and one that comes later', async () => {
+  const native = nativeBridge(), env = setup({ native });
+  const capture = env.capture(), stream = new Stream();
+  env.acquisitions[0].resolve(stream); await flush();
+  const { id } = native.starts[0];
+  const early = env.deliverPort(id);
+  native.starts[0].reject(new Error('Audio server unavailable'));
+  assert.equal(await capture, stream);
+  await flush();
+  assert.equal(early.other.closed, true);
+  const late = env.deliverPort(id);
+  assert.equal(late.other.closed, true);
+  assert.equal(env.screenShareAudio.getSnapshot().error, 'Audio server unavailable');
+  stream.video.stop();
+});
+
+// S15: the bridge says why it ends a running capture, then closes the socket.
+test('macOS: the bridge\'s reason for ending a running capture reaches the status', async () => {
+  const env = setup();
+  const stream = await env.complete(env.capture());
+  const ended = endedEvents(stream.audio[0]);
+  env.sockets[0].text({ type: 'error', message: 'the output device went away' });
+  env.sockets[0].onclose();
+  await flush();
+  assert.deepEqual(ended, ['ended']);
+  assert.equal(env.screenShareAudio.getSnapshot().error, 'the output device went away');
+  assert.equal(stream.video.readyState, 'live');
+  stream.video.stop();
+});
+test('macOS: a socket that just closes after the handshake ends quietly, without an error', async () => {
+  const env = setup();
+  const stream = await env.complete(env.capture());
+  env.sockets[0].text({ type: 'stats', value: 1 });
+  env.sockets[0].onclose();
+  await flush();
+  assert.equal(env.screenShareAudio.getSnapshot().error, undefined);
+  assert.equal(env.screenShareAudio.getSnapshot().active, false);
   stream.video.stop();
 });

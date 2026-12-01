@@ -24,6 +24,9 @@ const EXIT_GRACE_MS = 1000;
  * `createChannel()` returns `{ port1, port2 }` (Electron: `new MessageChannelMain()`); port2 goes to
  * the page through `deliverPort(id, port2)`. Without a channel the PCM is dropped (tests).
  */
+/** A capture id the page may choose (it is echoed in IPC messages, so keep it short and plain). */
+const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(id);
+
 function createSystemAudio({ helper, send, createChannel, deliverPort = () => {}, spawnProcess = spawn, rootPid = process.pid, timeoutMs = 10000, exitGraceMs = EXIT_GRACE_MS, log = () => {} }) {
   let current;
   const stop = (id, reason = 'Audio capture canceled') => {
@@ -39,9 +42,13 @@ function createSystemAudio({ helper, send, createChannel, deliverPort = () => {}
     kill.unref?.();
     session.child.once('exit', () => clearTimeout(kill));
   };
-  const start = () => {
+  /**
+   * `requestedId`: the page's own id for this capture, so it can attribute an error that arrives
+   * before (or together with) the start answer. Anything else gets a fresh one.
+   */
+  const start = (requestedId) => {
     if (current) stop(current.id);
-    const id = randomUUID();
+    const id = validId(requestedId) ? requestedId : randomUUID();
     // windowsHide: the Windows helper is a console program, no window may flash up.
     const child = spawnProcess(helper, [String(rootPid)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const session = { id, child, pending: Buffer.alloc(0), inFlight: 0, ready: false, dropped: 0 };
@@ -49,7 +56,7 @@ function createSystemAudio({ helper, send, createChannel, deliverPort = () => {}
     const ready = new Promise((resolve, reject) => {
       session.reject = reject;
       session.timer = setTimeout(() => fail('Audio server did not become ready'), timeoutMs);
-      session.resolve = () => { clearTimeout(session.timer); session.reject = undefined; resolve(id); };
+      session.resolve = () => { clearTimeout(session.timer); session.reject = undefined; session.resolve = undefined; resolve(id); };
     });
     function fail(message) {
       if (current !== session) return;
@@ -70,10 +77,9 @@ function createSystemAudio({ helper, send, createChannel, deliverPort = () => {}
     const line = (text) => {
       // Every helper line goes to the app log so the next failure explains itself.
       if (text) log(`system audio: helper: ${text}`);
-      if (text === 'READY' && !session.ready && current === session) {
-        session.ready = true;
-        session.resolve();
-      } else if (text.startsWith('ERROR ')) fail(text.slice(6));
+      // The start is answered after the whole chunk: an ERROR right behind READY fails it instead.
+      if (text === 'READY' && !session.ready && current === session) session.ready = true;
+      else if (text.startsWith('ERROR ')) fail(text.slice(6));
       // INFO and WARN lines (for example one application's monitor failing) never end the capture.
     };
     child.stderr.on('data', (data) => {
@@ -85,7 +91,8 @@ function createSystemAudio({ helper, send, createChannel, deliverPort = () => {}
         line(text);
       }
       // Only an unterminated partial line is bounded; many complete lines in one chunk are fine.
-      if (status.length > 4096) { fail('Invalid audio helper response'); }
+      if (status.length > 4096) { fail('Invalid audio helper response'); return; }
+      if (session.ready && session.resolve && current === session) session.resolve();
     });
     child.stdout.on('data', (data) => {
       if (current !== session || !session.ready) return;

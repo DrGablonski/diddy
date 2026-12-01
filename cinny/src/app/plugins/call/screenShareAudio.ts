@@ -27,7 +27,11 @@ import { startStatsLogging, trackPeerConnections } from './streamStats';
 /** Electron reports only errors this way; the PCM comes over a MessagePort (see waitForPort). */
 type NativeMessage = { id: string; error?: string };
 type NativeBridge = {
-  start: () => Promise<string>;
+  /**
+   * The page picks the capture id: errors the helper reports right away (even in the same moment
+   * as READY) carry an id the page already knows. Answers the id in use.
+   */
+  start: (id?: string) => Promise<string>;
   stop: (id: string) => Promise<void>;
   subscribe: (listener: (message: NativeMessage) => void) => () => void;
 };
@@ -38,16 +42,28 @@ const STORAGE_KEY = 'callScreenShareAudio';
 const CONNECT_TIMEOUT_MS = 15000;
 const WORKLET_NAME = 'cinny-system-audio';
 /**
- * The macOS bridge answers "busy" while the previous share's capture is still shutting down (up to
- * about 1.5 s). Retry with these waits, ~2 s in total, well inside CONNECT_TIMEOUT_MS.
+ * The macOS bridge answers "busy" while the previous share's capture still holds its slot (the
+ * bridge itself waits up to 750 ms for it). Retry with these waits (the last one repeats) for as
+ * long as the setup deadline leaves room for a helper start.
  */
-const BUSY_RETRY_MS = [100, 200, 300, 400, 500, 500];
+const BUSY_RETRY_MS = [100, 200, 300, 400, 500];
+/** A retry needs at least this much of the deadline left: claiming plus starting the helper. */
+const MIN_ATTEMPT_MS = 1500;
+/**
+ * Each attempt tells the bridge how long the page still waits (`budget=`), minus this margin for
+ * the answer to arrive. Claiming the slot and starting the helper share that one deadline.
+ */
+const BUDGET_MARGIN_MS = 500;
+/** Longest error text the socket worker keeps for the end of a running capture. */
+const MAX_ERROR_LENGTH = 300;
 /** Unacknowledged 10 ms frames the socket worker sends to the worklet before it drops (200 ms). */
 const SOCKET_MAX_IN_FLIGHT = 20;
 /** Window message the Electron preload uses to hand over a capture's MessagePort. */
 const PORT_MESSAGE = 'diddy:system-audio-port';
 /** Ports that arrived before the page asked for them; more are closed (oldest first). */
 const MAX_PARKED_PORTS = 4;
+/** Ids of ended captures whose late ports are closed on arrival. */
+const MAX_DEAD_IDS = 16;
 
 // Ring buffer player. Waits for ~40ms before starting, and keeps latency under ~200ms by
 // dropping the oldest samples when the producer runs ahead. The PCM arrives on a MessagePort of
@@ -162,6 +178,8 @@ self.onmessage = (event) => {
     s.binaryType = 'arraybuffer';
     socket = s;
     let ready = false;
+    // The bridge's reason for ending a running capture, passed on with "closed"/"failed".
+    let reason;
     s.onmessage = (e) => {
       if (socket !== s) return;
       if (typeof e.data !== 'string') {
@@ -170,9 +188,14 @@ self.onmessage = (event) => {
         port.postMessage(e.data, [e.data]);
         return;
       }
-      if (ready) return;
       let msg = null;
       try { msg = JSON.parse(e.data); } catch (err) { msg = null; }
+      if (ready) {
+        if (msg && msg.type === 'error' && typeof msg.message === 'string') {
+          reason = msg.message.slice(0, ${MAX_ERROR_LENGTH});
+        }
+        return;
+      }
       if (msg && msg.type === 'format') {
         ready = true;
         self.postMessage({ type: 'format', attempt });
@@ -189,12 +212,12 @@ self.onmessage = (event) => {
     s.onerror = () => {
       if (socket !== s) return;
       drop();
-      self.postMessage({ type: 'failed', attempt });
+      self.postMessage({ type: 'failed', attempt, message: reason });
     };
     s.onclose = () => {
       if (socket !== s) return;
       socket = null;
-      self.postMessage({ type: 'closed', attempt });
+      self.postMessage({ type: 'closed', attempt, message: reason });
     };
   } else if (m.type === 'close') {
     drop();
@@ -248,6 +271,7 @@ const detachSource = (node: AudioWorkletNode) => {
 // Electron: ports the preload forwarded with window.postMessage (contextBridge cannot pass them).
 const parkedPorts = new Map<string, MessagePort>();
 const portWaiters = new Map<string, (port: MessagePort) => void>();
+const deadIds: string[] = [];
 let listeningForPorts = false;
 const listenForPorts = () => {
   if (listeningForPorts) return;
@@ -259,6 +283,10 @@ const listenForPorts = () => {
     if (!data || data.type !== PORT_MESSAGE || typeof data.id !== 'string') return;
     const [port] = event.ports;
     if (!port || event.ports.length !== 1) return;
+    if (deadIds.includes(data.id)) {
+      port.close();
+      return;
+    }
     const waiter = portWaiters.get(data.id);
     if (waiter) {
       portWaiters.delete(data.id);
@@ -274,9 +302,17 @@ const listenForPorts = () => {
     }
   });
 };
+/** The capture `id` is over: close its port now, or when it still arrives. */
 const discardPort = (id: string) => {
   parkedPorts.get(id)?.close();
   parkedPorts.delete(id);
+  if (!deadIds.includes(id)) deadIds.push(id);
+  if (deadIds.length > MAX_DEAD_IDS) deadIds.shift();
+};
+const newCaptureId = (): string => {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
 };
 const waitForPort = (id: string): { promise: Promise<MessagePort>; cancel: () => void } => {
   const parked = parkedPorts.get(id);
@@ -303,7 +339,9 @@ const openNativeCapture = (
   onEnd: (error?: string) => void
 ): Capture => {
   listenForPorts();
-  let id: string | undefined;
+  // Known before the start: an error the main process sends while (or right after) the helper
+  // gets ready is attributed and fails the handshake, instead of being dropped as "not ours yet".
+  let id = newCaptureId();
   let stopped = false;
   let ready = false;
   let cancelPort: (() => void) | undefined;
@@ -319,15 +357,13 @@ const openNativeCapture = (
     stopped = true;
     unsubscribe();
     cancelPort?.();
-    if (id) {
-      discardPort(id);
-      bridge.stop(id).catch(ignore);
-    }
+    discardPort(id);
+    bridge.stop(id).catch(ignore);
     detachSource(node);
     interrupt(abortError());
   };
   unsubscribe = bridge.subscribe((message) => {
-    if (stopped || !id || message.id !== id || !message.error) return;
+    if (stopped || message.id !== id || !message.error) return;
     if (!ready) {
       interrupt(new Error(message.error));
       return;
@@ -337,13 +373,18 @@ const openNativeCapture = (
   });
   const run = async () => {
     // Always dispose a late native start, even if the share ended during the handshake.
-    const starting = bridge.start().then((value) => {
-      id = value;
-      if (stopped) {
-        discardPort(value);
-        bridge.stop(value).catch(ignore);
+    const requested = id;
+    const starting = bridge.start(requested).then((value) => {
+      // A shell that picks its own id (older main process): adopt it.
+      if (typeof value === 'string' && value && value !== requested) {
+        id = value;
+        // stop() only knew the requested id; the main process got that stop right after the start.
+        if (stopped) {
+          discardPort(id);
+          bridge.stop(id).catch(ignore);
+        }
       }
-      return value;
+      return id;
     });
     const startedId = await Promise.race([starting, interrupted]);
     const wait = waitForPort(startedId);
@@ -368,13 +409,15 @@ let socketWorkerUrl: string | undefined;
 const openSocketCapture = (
   bridge: SocketBridge,
   node: AudioWorkletNode,
-  onEnd: (error?: string) => void
+  onEnd: (error?: string) => void,
+  /** Date.now() by which the capture must run: the caller's setup deadline. */
+  deadline: number
 ): Capture => {
   socketWorkerUrl ??= URL.createObjectURL(
     new Blob([SOCKET_WORKER_SOURCE], { type: 'application/javascript' })
   );
   const worker = new Worker(socketWorkerUrl);
-  const url = `ws://127.0.0.1:${bridge.port}/?token=${bridge.token}`;
+  const base = `ws://127.0.0.1:${bridge.port}/?token=${bridge.token}`;
   let stopped = false;
   let ready = false;
   let attempt = 0;
@@ -401,7 +444,8 @@ const openSocketCapture = (
     rejectReady = reject;
     const connect = () => {
       attempt += 1;
-      worker.postMessage({ type: 'connect', url, attempt });
+      const budget = Math.max(0, Math.round(deadline - Date.now() - BUDGET_MARGIN_MS));
+      worker.postMessage({ type: 'connect', url: `${base}&budget=${budget}`, attempt });
     };
     worker.onmessage = (event: MessageEvent) => {
       const m = event.data as { type?: string; attempt?: number; message?: string } | null;
@@ -409,16 +453,21 @@ const openSocketCapture = (
       if (ready) {
         if (m.type === 'closed' || m.type === 'failed') {
           stop();
-          onEnd();
+          onEnd(typeof m.message === 'string' && m.message ? m.message : undefined);
         }
         return;
       }
+      const wait = BUSY_RETRY_MS[Math.min(busyRetries, BUSY_RETRY_MS.length - 1)];
       if (m.type === 'format') {
         ready = true;
         resolve();
-      } else if (m.type === 'refused' && m.message === 'busy' && busyRetries < BUSY_RETRY_MS.length) {
-        // The previous share's capture is still shutting down on the native side.
-        retry = window.setTimeout(connect, BUSY_RETRY_MS[busyRetries]);
+      } else if (
+        m.type === 'refused' &&
+        m.message === 'busy' &&
+        deadline - Date.now() >= wait + MIN_ATTEMPT_MS
+      ) {
+        // The previous share's capture still holds the slot on the native side.
+        retry = window.setTimeout(connect, wait);
         busyRetries += 1;
       } else if (m.type === 'refused') {
         reject(new Error(m.message ?? 'system audio failed'));
@@ -630,7 +679,12 @@ class ScreenShareAudio {
   }
 
   /** Starts the native capture into `node`; it reports its own end through endSession(). */
-  private openCapture(session: Session, bridge: Bridge, node: AudioWorkletNode): Capture {
+  private openCapture(
+    session: Session,
+    bridge: Bridge,
+    node: AudioWorkletNode,
+    deadline: number
+  ): Capture {
     let capture: Capture | undefined;
     const onEnd = (error?: string) => {
       if (this.session !== session || !capture || session.capture !== capture) return;
@@ -641,7 +695,7 @@ class ScreenShareAudio {
     };
     capture =
       'port' in bridge
-        ? openSocketCapture(bridge, node, onEnd)
+        ? openSocketCapture(bridge, node, onEnd, deadline)
         : openNativeCapture(bridge, node, onEnd);
     return capture;
   }
@@ -655,7 +709,7 @@ class ScreenShareAudio {
     const generation = session.captureGeneration;
     let capture: Capture;
     try {
-      capture = this.openCapture(session, bridge, node);
+      capture = this.openCapture(session, bridge, node, Date.now() + CONNECT_TIMEOUT_MS);
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e);
       this.endSession(session);
@@ -699,7 +753,9 @@ class ScreenShareAudio {
     const waitFor = <T>(operation: Promise<T>): Promise<T> =>
       Promise.race([operation, interrupted]);
     session.cancelConnect = () => interrupt(abortError());
-    // Bound the entire audio setup, including worklet loading, not just the handshake.
+    // Bound the entire audio setup, including worklet loading, not just the handshake. The macOS
+    // bridge gets the same deadline for claiming its slot and starting its helper.
+    const deadline = Date.now() + CONNECT_TIMEOUT_MS;
     const timer = window.setTimeout(
       () => interrupt(new Error('timed out preparing system audio')),
       CONNECT_TIMEOUT_MS
@@ -728,7 +784,7 @@ class ScreenShareAudio {
       session.node = node;
       session.gain = gain;
 
-      const capture = this.openCapture(session, bridge, node);
+      const capture = this.openCapture(session, bridge, node, deadline);
       session.capture = capture;
       await waitFor(capture.ready);
       ensureCurrent();
