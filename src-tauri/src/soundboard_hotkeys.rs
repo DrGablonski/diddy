@@ -25,7 +25,11 @@ pub struct BindInfo {
     seq: u64,
     path: &'static str,
     consumes: bool,
+    /// this window gets the presses of the key (it owns it)
     bound: Vec<bool>,
+    /// the key is watched natively, for this window or another one that owns it: the page then
+    /// leaves the key to this poll also while focused, so a shared key plays in one call only
+    native: Vec<bool>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -68,7 +72,7 @@ impl Registry {
         self.generations += 1;
         if keys.is_empty() {
             self.windows.remove(label);
-            return BindInfo { generation: self.generations, seq: 0, path: "window", consumes: false, bound: Vec::new() };
+            return BindInfo { generation: self.generations, seq: 0, path: "window", consumes: false, bound: Vec::new(), native: Vec::new() };
         }
         self.ranks += 1;
         let previous = keys.iter().map(|key| key.as_ref().is_some_and(&pressed)).collect();
@@ -86,7 +90,8 @@ impl Registry {
         let bound = binding.keys.iter().map(|key| key.as_ref().is_some_and(|k| self.owns(label, k))).collect();
         // a window that lost every shared key keeps polling: it gets them back when the other lets go
         let any = binding.keys.iter().any(Option::is_some);
-        BindInfo { generation: binding.generation, seq: binding.seq, path: if any { "poll" } else { "window" }, consumes: false, bound }
+        let native = binding.keys.iter().map(Option::is_some).collect();
+        BindInfo { generation: binding.generation, seq: binding.seq, path: if any { "poll" } else { "window" }, consumes: false, bound, native }
     }
 
     fn forget(&mut self, label: &str) {
@@ -256,6 +261,8 @@ mod tests {
         // a re-bind of the first window does not steal the key
         let again = reg.bind("main", vec![Some(key("KeyA")), Some(key("KeyD"))], board.pressed());
         assert_eq!(again.bound, vec![false, true]);
+        // the lost key is still watched natively: the focused page leaves it to the poll
+        assert_eq!(again.native, vec![true, true]);
         assert_eq!(again.path, "poll");
         // the second window closes: the first gets the key back
         reg.forget("conn-2");

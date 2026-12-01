@@ -15,6 +15,7 @@ import {
   pickHotkeyClip,
   isEditableTarget,
   clashesWithAgentHotkey,
+  nativeHandledClips,
   parseHotkeyString,
 } from '../plugins/call/soundboardHotkeys';
 import { callEmbedAtom } from '../state/callEmbed';
@@ -34,6 +35,8 @@ export function SoundboardHotkeysSync({ joined }: Props) {
   const hotkeysJson = JSON.stringify(hotkeys);
   const iframeRef = useRef<HTMLIFrameElement>();
   iframeRef.current = callEmbed?.iframe;
+  /** clips whose keys the desktop shell handles; the keydown path leaves them alone (S10) */
+  const shellClips = useRef<Set<string>>(new Set());
 
   // --- in the window -----------------------------------------------------------------------
   useEffect(() => {
@@ -57,6 +60,13 @@ export function SoundboardHotkeysSync({ joined }: Props) {
         { editable: isEditableTarget(target) || !!target?.closest?.('[contenteditable="true"]'), mac }
       );
       if (!id || !soundboard.hasClip(id)) return;
+      if (shellClips.current.has(id)) {
+        // The shell plays it in the window that owns the key: one call, even when another
+        // window in a call is focused and shares the key.
+        evt.preventDefault();
+        evt.stopPropagation();
+        return;
+      }
       const agent = getAgentVoicePrefs();
       const assigned = parseHotkeyString(hotkeys[id]);
       if (assigned && agent.enabled && clashesWithAgentHotkey(assigned, agent.hotkey)) return;
@@ -95,13 +105,14 @@ export function SoundboardHotkeysSync({ joined }: Props) {
         if (!info || stopped) return;
         diag(`soundboard: global shortcuts via ${info.path}${info.reason ? ` (${info.reason})` : ''}`);
         if (info.path === 'window') return;
+        shellClips.current = nativeHandledClips(bindings, info);
         const poll = async (after: number): Promise<void> => {
           if (stopped) return;
           const answer = parseWaitAnswer(
             await invoke('soundboard_hotkeys_wait', { after, timeoutMs: 25000 })
           );
           if (!answer || answer.generation !== info.generation || stopped) return;
-          if (!soundboard.isRecordingHotkey() && acceptNativePress(info, document.hasFocus())) {
+          if (!soundboard.isRecordingHotkey() && acceptNativePress(info)) {
             answer.presses.forEach((index) => {
               const binding = bindings[index];
               if (binding && soundboard.hasClip(binding.id)) {
@@ -114,12 +125,14 @@ export function SoundboardHotkeysSync({ joined }: Props) {
         await poll(info.seq);
       } catch (error) {
         // an older desktop app without the commands: the window shortcuts still work
+        shellClips.current = new Set();
         diag(`soundboard: global shortcuts unavailable: ${String(error)}`);
       }
     };
     run();
     return () => {
       stopped = true;
+      shellClips.current = new Set();
       // The shells keep the bindings per window: this clears only this window's shortcuts.
       invoke('soundboard_hotkeys_bind', { hotkeys: [] }).catch(() => undefined);
     };

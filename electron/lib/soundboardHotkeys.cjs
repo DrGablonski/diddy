@@ -88,15 +88,17 @@ const createSoundboardHotkeys = ({ env = process.env, globalShortcut, log = () =
 
   const infoOf = (owner) => {
     const entry = owners.get(owner);
-    if (!entry) return { generation: 0, seq: 0, path: 'window', consumes: false, bound: [], reason: 'none' };
+    if (!entry) return { generation: 0, seq: 0, path: 'window', consumes: false, bound: [], native: [], reason: 'none' };
     const { generation, seq, list, accelerators } = entry;
     if (!globalShortcut || session === 'wayland') {
-      return { generation, seq, path: 'window', consumes: false, bound: list.map(() => false), reason: globalShortcut ? 'wayland' : 'unavailable' };
+      return { generation, seq, path: 'window', consumes: false, bound: list.map(() => false), native: list.map(() => false), reason: globalShortcut ? 'wayland' : 'unavailable' };
     }
     const bound = accelerators.map((a) => !!a && registered.has(a) && ownerOf(a) === owner);
+    // grabbed for some window: the page leaves these keys to the shell (S10)
+    const native = accelerators.map((a) => !!a && registered.has(a));
     // grabbed for some window: this one gets the key once the window that bound it later lets go
     const any = accelerators.some((a) => !!a && registered.has(a));
-    return { generation, seq, path: any ? 'x11' : 'window', consumes: any, bound, reason: any ? undefined : 'register-failed' };
+    return { generation, seq, path: any ? 'x11' : 'window', consumes: any, bound, native, reason: any ? undefined : 'register-failed' };
   };
 
   const release = (owner = DEFAULT_OWNER) => {
@@ -110,7 +112,7 @@ const createSoundboardHotkeys = ({ env = process.env, globalShortcut, log = () =
     if (list.length === 0) {
       release(owner);
       generations += 1;
-      return { generation: generations, seq: 0, path: 'window', consumes: false, bound: [], reason: 'none' };
+      return { generation: generations, seq: 0, path: 'window', consumes: false, bound: [], native: [], reason: 'none' };
     }
     const grab = !!globalShortcut && session !== 'wayland';
     const accelerators = list.map((hotkey) => {
@@ -163,8 +165,9 @@ const createSoundboardHotkeys = ({ env = process.env, globalShortcut, log = () =
   };
 
   /**
-   * The owner key of a page (its webContents id). Its bindings go when the window closes or loads
-   * a new page (reload), so no key stays grabbed for a page that no longer listens.
+   * The owner key of a page (its webContents id). Its bindings go when the window closes, loads
+   * a new page (reload) or its renderer dies (also when it is not reloaded after repeated
+   * crashes), so no key stays grabbed for a page that no longer listens.
    */
   const watched = new Set();
   const ownerFor = (sender) => {
@@ -173,6 +176,7 @@ const createSoundboardHotkeys = ({ env = process.env, globalShortcut, log = () =
     if (!watched.has(owner) && typeof sender.on === 'function') {
       watched.add(owner);
       sender.on('did-navigate', () => release(owner));
+      sender.on('render-process-gone', () => release(owner));
       sender.once('destroyed', () => {
         watched.delete(owner);
         release(owner);
