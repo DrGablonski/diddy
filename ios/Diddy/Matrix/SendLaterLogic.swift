@@ -197,6 +197,37 @@ enum SendLaterLogic {
     /// device's transaction ids). Used where the app sends the event itself (unencrypted rooms).
     static func transactionId(_ item: Scheduled) -> String { "diddy-later-\(item.id)" }
 
+    /// Content field that ties a sent event to its scheduled entry. The Rust SDK picks its own
+    /// transaction id for encrypted sends (no API takes ours), so after an app that ended right
+    /// after the server took the message, this marker is how the next start finds it (Q7).
+    static let markerKey = "app.diddy.send_later_id"
+
+    /// The content to send for `item`, with the marker; nil when the content is damaged.
+    static func markedContent(_ item: Scheduled) -> String? {
+        guard let data = item.contentJSON.data(using: .utf8),
+              var content = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        content[markerKey] = item.id
+        guard let out = try? JSONSerialization.data(withJSONObject: content, options: [.sortedKeys]) else { return nil }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// A previous run handed it to the server and ended before it knew the outcome: it was saved
+    /// as being sent and is now taken again. The server may have it already.
+    static func uncertain(_ saved: Scheduled) -> Bool {
+        saved.route == .local && saved.sendingSince != nil
+    }
+
+    /// An event (its decrypted JSON) is the one this entry sent: from us, carrying its marker.
+    static func isSent(_ item: Scheduled, eventJson: String, ownUserId: String) -> Bool {
+        // A decrypted event may lack `sender` (the timeline item says who sent it); when it has
+        // one, it must be us.
+        guard let data = eventJson.data(using: .utf8),
+              let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (event["sender"] as? String).map({ $0 == ownUserId }) ?? true,
+              let content = event["content"] as? [String: Any] else { return false }
+        return content[markerKey] as? String == item.id
+    }
+
     /// The due ones are marked as being sent and stay in the list until the server took them.
     static func markSending(_ items: [Scheduled], ids: Set<String>, now: Date) -> [Scheduled] {
         items.map { item in
