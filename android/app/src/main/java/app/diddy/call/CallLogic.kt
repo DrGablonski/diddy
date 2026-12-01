@@ -5,6 +5,7 @@ import app.diddy.util.long
 import app.diddy.util.obj
 import app.diddy.util.objectsLenient
 import app.diddy.util.str
+import java.security.MessageDigest
 import java.util.Base64
 
 /**
@@ -102,9 +103,17 @@ object CallLogic {
         "sent_ts" to now,
     )
 
-    data class ReceivedKey(val participantId: String, val key: ByteArray, val index: Int, val memberId: String?)
+    /**
+     * A key someone sent us for this room: the authenticated sender, the claimed device and
+     * `member.id` (Element Call puts a random one there; only memberships of the newer kind use
+     * it, see [keyIdentities]).
+     */
+    data class ReceivedKey(val userId: String, val deviceId: String, val key: ByteArray, val index: Int, val memberId: String?) {
+        /** The legacy LiveKit identity, "@user:server:DEVICE". */
+        val participantId get() = identity(userId, deviceId)
+    }
 
-    /** A key someone sent us for this room, mapped to their LiveKit identity like Element Call does. */
+    /** A key someone sent us for this room. Which LiveKit identity it is for: [keyIdentities]. */
     fun parseKeys(json: String, senderId: String, roomId: String): ReceivedKey? {
         val content = Json.obj(json) ?: return null
         if (content["room_id"].str() != roomId) return null
@@ -117,13 +126,66 @@ object CallLogic {
         val claimedId = content["member"].obj()?.get("id").str()
         val session = content["session"].obj() ?: return null
         if (session["application"].str() != "m.call" || session["scope"].str() != "m.room" || session["call_id"].str() != "") return null
-        return ReceivedKey("$senderId:$device", key, index, claimedId)
+        return ReceivedKey(senderId, device, key, index, claimedId)
+    }
+
+    /**
+     * The LiveKit identity Element Call gives a membership of the newer kind
+     * (`org.matrix.msc4143.rtc.member` with `member.id`, matrix-js-sdk `computeRtcIdentityRaw`):
+     * unpadded base64 of SHA-256 over the JSON array `[user_id, device_id, member.id]`.
+     */
+    fun rtcBackendIdentity(userId: String, deviceId: String, memberId: String): String {
+        val json = listOf(userId, deviceId, memberId).joinToString(",", "[", "]") { jsonString(it) }
+        val digest = MessageDigest.getInstance("SHA-256").digest(json.toByteArray(Charsets.UTF_8))
+        return Base64.getEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    /** A string as JavaScript's `JSON.stringify` writes it. */
+    fun jsonString(text: String): String {
+        val out = StringBuilder("\"")
+        for (c in text) {
+            when {
+                c == '"' -> out.append("\\\"")
+                c == '\\' -> out.append("\\\\")
+                c == '\b' -> out.append("\\b")
+                c == '\u000C' -> out.append("\\f")
+                c == '\n' -> out.append("\\n")
+                c == '\r' -> out.append("\\r")
+                c == '\t' -> out.append("\\t")
+                c < ' ' -> out.append("\\u").append(c.code.toString(16).padStart(4, '0'))
+                else -> out.append(c)
+            }
+        }
+        return out.append('"').toString()
+    }
+
+    /**
+     * The LiveKit identities a key from `userId`'s device `deviceId` decrypts, as Element Call maps
+     * it (matrix-js-sdk `RTCEncryptionManager`: the sender's membership decides; the key message's
+     * `member.id` alone does not):
+     * - a legacy membership of that device: "@user:server:DEVICE";
+     * - the same identity when it is already in LiveKit and its membership was not read yet;
+     * - the hashed identity of `memberId` when someone with it is in LiveKit (a membership of the
+     *   newer kind; the hash covers the authenticated sender, so it cannot name someone else).
+     * Empty: the key waits until the membership or the participant shows up. Receiving a key only
+     * lets us decrypt its sender; who gets OUR key is decided by memberships ([keyPlan]).
+     */
+    fun keyIdentities(userId: String, deviceId: String, memberId: String?, legacyMember: Boolean, liveKit: Set<String>): List<String> {
+        val result = mutableListOf<String>()
+        val legacy = identity(userId, deviceId)
+        if (legacyMember || legacy in liveKit) result += legacy
+        if (!memberId.isNullOrEmpty()) {
+            val hashed = rtcBackendIdentity(userId, deviceId, memberId)
+            if (hashed != legacy && hashed in liveKit) result += hashed
+        }
+        return result
     }
 
     /** Only current Matrix memberships authorize media keys. SFU identities alone never do. */
     fun authorizedDevices(events: List<Map<String, Any?>>, now: Long) = authorizedMemberships(events, now).keys
 
-    fun authorizedMemberships(events: List<Map<String, Any?>>, now: Long): Map<String, String> {
+    /** The live call memberships (legacy identity to `created_ts`) of joined room members. */
+    fun authorizedMemberships(events: List<Map<String, Any?>>, now: Long): Map<String, Long> {
         val joined = events.filter { it["type"] == "m.room.member" && it["content"].obj()?.get("membership") == "join" }
             .mapNotNull { it["state_key"].str() }.toSet()
         return events.filter { it["type"] == MEMBER_EVENT_TYPE }.mapNotNull { event ->
@@ -134,21 +196,138 @@ object CallLogic {
             val created = content["created_ts"].long() ?: event["origin_server_ts"].long() ?: return@mapNotNull null
             val expires = content["expires"].long()?.takeIf { it > 0 } ?: return@mapNotNull null
             if (created > now + 60_000 || now - created >= expires) return@mapNotNull null
-            identity(sender, device) to (content["membershipID"].str() ?: identity(sender, device))
+            identity(sender, device) to created
         }.toMap()
     }
 
+    /**
+     * Who gets our key and whether a new one is due, as Element Call's rollout
+     * (matrix-js-sdk `RTCEncryptionManager`) with one stricter rule:
+     * - `sharedWith`: devices that have our current key, with the `created_ts` they had then;
+     * - `members`: authorized memberships now (identity to `created_ts`);
+     * - `away`: identities that left the media server but still have a membership.
+     * A device with our key that left (Matrix or the media server) or came back with another
+     * membership could still decrypt us: new key for everyone present. Otherwise the devices that
+     * joined get the current key.
+     */
     data class KeyPlan(val recipients: Set<String>, val rotate: Boolean)
-    fun keyPlan(previousMembers: Set<String>, previousRecipients: Set<String>, members: Set<String>, live: Set<String>): KeyPlan {
-        val recipients = members.intersect(live)
-        return KeyPlan(recipients, (previousMembers - members).isNotEmpty() || (previousRecipients - recipients).isNotEmpty())
+    fun keyPlan(sharedWith: Map<String, Long>, members: Map<String, Long>, away: Set<String>): KeyPlan {
+        val present = members - away
+        val rotate = sharedWith.any { (device, created) -> present[device] != created }
+        if (rotate) return KeyPlan(present.keys, true)
+        return KeyPlan(present.filter { (device, created) -> sharedWith[device] != created }.keys, false)
     }
+
+    const val KEY_RING_SIZE = 256
+    /** Element Call sends a new key first and encrypts with it this much later. */
+    const val USE_KEY_DELAY_MS = 1000L
+
+    /** Element Call counts key slots up (0, 1 ... 255, 0); one slot when the sender cannot switch. */
+    fun nextKeyIndex(current: Int, senderCanSwitch: Boolean) = if (senderCanSwitch) (current + 1) % KEY_RING_SIZE else current
+
+    /** Devices (legacy identities) behind LiveKit identities of the legacy kind, to resend our key to. */
+    fun devicesFor(identities: Collection<String>, members: Set<String>) = identities.filter { it in members }.toSet()
 
     /** Standard or URL-safe base64, with or without padding. */
     fun decodeBase64(text: String): ByteArray? {
         var padded = text.replace('-', '+').replace('_', '/')
         while (padded.length % 4 != 0) padded += "="
         return runCatching { Base64.getDecoder().decode(padded) }.getOrNull()
+    }
+
+    /**
+     * The media keys others sent us, per device and key slot (newest wins), so each can be set for
+     * every LiveKit identity it belongs to, also when the membership or the participant shows up
+     * after the key (Element Call holds such keys too). Bounded.
+     */
+    class ReceivedKeyStore(private val limit: Int = 256) {
+        data class Install(val identity: String, val index: Int, val key: ByteArray)
+
+        private class Entry(val key: ReceivedKey, val installedFor: MutableSet<String> = mutableSetOf())
+
+        private val entries = ArrayList<Entry>()
+
+        val size get() = entries.size
+
+        fun add(key: ReceivedKey) {
+            entries.removeAll { it.key.userId == key.userId && it.key.deviceId == key.deviceId && it.key.index == key.index }
+            entries += Entry(key)
+            while (entries.size > limit) entries.removeAt(0)
+        }
+
+        /** The keys to set now (each identity once per key, oldest first), marked as set. */
+        fun installs(legacyMembers: Set<String>, liveKit: Set<String>): List<Install> {
+            val result = mutableListOf<Install>()
+            for (entry in entries) {
+                val k = entry.key
+                for (identity in CallLogic.keyIdentities(k.userId, k.deviceId, k.memberId, k.participantId in legacyMembers, liveKit)) {
+                    if (entry.installedFor.add(identity)) result += Install(identity, k.index, k.key)
+                }
+            }
+            return result
+        }
+
+        val keysFrom: Set<String> get() = entries.flatMapTo(mutableSetOf()) { it.installedFor }
+
+        /** Members of the newer kind in LiveKit (legacy identity of their device): they get our key too. */
+        fun hashedDevices(liveKit: Set<String>): Set<String> = entries.mapNotNullTo(mutableSetOf()) { entry ->
+            val k = entry.key
+            val memberId = k.memberId?.takeIf { it.isNotEmpty() } ?: return@mapNotNullTo null
+            val hashed = CallLogic.rtcBackendIdentity(k.userId, k.deviceId, memberId)
+            k.participantId.takeIf { hashed != it && hashed in liveKit }
+        }
+
+        fun clear() = entries.clear()
+    }
+
+    /**
+     * People whose media key does not arrive (you neither hear nor see them). Reported once per
+     * identity after `delayMs`; `waiting` lists everyone missing one that long (for [KeyRecovery]).
+     */
+    class MissingKeyWatch(val delayMs: Long = 10_000) {
+        data class Seen(val missing: List<String>, val waiting: List<String>, val arrived: List<String>)
+
+        private val since = mutableMapOf<String, Long>()
+        private var reported = setOf<String>()
+
+        fun update(remote: Set<String>, keysFrom: Set<String>, now: Long): Seen {
+            val notYet = remote - keysFrom
+            since.keys.retainAll(notYet)
+            val missing = mutableListOf<String>()
+            val waiting = mutableListOf<String>()
+            for (identity in notYet.sorted()) {
+                val start = since.getOrPut(identity) { now }
+                if (now - start < delayMs) continue
+                waiting += identity
+                if (identity !in reported) {
+                    reported = reported + identity
+                    missing += identity
+                }
+            }
+            val arrived = reported.intersect(keysFrom).sorted()
+            reported = (reported - keysFrom).intersect(remote)
+            return Seen(missing, waiting, arrived)
+        }
+    }
+
+    /**
+     * Element Call cannot be asked for a key: it sends one when a membership appears or changes its
+     * `created_ts` (a rejoin to matrix-js-sdk). So for missing keys our membership is sent anew,
+     * at most `maxAnnounces` times per call and `gapMs` apart; every Element Call and Diddy in the
+     * call answers with its key.
+     */
+    class KeyRecovery(val gapMs: Long = 60_000, val maxAnnounces: Int = 3) {
+        var announces = 0
+            private set
+        private var last: Long? = null
+
+        fun shouldAnnounce(waiting: Int, now: Long): Boolean {
+            if (waiting <= 0 || announces >= maxAnnounces) return false
+            last?.let { if (now - it < gapMs) return false }
+            announces++
+            last = now
+            return true
+        }
     }
 
     /** Devices to send our key to, from LiveKit identities. */
