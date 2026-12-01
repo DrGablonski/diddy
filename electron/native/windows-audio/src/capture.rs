@@ -2,6 +2,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::report;
-use crate::Framer;
+use crate::{spawn_writer, BlockQueue, Framer, QUEUE_BLOCKS};
 
 /// First Windows build with the process loopback client (Windows 10 version 2004).
 pub const MIN_BUILD: u32 = 19041;
@@ -223,9 +224,19 @@ fn open(target: u32) -> Result<(IAudioClient, Sample)> {
 }
 
 /// Writes straight to the stdout handle: std's stdout is line-buffered, and this is binary.
-fn raw_stdout() -> ManuallyDrop<File> {
+/// ManuallyDrop: the handle belongs to the process, it is never closed here.
+struct RawStdout(ManuallyDrop<File>);
+impl Write for RawStdout {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn raw_stdout() -> RawStdout {
     let handle = std::io::stdout().as_raw_handle();
-    ManuallyDrop::new(unsafe { File::from_raw_handle(handle) })
+    RawStdout(ManuallyDrop::new(unsafe { File::from_raw_handle(handle) }))
 }
 
 fn capture(target: u32, probe: bool) -> Result<()> {
@@ -253,20 +264,50 @@ fn capture(target: u32, probe: bool) -> Result<()> {
     );
     report("READY", "");
 
-    let mut out = raw_stdout();
+    // The pipe is written by its own thread: a slow reader (Electron's main process) must never
+    // stall this loop, or the 20 ms WASAPI buffer overruns. The queue drops the oldest blocks.
+    let queue = Arc::new(BlockQueue::new(QUEUE_BLOCKS));
+    if !probe {
+        spawn_writer(queue.clone(), raw_stdout());
+    }
+    let result = capture_loop(&packets, sample, &queue, &handles_for(&ready, &parent), probe);
+    queue.close();
+    let _ = unsafe { client.Stop() };
+    let dropped = queue.dropped();
+    if dropped > 0 {
+        report("INFO", &format!("{dropped} blocks dropped while Diddy was not reading"));
+    }
+    result
+}
+
+fn handles_for(ready: &Handle, parent: &Option<Handle>) -> Vec<HANDLE> {
+    let mut handles = vec![ready.0];
+    if let Some(parent) = parent {
+        handles.push(parent.0);
+    }
+    handles
+}
+
+fn capture_loop(
+    packets: &IAudioCaptureClient,
+    sample: Sample,
+    queue: &BlockQueue,
+    handles: &[HANDLE],
+    probe: bool,
+) -> Result<()> {
     let mut framer = Framer::default();
     let started = Instant::now();
     let mut frames_total: u64 = 0;
-    let mut handles = vec![ready.0];
-    if let Some(parent) = &parent {
-        handles.push(parent.0);
-    }
     loop {
+        if queue.is_closed() {
+            // Diddy closed the pipe: the share ended.
+            return Ok(());
+        }
         if probe && started.elapsed() >= PROBE_DURATION {
             report("INFO", &format!("probe ok, {frames_total} frames received"));
             break;
         }
-        let woke = unsafe { WaitForMultipleObjects(&handles, false, 100) };
+        let woke = unsafe { WaitForMultipleObjects(handles, false, 100) };
         if woke == WAIT_TIMEOUT {
             // Nothing plays: process loopback delivers no packets, the page plays silence.
             continue;
@@ -309,13 +350,11 @@ fn capture(target: u32, probe: bool) -> Result<()> {
             continue;
         }
         while let Some(block) = framer.next_block() {
-            if out.write_all(&block).is_err() {
+            if !queue.push(block) {
                 // Diddy closed the pipe: the share ended.
-                let _ = unsafe { client.Stop() };
                 return Ok(());
             }
         }
     }
-    let _ = unsafe { client.Stop() };
     Ok(())
 }
