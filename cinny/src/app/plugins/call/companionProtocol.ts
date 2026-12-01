@@ -194,6 +194,23 @@ export const applyCompanionState = (
   };
 };
 
+/**
+ * The phone says it joined, but not for the request this computer is connected to (it answered
+ * after the computer stopped waiting, for a request this computer no longer knows, or it is a
+ * second phone): the computer tells it to leave (a control with `end`), so it does not send
+ * camera or microphone for nobody. `snapshot` is the state after the answer was applied.
+ */
+export const companionAnswerNeedsEnd = (
+  snapshot: CompanionSnapshot,
+  state: CompanionState
+): boolean =>
+  state.joined &&
+  !(
+    snapshot.phase === 'connected' &&
+    snapshot.requestId === state.requestId &&
+    snapshot.phoneDeviceId === state.deviceId
+  );
+
 /** The phone was connected but has said nothing for too long (closed, crashed, no network). */
 export const companionLost = (
   snapshot: CompanionSnapshot,
