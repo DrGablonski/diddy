@@ -398,6 +398,56 @@ do {
     check(empty.canActivate(members: [:]), "nobody left to send to: used at once")
 }
 
+// MARK: A late old key in the same slot (Q6)
+
+do {
+    let t1: UInt64 = 1_700_000_000_000, t2 = t1 + 60_000
+    let desk = CallDevice(userId: "@alice:hs", deviceId: "DESK")
+    let kOld = Data([0xA1]), kNew = Data([0xB2])
+
+    // rejoin read first: the new key of slot 0 arrives, then the old one of slot 0 late
+    var read = ReceivedKeyStore()
+    read.observe(members: [desk: t1])
+    read.observe(members: [desk: t2])
+    read.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    let first = read.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    read.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    check(read.entries.filter { $0.index == 0 }.map(\.key) == [kNew], "the late old key does not replace the valid one")
+    check(first.map(\.key) == [kNew] && read.installs(legacyMembers: [desk], liveKit: [desk.identity]).isEmpty,
+          "the old key is never set over the new one")
+    check(read.keysFrom == [desk.identity], "their key still counts")
+
+    // membership not read yet: both keys carry times, the later send keeps the slot
+    var unread = ReceivedKeyStore()
+    unread.observe(members: [desk: t1])
+    unread.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    unread.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    check(unread.entries.filter { $0.index == 0 }.map(\.key) == [kNew], "an earlier send never replaces a later one")
+    unread.observe(members: [desk: t2])
+    _ = unread.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(unread.keysFrom == [desk.identity], "and it counts once the new membership is read")
+
+    // a real new key for the slot still replaces the old one
+    var forward = ReceivedKeyStore()
+    forward.observe(members: [desk: t1])
+    forward.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1 + 200)
+    _ = forward.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    forward.observe(members: [desk: t2])
+    forward.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    let again = forward.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    check(again == [ReceivedKeyStore.Install(identity: desk.identity, index: 0, key: kNew)], "the new membership's key takes the slot")
+
+    // a stale key with no time does not push out a valid one with a time either
+    var mixed = ReceivedKeyStore()
+    mixed.observe(members: [desk: t2])
+    mixed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    mixed.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: t1)
+    check(mixed.entries.map(\.key) == [kNew], "stale against valid: the valid one stays")
+    check(ReceivedKeyStore.replaces(ReceivedKeyStore.Entry(userId: "u", deviceId: "d", memberId: nil, index: 0, key: kOld),
+                                    ReceivedKeyStore.Entry(userId: "u", deviceId: "d", memberId: nil, index: 0, key: kNew)),
+          "no times, same membership: the newest arrival wins")
+}
+
 // MARK: A recipient leaves during the rotation (Q5)
 
 do {
