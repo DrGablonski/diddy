@@ -330,8 +330,15 @@ final class CallSession: NSObject, ObservableObject {
     private let keyProvider: LiveKit.BaseKeyProvider
     /// The room is encrypted, so the media is too (Element Call's per-device keys).
     @Published private(set) var encrypted = false
-    /// LiveKit identities ("@user:server:DEVICE") whose media key has arrived.
+    /// LiveKit identities ("@user:server:DEVICE" or hashed) whose media key has arrived and is set.
     @Published private(set) var keysFrom: Set<String> = []
+    /// Every media key others sent us, set for each identity it belongs to (CallKeyLogic.swift).
+    private var receivedKeys = ReceivedKeyStore()
+    /// Asking the others for their keys again (a fresh membership), bounded per call.
+    private var keyRecovery = KeyRecovery()
+    /// Key messages that failed in a row; the next try waits longer (CallKeyLogic.resendDelayMs).
+    private var keySendFailures = 0
+    private var keyResend: Task<Void, Never>?
     /// Set once teardown starts: late LiveKit callbacks must not touch the dying room or republish tracks.
     private var closed = false
     private var ownKey = Data()
@@ -910,12 +917,41 @@ final class CallSession: NSObject, ObservableObject {
     private func noteMissingKeys() {
         guard encrypted, connected else { return }
         let remote = Set(liveKitRoom.remoteParticipants.values.compactMap { $0.identity?.stringValue })
-        let seen = missingKeys.update(remote: remote, keysFrom: keysFrom, now: Date().timeIntervalSince1970)
+        let now = Date().timeIntervalSince1970
+        let seen = missingKeys.update(remote: remote, keysFrom: keysFrom, now: now)
         for identity in seen.missing {
             DiagLog.shared.write("call: no media key from \(identity) after \(Int(missingKeys.delay)) s; keys arrived from: \(keysFrom.sorted().joined(separator: ", "))")
         }
         for identity in seen.arrived {
             DiagLog.shared.write("call: media key from \(identity) arrived late")
+        }
+        recoverMissingKeys(newlyMissing: seen.missing, waiting: seen.waiting, now: now)
+    }
+
+    /// Element Call cannot be asked for a key (KeyRecovery): our key goes to the device once more,
+    /// and a fresh membership makes everyone in the call send theirs again, a few times per call.
+    private func recoverMissingKeys(newlyMissing: [String], waiting: [String], now: TimeInterval) {
+        let devices = CallKeyLogic.devices(for: newlyMissing, in: Array(callDevices.keys))
+        if !devices.isEmpty {
+            Task { [weak self] in
+                guard let self, !self.closed else { return }
+                _ = await self.sendKey(self.ownKey, index: self.ownKeyIndex, to: devices)
+            }
+        }
+        guard keyRecovery.shouldAnnounce(waiting: waiting.count, now: now) else { return }
+        DiagLog.shared.write("call: asking for media keys again (fresh membership \(keyRecovery.announces)/\(keyRecovery.maxAnnounces)), missing: \(waiting.joined(separator: ", "))")
+        Task { [weak self] in
+            guard let self, !self.closed, self.connected else { return }
+            // Without created_ts the membership counts from now: Element Call and Diddy treat it
+            // as a rejoin and send us their current key (or a new one).
+            let previous = self.membershipCreatedTs
+            self.membershipCreatedTs = nil
+            do {
+                try await self.sendMembership()
+            } catch {
+                if self.membershipCreatedTs == nil { self.membershipCreatedTs = previous }
+                DiagLog.shared.write("call: fresh membership failed: \(error.friendlyMessage)")
+            }
         }
     }
 
@@ -1468,6 +1504,7 @@ final class CallSession: NSObject, ObservableObject {
         } catch {
             // unknown is not "everyone left": keep what we know
             DiagLog.shared.write("call: memberships not readable: \(error.friendlyMessage)")
+            applyReceivedKeys()
             return
         }
         guard !closed else { return }
@@ -1475,9 +1512,30 @@ final class CallSession: NSObject, ObservableObject {
         var devices = CallKeyLogic.members(events.map {
             CallMemberEvent(sender: $0.sender, stateKey: $0.stateKey, contentJson: $0.contentJson, timestamp: $0.timestamp)
         }, now: now)
+        // Members of the newer kind (hashed LiveKit identity) are known from their key only.
+        let liveKit = remoteIdentities
+        for device in receivedKeys.hashedDevices(liveKit: liveKit) where devices[device] == nil {
+            devices[device] = 0
+        }
         devices[ownDevice] = nil
         callDevices = devices
+        applyReceivedKeys()
         ensureKeyDistribution()
+        noteMissingKeys()
+    }
+
+    private var remoteIdentities: Set<String> {
+        Set(liveKitRoom.remoteParticipants.values.compactMap { $0.identity?.stringValue })
+    }
+
+    /// Sets every received key for the identities it belongs to now (CallKeyLogic.keyIdentities).
+    private func applyReceivedKeys() {
+        let installs = receivedKeys.installs(legacyMembers: Set(callDevices.keys), liveKit: remoteIdentities)
+        for install in installs {
+            keyProvider.setKey(keyData: install.key, participantId: install.identity, index: install.index)
+        }
+        let from = receivedKeys.keysFrom
+        if !from.isSubset(of: keysFrom) { keysFrom.formUnion(from) }
     }
 
     /// Element Call's key rollout (matrix-js-sdk RTCEncryptionManager): when a device that had our
@@ -1528,6 +1586,8 @@ final class CallSession: NSObject, ObservableObject {
         ownKey = key
         ownKeyIndex = index
         keyProvider.setKey(keyData: key, participantId: localKeyIdentity, index: index)
+        // LiveKit 2.19: in per-participant mode setKey does not move the sender to the new slot.
+        if Self.senderFollowsKeyIndex { keyProvider.setCurrentKeyIndex(index) }
     }
 
     /// Our media key to `devices` (Element Call's `io.element.call.encryption_keys`).
@@ -1545,10 +1605,26 @@ final class CallSession: NSObject, ObservableObject {
               let json = String(data: data, encoding: .utf8) else { return false }
         do {
             _ = try await account.client.sendEncryptedToDeviceMessage(eventType: Self.keysEventType, recipients: recipients, content: json)
+            keySendFailures = 0
             return true
         } catch {
             lastError = "Could not share the call key: \(error.friendlyMessage)"
+            retryKeyDistribution()
             return false
+        }
+    }
+
+    /// A key that did not go out is tried again soon (5, 10, 20, then every 30 s), not only at
+    /// the next membership change.
+    private func retryKeyDistribution() {
+        keySendFailures += 1
+        let delay = CallKeyLogic.resendDelayMs(failures: keySendFailures)
+        DiagLog.shared.write("call: media key not sent (\(keySendFailures)x), retrying in \(delay / 1000) s")
+        keyResend?.cancel()
+        keyResend = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000)
+            guard !Task.isCancelled, let self, !self.closed else { return }
+            self.ensureKeyDistribution()
         }
     }
 
@@ -1562,13 +1638,17 @@ final class CallSession: NSObject, ObservableObject {
               let keyBase64 = keys["key"] as? String,
               let key = Self.decodeBase64(keyBase64),
               let index = (keys["index"] as? NSNumber)?.int32Value,
+              (0..<CallKeyLogic.keyRingSize).contains(index),
               let member = content["member"] as? [String: Any],
-              let device = member["claimed_device_id"] as? String
+              let device = member["claimed_device_id"] as? String, !device.isEmpty
         else { return }
-        // Element Call maps the key to the sender's LiveKit identity for legacy members.
-        let identity = "\(message.senderId):\(device)"
-        keyProvider.setKey(keyData: key, participantId: identity, index: index)
-        if !keysFrom.contains(identity) { keysFrom.insert(identity) }
+        // Element Call's mapping (CallKeyLogic.keyIdentities): the sender's membership decides the
+        // LiveKit identity; a key without one yet waits for it.
+        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: member["id"] as? String, index: index, key: key)
+        applyReceivedKeys()
+        if !callDevices.keys.contains(CallDevice(userId: message.senderId, deviceId: device)) {
+            scheduleMembershipCheck()
+        }
     }
 
     /// Whether in-app sharing ("Share screen" without the broadcast sheet) sees other apps too.

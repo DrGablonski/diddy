@@ -156,5 +156,61 @@ seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 61)
 seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 71)
 check(seen.missing == ["@c:hs:C"], "reported again after leaving and returning")
 
+check(seen.waiting == ["@c:hs:C"], "still waiting, for the recovery")
+seen = keyWatch.update(remote: ["@c:hs:C"], keysFrom: [], now: 80)
+check(seen.missing.isEmpty && seen.waiting == ["@c:hs:C"], "waiting stays listed, reported once")
+
+// MARK: Whose key it is (matrix-js-sdk CallMembership.rtcBackendIdentity)
+
+// Vectors from Node: sha256(JSON.stringify([user, device, member])) in unpadded base64.
+check(K.rtcBackendIdentity(userId: "@alice:example.org", deviceId: "DEVICEID", memberId: "3f1c3c1e-1f3e-4d7a-9b8a-0f2a8c9b1d2e")
+      == "Hv17V92NaaBkd2uOfahwTWtOt1RN0DeX5lJxYE/Jnhw", "hashed identity like Element Call")
+check(K.rtcBackendIdentity(userId: "@b\u{F6}:x.y", deviceId: "DEV\"1", memberId: "a\\b\n")
+      == "Jx+PbRjBUTR4xrK3iqdKcz1CFVcbzXZ3POcf1Bor8n0", "JSON escaping like JSON.stringify")
+check(K.jsonString("a\u{01}") == #""a\u0001""#, "control characters as \\u00XX")
+
+let hashedAlice = K.rtcBackendIdentity(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1")
+check(K.keyIdentities(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", legacyMember: true, liveKit: [])
+      == ["@alice:hs:A1"], "legacy membership: @user:server:DEVICE, the random member id does not matter")
+check(K.keyIdentities(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", legacyMember: false, liveKit: ["@alice:hs:A1"])
+      == ["@alice:hs:A1"], "membership not read yet, but in LiveKit with the legacy identity")
+check(K.keyIdentities(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", legacyMember: false, liveKit: [hashedAlice])
+      == [hashedAlice], "newer membership: the hashed identity in LiveKit")
+check(K.keyIdentities(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", legacyMember: false, liveKit: []).isEmpty,
+      "nothing known yet: hold the key")
+check(K.keyIdentities(userId: "@eve:hs", deviceId: "A1", memberId: "uuid-1", legacyMember: false, liveKit: [hashedAlice]).isEmpty,
+      "someone else's hashed identity cannot be claimed")
+check(K.devices(for: ["@alice:hs:A1", hashedAlice, "@eve:hs:E1"], in: [alice, bob]) == [alice], "legacy identities to member devices")
+
+var store = ReceivedKeyStore(limit: 3)
+let k1 = Data([1]), k2 = Data([2]), k3 = Data([3])
+store.add(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", index: 0, key: k1)
+check(store.installs(legacyMembers: [], liveKit: []).isEmpty, "held until a membership or participant shows up")
+check(store.installs(legacyMembers: [alice], liveKit: []) == [ReceivedKeyStore.Install(identity: "@alice:hs:A1", index: 0, key: k1)],
+      "installed once the membership is read")
+check(store.installs(legacyMembers: [alice], liveKit: []).isEmpty, "set once only")
+check(store.installs(legacyMembers: [alice], liveKit: [hashedAlice]) == [ReceivedKeyStore.Install(identity: hashedAlice, index: 0, key: k1)],
+      "and for the hashed identity when it appears")
+check(store.keysFrom == ["@alice:hs:A1", hashedAlice], "keys from both identities")
+check(store.hashedDevices(liveKit: [hashedAlice]) == [alice] && store.hashedDevices(liveKit: []).isEmpty, "hashed member devices get our key")
+store.add(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", index: 0, key: k2)
+check(store.installs(legacyMembers: [alice], liveKit: []) == [ReceivedKeyStore.Install(identity: "@alice:hs:A1", index: 0, key: k2)],
+      "a new key in the same slot replaces the old one")
+store.add(userId: "@alice:hs", deviceId: "A1", memberId: "uuid-1", index: 1, key: k3)
+store.add(userId: "@bob:hs", deviceId: "B1", memberId: nil, index: 0, key: k3)
+store.add(userId: "@bob:hs", deviceId: "B1", memberId: nil, index: 1, key: k3)
+check(store.entries.count == 3 && store.entries.first?.index == 1 && store.entries.first?.userId == "@alice:hs", "bounded, oldest dropped")
+
+// MARK: Recovery
+
+var recovery = KeyRecovery(gap: 60, maxAnnounces: 2)
+check(!recovery.shouldAnnounce(waiting: 0, now: 0), "nobody waiting: nothing")
+check(recovery.shouldAnnounce(waiting: 1, now: 10), "first announcement")
+check(!recovery.shouldAnnounce(waiting: 1, now: 69), "not within the gap")
+check(recovery.shouldAnnounce(waiting: 1, now: 70), "again after the gap")
+check(!recovery.shouldAnnounce(waiting: 1, now: 500), "bounded per call")
+check(K.resendDelayMs(failures: 1) == 5000 && K.resendDelayMs(failures: 2) == 10_000
+      && K.resendDelayMs(failures: 4) == 30_000 && K.resendDelayMs(failures: 50) == 30_000, "send retries back off to 30 s")
+
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }
 print("call key checks passed")
