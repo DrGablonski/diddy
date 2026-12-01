@@ -395,7 +395,23 @@ final class CallSession: NSObject, ObservableObject {
     /// When to leave because the computer is not in the call (CompanionProtocol.ComputerWatch).
     private var computerWatch: CompanionProtocol.ComputerWatch?
     /// The computer confirmed (or, an older one, never needed to): the media of the request started.
-    private var companionMediaStarted = false
+    @Published private(set) var companionMediaStarted = false
+    /// The computer's latest microphone and camera wish from its controls before the media
+    /// started; applied at the confirmed start (Q3).
+    private var companionControlWish = CompanionProtocol.ControlWish()
+
+    /// Joined for a computer that confirms joins, and its `confirmed` has not come yet: camera,
+    /// microphone and screen may not start, from the controls neither (Q3).
+    var awaitingComputer: Bool {
+        CompanionProtocol.mediaHeld(confirmsJoin: companion?.confirmsJoin ?? false, started: companionMediaStarted)
+    }
+
+    /// A media start from the controls while the computer has not confirmed: refused with a hint.
+    private func mediaHeldForComputer() -> Bool {
+        guard awaitingComputer else { return false }
+        lastError = "Waiting for your computer to confirm. Nothing is sent until then."
+        return true
+    }
     /// The computer was found in LiveKit under its legacy identity: LiveKit decides from then on.
     private var computerSeenInLiveKit = false
     /// Diddy is in the background: iOS pauses the camera, the computer says so.
@@ -860,6 +876,7 @@ final class CallSession: NSObject, ObservableObject {
         }
         // From the wish, not from LiveKit's state: a second tap while the first switch runs undoes it.
         let enable = !micWish.wanted
+        if enable, mediaHeldForComputer() { return }
         if enable {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
                 lastError = "Microphone access is off. Turn it on under Settings > Diddy."
@@ -947,7 +964,8 @@ final class CallSession: NSObject, ObservableObject {
         }
         if !deafened { mutedBeforeDeafen = !micWish.wanted }
         deafened.toggle()
-        let enable = !deafened && !mutedBeforeDeafen
+        // Undeafen never opens a microphone the computer has not confirmed yet (Q3).
+        let enable = !deafened && !mutedBeforeDeafen && !awaitingComputer
         // The wish and the silence first, before anything else can run.
         let token = requestMicrophone(enable)
         applyDeafen()
@@ -1067,6 +1085,7 @@ final class CallSession: NSObject, ObservableObject {
     }
 
     func toggleCamera() async {
+        if !cameraOn, mediaHeldForComputer() { return }
         do {
             let options = cameraOn ? nil : await pickedCameraOptions()
             _ = try await liveKitRoom.localParticipant.setCamera(enabled: !cameraOn, captureOptions: options)
@@ -1084,6 +1103,7 @@ final class CallSession: NSObject, ObservableObject {
     /// iOS 27 SDK use ScreenCaptureKit here (system picker, other apps too).
     func toggleScreenShare() async {
         guard !closed else { return }
+        if !screenSharing, mediaHeldForComputer() { return }
         // The whole screen goes through the extension: its own stop (endBroadcast).
         if broadcastPublication != nil || capturePaths.isRunning(.broadcast) {
             if screenSharing { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
@@ -1296,6 +1316,7 @@ final class CallSession: NSObject, ObservableObject {
     /// "Whole screen": listens for `DiddyBroadcast` and opens the iOS broadcast sheet. Sharing
     /// starts when "Diddy" is picked there and goes on in other apps, on every iOS version.
     func startWholeScreenShare() {
+        if mediaHeldForComputer() { return }
         guard connected, !closed, !screenSharing, broadcastReceiver == nil else {
             if broadcastReceiver != nil { BroadcastPicker.present() }
             return
@@ -1571,11 +1592,20 @@ final class CallSession: NSObject, ObservableObject {
         }
         guard !closed else { return true }
         companionMediaStarted = true
-        if companion.confirmsJoin, companion.media.microphone {
+        // What the computer asked for, with its latest switches made while it had not confirmed.
+        let wish = companionControlWish
+        companionControlWish = CompanionProtocol.ControlWish()
+        let media = wish.applied(to: companion.media)
+        let microphone = media.microphone
+        let camera = media.camera
+        if companion.confirmsJoin, microphone {
             micWish.set(true)
             await startMicrophone(allowed: await AVCaptureDevice.requestAccess(for: .audio))
+        } else if !companion.confirmsJoin, let wanted = wish.microphone, wanted != micWish.wanted {
+            // an older computer: the microphone started with the join; follow its later switch
+            try? await switchMicrophone(wanted)
         }
-        if companion.media.camera, !cameraOn { await toggleCamera() }
+        if camera, !cameraOn { await toggleCamera() }
         if companion.media.screen, !screenSharing {
             if Self.sharesWholeScreen || !BroadcastPicker.isAvailable {
                 await toggleScreenShare()
@@ -1732,8 +1762,12 @@ final class CallSession: NSObject, ObservableObject {
 
     /// The computer switched the microphone or camera (its buttons work the phone now).
     func applyCompanionControl(_ control: CompanionProtocol.Control) async {
-        // Before the computer confirmed, nothing runs that its buttons could switch.
-        guard companionMediaStarted else { return }
+        // Before the media started (the computer has not confirmed yet), nothing runs that its
+        // buttons could switch: the latest wish is kept and applied at the start (Q3).
+        guard companionMediaStarted else {
+            companionControlWish.take(control)
+            return
+        }
         if let wanted = control.microphone, wanted != micWish.wanted { await toggleMicrophone() }
         if let wanted = control.camera, wanted != cameraOn { await toggleCamera() }
     }

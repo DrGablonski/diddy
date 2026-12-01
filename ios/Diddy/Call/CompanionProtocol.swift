@@ -125,6 +125,29 @@ enum CompanionProtocol {
         return now - joinedAt < confirmWaitSeconds ? .wait : .leave
     }
 
+    /// Camera, microphone and screen of a companion call are held back: the computer confirms
+    /// joins and has not done so yet. The phone's own controls may not start them either (Q3).
+    static func mediaHeld(confirmsJoin: Bool, started: Bool) -> Bool {
+        confirmsJoin && !started
+    }
+
+    /// The computer's microphone and camera switches that came before the media started: the
+    /// latest of each counts at the start (Q3).
+    struct ControlWish: Equatable {
+        var microphone: Bool?
+        var camera: Bool?
+
+        mutating func take(_ control: Control) {
+            if let microphone = control.microphone { self.microphone = microphone }
+            if let camera = control.camera { self.camera = camera }
+        }
+
+        /// What starts: the request, with the computer's later switches.
+        func applied(to requested: Media) -> Media {
+            Media(camera: camera ?? requested.camera, microphone: microphone ?? requested.microphone, screen: requested.screen)
+        }
+    }
+
     /// The computer's `end` for this request: a call that runs for it, or is about to, ends.
     static func endsRequest(_ control: Control, requestId: String) -> Bool {
         control.end && control.requestId == requestId
