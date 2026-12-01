@@ -46,14 +46,18 @@ class CallRulesTest {
         assertEquals(CallRules.Playback(0.0, false), play(share = true, watched = true, companion = true))
     }
 
-    @Test fun latePermissionOnlyForTheWaitingCall() {
-        assertTrue(CallRules.microphoneAfterPermission(waiting = true, closed = false, deafened = false, companionMicrophone = null))
-        assertTrue(CallRules.microphoneAfterPermission(waiting = true, closed = false, deafened = false, companionMicrophone = true))
-        // Camera only for the computer, muted on purpose (no longer waiting), deafened, or ended.
-        assertFalse(CallRules.microphoneAfterPermission(waiting = true, closed = false, deafened = false, companionMicrophone = false))
-        assertFalse(CallRules.microphoneAfterPermission(waiting = false, closed = false, deafened = false, companionMicrophone = null))
-        assertFalse(CallRules.microphoneAfterPermission(waiting = true, closed = false, deafened = true, companionMicrophone = null))
-        assertFalse(CallRules.microphoneAfterPermission(waiting = true, closed = true, deafened = false, companionMicrophone = null))
+    @Test fun theMicrophoneWishIsApartFromTheTrack() {
+        assertTrue(CallRules.microphoneWanted(muted = false, deafened = false))
+        // Deafened during "Connecting…", muted, or the computer's camera only: never opened.
+        assertFalse(CallRules.microphoneWanted(muted = false, deafened = true))
+        assertFalse(CallRules.microphoneWanted(muted = true, deafened = false))
+        assertTrue(CallRules.mutedAtJoin(companionMicrophone = false))
+        assertFalse(CallRules.mutedAtJoin(companionMicrophone = true))
+        assertFalse(CallRules.mutedAtJoin(companionMicrophone = null))
+        // The voice opens only when wanted and the track really went on.
+        assertTrue(CallRules.voiceOpen(wanted = true, trackOn = true))
+        assertFalse(CallRules.voiceOpen(wanted = true, trackOn = false))
+        assertFalse(CallRules.voiceOpen(wanted = false, trackOn = true))
     }
 
     @Test fun appSoundKeepsTheTrackOnWithTheVoiceSilenced() {
@@ -155,5 +159,53 @@ class CallRulesTest {
         // a role from before this change (no deadline) only stops on the computer's end
         val role = CompanionRole("r", "DESK", request.media)
         assertTrue(CompanionProtocol.mayStartMedia(role.deadline, cancelled = false, now = Long.MAX_VALUE - 1))
+    }
+
+    @Test fun hashedIdentitiesResolveThroughVerifiedKeys() {
+        val book = CallRules.IdentityBook()
+        val hashed = CallLogic.rtcBackendIdentity(me, "PC", "member-1")
+        assertNull(CallRules.device(hashed, book))
+        assertEquals(hashed, CallRules.playbackUser(hashed, book))
+        book.add(me, "PC", "member-1")
+        book.add("@a:x", "PHONE", null)
+        assertEquals(me to "PC", CallRules.device(hashed, book))
+        assertEquals(me, CallRules.playbackUser(hashed, book))
+        // Your own other device in hash mode stays silent; the computer counts as present.
+        assertEquals(0.0, play(userId = CallRules.playbackUser(hashed, book)).volume, 0.0)
+        assertTrue(CallRules.isDevice(hashed, me, "PC", book))
+        assertFalse(CallRules.isDevice(hashed, me, "PHONE", book))
+        assertFalse(CallRules.isDevice(hashed, me, "PC"))
+        // Legacy identities need no book.
+        assertEquals("@a:x" to "PHONE", CallRules.device("@a:x:PHONE", null))
+        val small = CallRules.IdentityBook(limit = 1)
+        small.add(me, "PC", "m1")
+        small.add(me, "PC", "m2")
+        assertNull(small.owner(CallLogic.rtcBackendIdentity(me, "PC", "m1")))
+        assertEquals(me to "PC", small.owner(CallLogic.rtcBackendIdentity(me, "PC", "m2")))
+    }
+
+    @Test fun ownReconnectIsNotTheComputerLeaving() {
+        assertTrue(CallRules.companionLeftNow(isComputer = true, computerStillThere = false, reconnecting = false))
+        assertFalse(CallRules.companionLeftNow(isComputer = true, computerStillThere = false, reconnecting = true))
+        assertFalse(CallRules.companionLeftNow(isComputer = true, computerStillThere = true, reconnecting = false))
+        assertFalse(CallRules.companionLeftNow(isComputer = false, computerStillThere = false, reconnecting = false))
+    }
+
+    @Test fun hangUpEndsOnlyItsOwnCall() {
+        assertTrue(CallRules.hangUpMatches(7, 7))
+        assertFalse(CallRules.hangUpMatches(6, 7))
+        assertFalse(CallRules.hangUpMatches(0, 7))
+        assertTrue(CallRules.hangUpRequestCode(7) != CallRules.hangUpRequestCode(8))
+        assertTrue(CallRules.hangUpRequestCode(1) >= 1_000)
+        assertTrue(CallRules.hangUpRequestCode(-5) >= 1_000)
+    }
+
+    @Test fun membershipLeaveNeverClearsANewerCall() {
+        assertTrue(CallRules.membershipWriteAllowed(left = false))
+        assertFalse(CallRules.membershipWriteAllowed(left = true))
+        assertTrue(CallRules.membershipLeaveAllowed(ownerIsSelf = true, ownerIsNone = false, alsoIfUnwritten = false))
+        assertTrue(CallRules.membershipLeaveAllowed(ownerIsSelf = false, ownerIsNone = true, alsoIfUnwritten = true))
+        assertFalse(CallRules.membershipLeaveAllowed(ownerIsSelf = false, ownerIsNone = true, alsoIfUnwritten = false))
+        assertFalse(CallRules.membershipLeaveAllowed(ownerIsSelf = false, ownerIsNone = false, alsoIfUnwritten = true))
     }
 }

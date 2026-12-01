@@ -254,6 +254,13 @@ object CallManager {
         if (current === session) CallService.start(context, session.roomName, session)
     }
 
+    /** Hang Up in a call's notification: ends that call only, never a newer one. */
+    suspend fun hangUpFromNotification(serial: Int) {
+        val session = current ?: return
+        if (!CallRules.hangUpMatches(serial, session.serial)) return
+        leave(only = session)
+    }
+
     /** Leaves the running call; with [only], just when that call is still the running one. */
     suspend fun leave(silently: Boolean = false, only: CallSession? = null) = switching.withLock { leaveLocked(silently, only) }
 
@@ -364,11 +371,14 @@ class CallService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Call"
+        val serial = intent?.getIntExtra(EXTRA_SESSION, 0) ?: 0
         val open = android.app.PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
+        // Hang Up belongs to this call: its own request code and serial, so a notification of an
+        // earlier call that is still visible while it leaves can never end the next one.
         val hangUp = android.app.PendingIntent.getBroadcast(
-            this, 3,
-            Intent(this, CallActionReceiver::class.java).setAction(CallActionReceiver.ACTION_HANG_UP),
-            android.app.PendingIntent.FLAG_IMMUTABLE,
+            this, CallActionReceiver.hangUpRequestCode(serial),
+            Intent(this, CallActionReceiver::class.java).setAction(CallActionReceiver.ACTION_HANG_UP).putExtra(EXTRA_SESSION, serial),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val room = androidx.core.app.Person.Builder().setName(title).setImportant(true).build()
         val notification = NotificationCompat.Builder(this, Notifications.CHANNEL_CALLS)
@@ -405,13 +415,19 @@ class CallService : Service() {
 
     companion object {
         private const val EXTRA_TITLE = "title"
+        const val EXTRA_SESSION = "session"
 
         /** The call the service runs for; only that call may stop it. */
         private var owner: Any? = null
 
-        fun start(context: Context, title: String, session: Any) {
+        fun start(context: Context, title: String, session: CallSession) {
             owner = session
-            runCatching { ContextCompat.startForegroundService(context, Intent(context, CallService::class.java).putExtra(EXTRA_TITLE, title)) }
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, CallService::class.java).putExtra(EXTRA_TITLE, title).putExtra(EXTRA_SESSION, session.serial),
+                )
+            }
         }
 
         /** Stops the service, unless a newer call has taken it over meanwhile. */
@@ -430,7 +446,7 @@ class CallActionReceiver : android.content.BroadcastReceiver() {
         AppModel.scope.launch {
             try {
                 when (intent.action) {
-                    ACTION_HANG_UP -> CallManager.leave()
+                    ACTION_HANG_UP -> CallManager.hangUpFromNotification(intent.getIntExtra(CallService.EXTRA_SESSION, 0))
                     ACTION_DECLINE -> {
                         val account = intent.getStringExtra(app.diddy.IntentRouter.EXTRA_ACCOUNT) ?: return@launch
                         val room = intent.getStringExtra(app.diddy.IntentRouter.EXTRA_ROOM) ?: return@launch
@@ -445,6 +461,9 @@ class CallActionReceiver : android.content.BroadcastReceiver() {
 
     companion object {
         const val ACTION_HANG_UP = "app.diddy.call.HANG_UP"
+
+        /** One request code per call (CallRules.hangUpRequestCode). */
+        fun hangUpRequestCode(serial: Int) = CallRules.hangUpRequestCode(serial)
         const val ACTION_DECLINE = "app.diddy.call.DECLINE"
     }
 }

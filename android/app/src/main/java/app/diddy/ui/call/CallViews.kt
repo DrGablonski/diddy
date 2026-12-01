@@ -322,6 +322,12 @@ private fun ConnectedCall(session: CallSession, title: String, navigator: Naviga
             onWatch = if (watchOffered) ({ watchLink = true }) else null,
         ) { navigator.show(Sheet.Members(session.roomId)) }
         Text(session.encryptionStatus, color = Theme.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        if (session.sharingAppAudio) {
+            Text(
+                "App sound goes out with your microphone: everyone hears it, also with your screen closed.",
+                color = Theme.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+        }
         session.companion?.let { role ->
             Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).clip(RoundedCornerShape(10.dp)).background(Theme.accent.copy(alpha = 0.15f)).padding(10.dp)) {
                 Text("This phone is your computer's ${listOfNotNull("camera".takeIf { role.media.camera }, "microphone".takeIf { role.media.microphone }, "screen".takeIf { role.media.screen }).joinToString(" and ")}. The call plays on your computer.", color = Theme.text, fontSize = 13.sp)
@@ -706,7 +712,9 @@ fun CallSettingsPage() {
         }
         if (android.os.Build.VERSION.SDK_INT >= 29) FormSection(
             "Screen Sharing",
-            "Sends the sound of videos and games along with your screen, mixed into your microphone (so it stops while you are muted). " +
+            "Sends the sound of videos and games along with your screen. On Android it goes out inside your microphone track, " +
+                "not as its own screen sound: everyone in the call hears it, also those who keep your screen closed, at the volume " +
+                "they set for you, and it keeps going while you are muted. " +
                 "Apps that do not allow recording and protected videos stay silent. Diddy's own sound is never sent back.",
         ) {
             FormToggle("Share App Sound", appAudio, onChange = setAppAudio)

@@ -10,8 +10,36 @@ import java.nio.ByteBuffer
 object CallRules {
     // MARK: Playback
 
-    /** The Matrix user of a LiveKit identity: `@user:server:DEVICE`, else the identity itself. */
-    fun playbackUser(identity: String?): String? = identity?.let { CallLogic.split(it)?.first ?: it }
+    /**
+     * The Matrix user of a LiveKit identity: `@user:server:DEVICE`, a hashed identity of the newer
+     * kind that [book] knows from a verified key, else the identity itself.
+     */
+    fun playbackUser(identity: String?, book: IdentityBook? = null): String? =
+        identity?.let { device(it, book)?.first ?: it }
+
+    /** User and device of a LiveKit identity, legacy or (verified through [book]) hashed. */
+    fun device(identity: String, book: IdentityBook?): Pair<String, String>? =
+        CallLogic.split(identity.trim()) ?: book?.owner(identity.trim())
+
+    /**
+     * Owners of hashed LiveKit identities (Element Call's newer memberships, CallLogic
+     * `rtcBackendIdentity`). Fed only with media-key messages whose Olm sender matched the named
+     * device, the same proof the key handling uses: the hash covers that sender, so a hashed
+     * identity cannot be claimed for someone else. Bounded.
+     */
+    class IdentityBook(private val limit: Int = 256) {
+        private val owners = LinkedHashMap<String, Pair<String, String>>()
+
+        fun add(userId: String, deviceId: String, memberId: String?) {
+            if (memberId.isNullOrEmpty()) return
+            val hashed = CallLogic.rtcBackendIdentity(userId, deviceId, memberId)
+            owners.remove(hashed)
+            owners[hashed] = userId to deviceId
+            while (owners.size > limit) owners.remove(owners.keys.first())
+        }
+
+        fun owner(identity: String): Pair<String, String>? = owners[identity]
+    }
 
     /** What one remote audio track should do: its volume, and whether the server sends it at all. */
     data class Playback(val volume: Double, val enabled: Boolean)
@@ -41,11 +69,18 @@ object CallRules {
     // MARK: Microphone
 
     /**
-     * The microphone permission arrived late: switch the microphone on only for the call that was
-     * waiting for it, and only when nobody chose otherwise (deafened, or the computer's camera only).
+     * Whether you want your voice to go out, kept apart from the LiveKit track: off when you muted
+     * (also as the computer's camera only, or by the computer's command) or deafened. Every start
+     * of the microphone reads it again, also after each wait, so deafen during "Connecting…" or a
+     * late permission never opens it.
      */
-    fun microphoneAfterPermission(waiting: Boolean, closed: Boolean, deafened: Boolean, companionMicrophone: Boolean?): Boolean =
-        waiting && !closed && !deafened && companionMicrophone != false
+    fun microphoneWanted(muted: Boolean, deafened: Boolean) = !muted && !deafened
+
+    /** Muted from the start: as the computer's camera without its microphone. */
+    fun mutedAtJoin(companionMicrophone: Boolean?) = companionMicrophone == false
+
+    /** The voice may pass only when it is wanted and the track is really on. */
+    fun voiceOpen(wanted: Boolean, trackOn: Boolean) = wanted && trackOn
 
     /**
      * The microphone track and its gate. App sound of a shared screen is mixed into the microphone
@@ -73,6 +108,23 @@ object CallRules {
         for (i in 0 until end) buffer.put(i, value)
     }
 
+    // MARK: Notification
+
+    /** A Hang Up from a call's notification ends only that call (an unbound one ends nothing). */
+    fun hangUpMatches(notificationSerial: Int, runningSerial: Int) = notificationSerial != 0 && notificationSerial == runningSerial
+
+    /** Request code of a call's Hang Up: its own per call, apart from the app's other codes (< 1000). */
+    fun hangUpRequestCode(serial: Int) = 1_000 + Math.floorMod(serial, 1_000_000)
+
+    // MARK: Membership
+
+    /** A membership write of a session that has left is dropped (MembershipWriter). */
+    fun membershipWriteAllowed(left: Boolean) = !left
+
+    /** The leave's empty state: over our own membership, or none, never over a newer session's. */
+    fun membershipLeaveAllowed(ownerIsSelf: Boolean, ownerIsNone: Boolean, alsoIfUnwritten: Boolean) =
+        ownerIsSelf || (ownerIsNone && alsoIfUnwritten)
+
     // MARK: Companion
 
     const val COMPANION_TICK_MS = 5_000L
@@ -81,14 +133,22 @@ object CallRules {
     /** Gone this long after it was there (and no leave event came), the phone leaves too. */
     const val COMPANION_MISSING_MS = 30_000L
 
-    /** Whether a LiveKit identity is the given device of a user (`@user:server:DEVICE`). */
-    fun isDevice(identity: String?, userId: String, deviceId: String): Boolean {
-        val (user, device) = identity?.trim()?.let(CallLogic::split) ?: return false
+    /** Whether a LiveKit identity is the given device of a user (legacy, or hashed via [book]). */
+    fun isDevice(identity: String?, userId: String, deviceId: String, book: IdentityBook? = null): Boolean {
+        val (user, device) = identity?.let { device(it, book) } ?: return false
         return user == userId && device == deviceId
     }
 
+    /**
+     * A participant left. While our own connection reconnects, LiveKit drops every remote
+     * participant for a moment (Room.onFullReconnecting): that is not the computer leaving.
+     */
+    fun companionLeftNow(isComputer: Boolean, computerStillThere: Boolean, reconnecting: Boolean) =
+        isComputer && !computerStillThere && !reconnecting
+
     /** Watching the computer: when it was first seen, and since when it is missing. */
     data class CompanionWatch(val sinceJoinMs: Long = 0, val seen: Boolean = false, val missingMs: Long = 0) {
+        /** [elapsedMs] from a monotonic clock; time while reconnecting is not passed in. */
         fun step(present: Boolean, elapsedMs: Long): CompanionWatch = when {
             present -> CompanionWatch(sinceJoinMs + elapsedMs, seen = true, missingMs = 0)
             else -> copy(sinceJoinMs = sinceJoinMs + elapsedMs, missingMs = if (seen) missingMs + elapsedMs else 0)
