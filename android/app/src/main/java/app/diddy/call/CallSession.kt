@@ -147,6 +147,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      * camera, microphone or screen starts, and its buttons switch nothing.
      */
     private var companionMediaStarted = false
+    /** Your own microphone choice on this phone while it waited for the computer (wins at the start). */
+    private var localMicrophoneChoice: Boolean? = null
+    /**
+     * The camera the computer (or you, on this phone) wants now. Switching it suspends, and a newer
+     * command may come meanwhile: the camera is brought to this target after every change
+     * (reconcileCompanionCamera), never to a value read before.
+     */
+    private var companionCameraTarget: Boolean? = null
+    private val cameraMutex = Mutex()
     private var companionSent: CompanionProtocol.Media? = null
     private var companionSendJob: Job? = null
 
@@ -213,11 +222,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     /** Owners of hashed LiveKit identities, from verified media-key messages (CallRules.IdentityBook). */
     private val identityBook = CallRules.IdentityBook()
     /** Every write of our `call.member` goes through here (MembershipWriter). */
-    private val membershipToken by lazy {
-        MembershipWriter.token(roomId, stateKey).also { token ->
-            token.onDisplaced = { scope.launch { repairMembership() } }
-        }
-    }
+    private val membershipToken by lazy { MembershipWriter.token(roomId, stateKey) }
     /** This call, for its notification's Hang Up (CallService). */
     val serial: Int = nextSerial.incrementAndGet()
 
@@ -402,6 +407,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
             return
         }
+        // Waiting for the computer's go-ahead: your choice is kept and wins when the media start.
+        if (companion != null && !companionMediaStarted) localMicrophoneChoice = enable
         setMicrophoneWish(enable)
         if (connected) Sounds.play(if (enable) Sound.UNMUTE else Sound.MUTE)
         refreshMembers()
@@ -484,7 +491,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         handler.selectDevice(wanted)
     }
 
-    suspend fun toggleCamera(allowed: Boolean) {
+    suspend fun toggleCamera(allowed: Boolean, fromUser: Boolean = true) {
         if (!cameraOn && !allowed) {
             lastError = "Camera access is off. Allow it for Diddy in Android's settings."
             return
@@ -500,6 +507,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 return
             }
             cameraOn = enable
+            // Your tap on this phone is the newest wish for the camera (reconcileCompanionCamera).
+            if (fromUser && companion != null) companionCameraTarget = enable
             Sounds.play(if (cameraOn) Sound.CAMERA_ON else Sound.CAMERA_OFF)
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (e: Exception) {
@@ -768,28 +777,6 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         return url to jwt
     }
 
-    /**
-     * An older call's `{}` that had timed out finished after our join (MembershipWriter): read our
-     * state key, and write the membership again when that `{}` cleared it.
-     */
-    private suspend fun repairMembership() {
-        if (closed || leaving) return
-        val path = "/_matrix/client/v3/rooms/${MatrixAccount.pathComponent(roomId)}/state/" +
-            "${MatrixAccount.pathComponent(CallLogic.MEMBER_EVENT_TYPE)}/${MatrixAccount.pathComponent(stateKey)}"
-        val content: Map<String, Any?>? = try {
-            account.clientRequest(path)
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e
-        } catch (e: app.diddy.util.ClientApiError) {
-            if (e.status == 404) null else emptyMap()
-        } catch (e: Exception) {
-            // Unknown: writing it once more is harmless, a missing membership is not.
-            emptyMap()
-        }
-        if (closed || !CallRules.membershipCleared(content)) return
-        DiagLog.write("call: an earlier call's leave cleared this membership, writing it again")
-        runCatching { sendMembership() }.onFailure { DiagLog.write("call: membership not written again: ${it.javaClass.simpleName}") }
-    }
-
     /** Join, refresh and key recovery: one at a time, dropped after the leave (MembershipWriter). */
     private suspend fun sendMembership() {
         val transport = transport ?: return
@@ -927,14 +914,18 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         }
         applyVolumes()
         // Held back until now (mediaMayStart): what the request asked for, changed by the
-        // computer's latest switch while the phone waited (its toggles show once it joined).
+        // computer's latest switch while the phone waited (its toggles show once it joined), and
+        // by your own choice on this phone then. Taken at this instant, before anything suspends.
         val start = CompanionProtocol.startMedia(role.media, CompanionService.wish(role))
-        if (start.microphone == microphoneMuted) {
-            if (start.microphone && !CallManager.microphoneAllowed) lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
-            else setMicrophoneWish(start.microphone)
-        }
+        // Only the wish: a deafen stays (it is not lifted like a tap on Unmute would), and the
+        // permission is checked when the microphone really opens (syncMicrophone, also after the
+        // permission dialog answers later).
+        microphoneMuted = !CompanionProtocol.startMicrophone(start.microphone, localMicrophoneChoice)
+        wishChanged()
+        companionCameraTarget = start.camera
+        syncMicrophone()
         // A later change (the camera on) goes to the computer through refreshMembers.
-        if (start.camera != cameraOn) toggleCamera(CallManager.cameraAllowed)
+        reconcileCompanionCamera()
         refreshMembers()
     }
 
@@ -1010,7 +1001,17 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             if (on && !CallManager.microphoneAllowed) lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
             else setMicrophoneWish(on)
         }
-        control.camera?.let { if (it != cameraOn) toggleCamera(CallManager.cameraAllowed) }
+        control.camera?.let {
+            companionCameraTarget = it
+            reconcileCompanionCamera()
+        }
+    }
+
+    /** The camera to its current target, read again after every switch (CallRules.reconcile). */
+    private suspend fun reconcileCompanionCamera() = cameraMutex.withLock {
+        CallRules.reconcile(target = { companionCameraTarget.takeUnless { closed } }, current = { cameraOn }) {
+            toggleCamera(CallManager.cameraAllowed, fromUser = false)
+        }
     }
 
     private suspend fun sendCompanionState(joined: Boolean, awaitingConfirm: Boolean = false) {

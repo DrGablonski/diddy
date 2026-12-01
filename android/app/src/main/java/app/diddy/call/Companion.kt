@@ -115,6 +115,13 @@ object CompanionProtocol {
         fun merge(control: Control) = Wish(control.microphone ?: microphone, control.camera ?: camera)
     }
 
+    /**
+     * Whether the microphone is wished on when the media start: your own choice on this phone
+     * during the wait wins over the request and the computer's switches ([requested]: those two).
+     * Only the wish: a deafen on the phone stays and keeps the voice off (CallRules.microphoneWanted).
+     */
+    fun startMicrophone(requested: Boolean, localChoice: Boolean?): Boolean = localChoice ?: requested
+
     /** What starts once the media may: the request's choice, changed by the computer's latest switch. */
     fun startMedia(requested: Media, wish: Wish?): Media =
         Media(camera = wish?.camera ?: requested.camera, microphone = wish?.microphone ?: requested.microphone, screen = requested.screen)

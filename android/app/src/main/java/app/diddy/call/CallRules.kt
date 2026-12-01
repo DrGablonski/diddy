@@ -162,6 +162,22 @@ object CallRules {
         for (i in 0 until end) buffer.put(i, value)
     }
 
+    /**
+     * Brings something that switches with a suspending call (the camera) to [target], read anew
+     * after every switch, so a command that came meanwhile wins and an older value read before is
+     * never applied. Stops when it matches, when the target is null, when a switch changed nothing
+     * (no permission, an error), or after [maxSteps].
+     */
+    suspend fun reconcile(target: () -> Boolean?, current: () -> Boolean, maxSteps: Int = 4, switch: suspend () -> Unit) {
+        repeat(maxSteps) {
+            val wanted = target() ?: return
+            val before = current()
+            if (before == wanted) return
+            switch()
+            if (current() == before) return
+        }
+    }
+
     // MARK: Notification
 
     /** A Hang Up from a call's notification ends only that call (an unbound one ends nothing). */
@@ -176,13 +192,12 @@ object CallRules {
     fun membershipWriteAllowed(left: Boolean) = !left
 
     /**
-     * A timed-out leave `{}` of an older session finished (MembershipWriter): the session that wrote
-     * since and is still in the call checks (and rewrites) its membership; nobody else.
+     * A request for a state key that had timed out ended after a newer one was started
+     * (MembershipWriter): it may have landed last, so the newest intent is written once more. A
+     * session's membership only while that session has not left (its `{}` follows, or followed).
      */
-    fun repairAfterStrayLeave(ownerIsLeaver: Boolean, ownerLeft: Boolean) = !ownerIsLeaver && !ownerLeft
-
-    /** A `call.member` state content that no longer holds a membership (`{}`, or missing). */
-    fun membershipCleared(content: Map<String, Any?>?) = content == null || content["application"] == null
+    fun rewriteNewest(endedSeq: Long, newestSeq: Long, newestIsLeave: Boolean, newestLeft: Boolean) =
+        endedSeq < newestSeq && (newestIsLeave || !newestLeft)
 
     /** The leave's empty state: over our own membership, or none, never over a newer session's. */
     fun membershipLeaveAllowed(ownerIsSelf: Boolean, ownerIsNone: Boolean, alsoIfUnwritten: Boolean) =
