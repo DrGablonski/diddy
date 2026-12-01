@@ -349,6 +349,10 @@ final class CallSession: NSObject, ObservableObject {
     private var screenShareStopping = false {
         didSet { updateScreenShield() }
     }
+    /// Which capture paths run, from their start until their end is confirmed (one at a time).
+    private var capturePaths = ScreenCapturePaths() {
+        didSet { updateScreenShield() }
+    }
     /// The broadcast sheet is open and Diddy waits for "Diddy" to be picked there.
     @Published private(set) var awaitingBroadcast = false
 
@@ -464,9 +468,7 @@ final class CallSession: NSObject, ObservableObject {
     private var toDeviceHandle: TaskHandle?
     /// The whole-screen share from the broadcast extension (BroadcastReceiver.swift).
     private var broadcastReceiver: BroadcastReceiver?
-    private var broadcastPublication: LiveKit.LocalTrackPublication? {
-        didSet { updateScreenShield() }
-    }
+    private var broadcastPublication: LiveKit.LocalTrackPublication?
     private var broadcastTimeout: Task<Void, Never>?
     /// Settings > Calls > Screen Sharing when the share started.
     private var broadcastConfig = BroadcastWire.Config.standard
@@ -570,7 +572,7 @@ final class CallSession: NSObject, ObservableObject {
 
     private func updateScreenShield() {
         let raised = ScreenShield.raised(sharing: screenSharing, starting: screenShareStarting,
-                                         stopping: screenShareStopping, broadcast: broadcastPublication != nil)
+                                         stopping: screenShareStopping, capturing: capturePaths.anyRunning)
         if screenMayBeSent != raised { screenMayBeSent = raised }
     }
 
@@ -784,6 +786,8 @@ final class CallSession: NSObject, ObservableObject {
         await endBroadcast(announce: false)
         let local = liveKitRoom.localParticipant
         _ = try? await local.setScreenShare(enabled: false)
+        // The in-app capture stopped for sure (the call-level shield holds until here anyway).
+        while capturePaths.isRunning(.inApp), !local.isScreenShareEnabled() { capturePaths.ended(.inApp) }
         _ = try? await local.setCamera(enabled: false)
         liveKitRoom.remove(delegate: self)
         await liveKitRoom.disconnect()
@@ -1047,10 +1051,24 @@ final class CallSession: NSObject, ObservableObject {
     /// iOS 27 SDK use ScreenCaptureKit here (system picker, other apps too).
     func toggleScreenShare() async {
         guard !closed else { return }
-        let enable = !screenSharing
+        // The whole screen goes through the extension: its own stop (endBroadcast).
+        if broadcastPublication != nil || capturePaths.isRunning(.broadcast) {
+            if screenSharing { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
+            return
+        }
+        let enable = !liveKitRoom.localParticipant.isScreenShareEnabled() && !capturePaths.isRunning(.inApp)
+        // One capture path at a time (R3): a broadcast sheet that still waits is closed first, so
+        // the extension cannot add a second share from Control Center.
+        if enable, broadcastReceiver != nil { await endBroadcast(announce: false) }
+        guard !closed, !enable || capturePaths.mayStart(.inApp) else { return }
         // LiveKit starts the capture inside setScreenShare, before the publish returns: secrets are
         // hidden first, and stay hidden until the share stopped for sure or did not start.
-        if enable { screenShareStarting = true } else { screenShareStopping = true }
+        if enable {
+            screenShareStarting = true
+            capturePaths.began(.inApp)
+        } else {
+            screenShareStopping = true
+        }
         defer {
             screenShareStarting = false
             screenShareStopping = false
@@ -1060,6 +1078,8 @@ final class CallSession: NSObject, ObservableObject {
             // Hung up meanwhile: the teardown owns the share (and keeps secrets hidden until it is gone).
             guard !closed else { return }
             let sharing = liveKitRoom.localParticipant.isScreenShareEnabled()
+            // Confirmed off (stopped, or the start did not take): this path is over.
+            if !sharing { capturePaths.ended(.inApp) }
             if sharing != screenSharing {
                 Sounds.shared.play(sharing ? .screenShareStarted : .screenShareStopped)
             } else if !sharing {
@@ -1075,7 +1095,11 @@ final class CallSession: NSObject, ObservableObject {
                 DiagLog.shared.write("call: sharing \(way)")
                 await applyShareSystemSound()
             }
-        } catch { lastError = "Screen sharing did not start: \(error.friendlyMessage)" }
+        } catch {
+            if !closed, !liveKitRoom.localParticipant.isScreenShareEnabled() { capturePaths.ended(.inApp) }
+            lastError = enable ? "Screen sharing did not start: \(error.friendlyMessage)"
+                               : "Screen sharing did not stop: \(error.friendlyMessage)"
+        }
         refreshMembers()
     }
 
@@ -1243,6 +1267,11 @@ final class CallSession: NSObject, ObservableObject {
             if broadcastReceiver != nil { BroadcastPicker.present() }
             return
         }
+        // One capture path at a time (R3): "Only Diddy" is starting or stopping.
+        guard capturePaths.mayStart(.broadcast) else {
+            lastError = "Stop sharing Diddy first."
+            return
+        }
         broadcastConfig = CallPrefs.broadcastConfig
         let receiver = BroadcastReceiver(config: broadcastConfig) { [weak self] receiver, event in
             Task { @MainActor in await self?.broadcastEvent(event, from: receiver) }
@@ -1285,8 +1314,18 @@ final class CallSession: NSObject, ObservableObject {
     /// The extension is connected: a screen-share track that is fed with its pictures.
     private func publishBroadcast(_ receiver: BroadcastReceiver) async {
         guard broadcastReceiver === receiver, broadcastPublication == nil, !closed else { return }
+        // "Only Diddy" runs: the extension must not add a second share track (R3).
+        guard capturePaths.mayStart(.broadcast) else {
+            DiagLog.shared.write("call: the broadcast extension connected while Diddy's own share runs, not published")
+            await endBroadcast(announce: false)
+            return
+        }
         broadcastTimeout?.cancel()
         awaitingBroadcast = false
+        // From here until the track is unpublished (or never was), this path counts.
+        capturePaths.began(.broadcast)
+        var published: LiveKit.LocalTrackPublication?
+        defer { if published == nil { capturePaths.ended(.broadcast) } }
         let config = broadcastConfig
         // the screen's own size: up to 2560 for the encoder's planning; the pictures keep their size
         let longest = Int32(config.maxPixels > 0 ? config.maxPixels : 2560)
@@ -1320,6 +1359,8 @@ final class CallSession: NSObject, ObservableObject {
             return
         }
         broadcastPublication = publication
+        // endBroadcast confirms this path's end once it unpublished the track.
+        published = publication
         if let capturer = track.capturer as? LiveKit.BufferCapturer {
             receiver.setSink { buffer in capturer.capture(buffer) }
         }
@@ -1467,8 +1508,11 @@ final class CallSession: NSObject, ObservableObject {
         await stopAppSound(receiver: receiver)
         guard let publication else { return }
         try? await liveKitRoom.localParticipant.unpublish(publication: publication)
+        // Unpublished: this path is over. The shield stays while another path still runs.
+        capturePaths.ended(.broadcast)
         guard !closed else { return }
-        screenSharing = false
+        // "Only Diddy" may run (it never should alongside, but its state is LiveKit's): not false.
+        screenSharing = liveKitRoom.localParticipant.isScreenShareEnabled()
         if announce { Sounds.shared.play(.screenShareStopped) }
         refreshMembers()
     }

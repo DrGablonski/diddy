@@ -195,10 +195,31 @@ do {
 
 // MARK: Recovery-key shield (S3)
 
-check(ScreenShield.raised(sharing: false, starting: true, stopping: false, broadcast: false), "raised before the capture starts")
-check(ScreenShield.raised(sharing: false, starting: false, stopping: true, broadcast: false), "kept until the stop is confirmed")
-check(ScreenShield.raised(sharing: false, starting: false, stopping: false, broadcast: true), "the whole-screen share")
-check(!ScreenShield.raised(sharing: false, starting: false, stopping: false, broadcast: false), "lowered after a failed start or a stop")
+check(ScreenShield.raised(sharing: false, starting: true, stopping: false, capturing: false), "raised before the capture starts")
+check(ScreenShield.raised(sharing: false, starting: false, stopping: true, capturing: false), "kept until the stop is confirmed")
+check(ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: true), "a capture path still runs")
+check(!ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: false), "lowered after a failed start or a stop")
+
+// R3: "Only Diddy" runs; the broadcast extension connects from Control Center meanwhile. It may
+// not publish a second track, and its end must not lower the shield while "Only Diddy" goes on.
+do {
+    var paths = ScreenCapturePaths()
+    check(paths.mayStart(.inApp) && paths.mayStart(.broadcast), "nothing runs: either may start")
+    paths.began(.inApp)
+    check(!paths.mayStart(.broadcast), "one capture path at a time: the extension does not publish")
+    check(paths.mayStart(.inApp), "the same path may start again (a restart overlapping its own stop)")
+    // even if both ran (an older build, a race), the end of one keeps the shield for the other
+    paths.began(.broadcast)
+    paths.ended(.broadcast)
+    check(paths.anyRunning && ScreenShield.raised(sharing: false, starting: false, stopping: false, capturing: paths.anyRunning),
+          "the broadcast ended, Only Diddy still runs: secrets stay hidden")
+    paths.ended(.inApp)
+    check(!paths.anyRunning, "every path confirmed its end: the shield may go")
+    paths.ended(.inApp)
+    check(!paths.anyRunning && paths.running.isEmpty, "an extra end changes nothing")
+    paths.began(.broadcast); paths.began(.broadcast); paths.ended(.broadcast)
+    check(paths.isRunning(.broadcast), "counted: one of two publishes still runs")
+}
 
 if failures > 0 { print("\(failures) call lifecycle check(s) failed"); exit(1) }
 print("call lifecycle checks passed")

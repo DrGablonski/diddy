@@ -165,11 +165,41 @@ enum MicChannel {
     }
 }
 
+/// The two ways this device can send its screen: LiveKit's in-app capture ("Only Diddy", or
+/// ScreenCaptureKit) and the broadcast extension (the whole screen). Only one may run at a time,
+/// and each counts from the moment it starts capturing until its end is confirmed (the in-app
+/// capture stopped, the extension's track unpublished), so the recovery-key shield holds until
+/// every path is over (R3).
+struct ScreenCapturePaths {
+    enum Path: Hashable { case inApp, broadcast }
+
+    private(set) var running: [Path: Int] = [:]
+
+    /// `path` may start: no other path runs (the same path may overlap with its own end).
+    func mayStart(_ path: Path) -> Bool {
+        running.allSatisfy { $0.key == path }
+    }
+
+    func isRunning(_ path: Path) -> Bool { running[path] != nil }
+
+    var anyRunning: Bool { !running.isEmpty }
+
+    mutating func began(_ path: Path) {
+        running[path, default: 0] += 1
+    }
+
+    /// One start of `path` has ended for sure.
+    mutating func ended(_ path: Path) {
+        guard let count = running[path] else { return }
+        running[path] = count > 1 ? count - 1 : nil
+    }
+}
+
 /// The screen may go out: secrets (the recovery key) stay hidden. Raised before the capture
 /// starts (LiveKit starts it inside `setScreenShare` before the publish returns) and kept until
-/// the share stopped for sure or failed to start.
+/// the share stopped for sure or failed to start, on every capture path (ScreenCapturePaths).
 enum ScreenShield {
-    static func raised(sharing: Bool, starting: Bool, stopping: Bool, broadcast: Bool) -> Bool {
-        sharing || starting || stopping || broadcast
+    static func raised(sharing: Bool, starting: Bool, stopping: Bool, capturing: Bool) -> Bool {
+        sharing || starting || stopping || capturing
     }
 }
