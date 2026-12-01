@@ -264,6 +264,9 @@ struct ReceivedKeyStore {
         var installedFor: Set<String> = []
         /// Arrival order, to tell keys of an earlier membership of the device from newer ones.
         var seq = 0
+        /// When the sender sent it (`sent_ts` of the key message, the sender's clock): the explicit
+        /// generation of a key. Element Call and Diddy send it; nil for senders that do not.
+        var sentTs: UInt64? = nil
         /// Sent for an earlier membership of its device (it left, or left and joined again): it
         /// no longer counts as "their key arrived", or a lost new key would never be noticed.
         var stale = false
@@ -276,48 +279,76 @@ struct ReceivedKeyStore {
     }
 
     static let defaultLimit = 256
+    /// Clocks differ: a key sent up to this long before a membership's `created_ts` may still be
+    /// that membership's (`created_ts` can be the server's time when the content has none).
+    static let generationSlackMs: UInt64 = 5_000
 
     let limit: Int
     private(set) var entries: [Entry] = []
     private var nextSeq = 1
-    /// Per legacy member device seen in the call: the `created_ts` of its membership when it was
-    /// last looked at (nil: it was not in the call then), and the newest key that had arrived by
-    /// then (`seq`). Those keys belong to that membership, or to an earlier one.
-    private var generations: [CallDevice: (createdTs: UInt64?, seq: Int)] = [:]
+    /// Per legacy member device seen in the call: the `created_ts` of its membership (nil: not in
+    /// the call), and the newest key that had arrived when that membership was first seen (`seq`).
+    private var generations: [CallDevice: (createdTs: UInt64?, firstSeq: Int)] = [:]
 
     init(limit: Int = ReceivedKeyStore.defaultLimit) { self.limit = limit }
 
     /// A key arrived: replaces the one of the same device and slot, the oldest goes beyond `limit`.
-    mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data) {
+    mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data, sentTs: UInt64? = nil) {
         entries.removeAll { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }
-        entries.append(Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key, seq: nextSeq))
+        entries.append(Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key,
+                             seq: nextSeq, sentTs: sentTs))
         nextSeq += 1
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        // The device's membership is known: a key with its own time is placed at once (one sent
+        // before that membership was created is an earlier one's). Without a membership (yet),
+        // or without a time, it waits for the next look.
+        let device = CallDevice(userId: userId, deviceId: deviceId)
+        if sentTs != nil, let createdTs = generations[device]?.createdTs, let position = entries.indices.last {
+            entries[position].stale = Self.isStale(entries[position], createdTs: createdTs, firstSeq: nil)
+        }
+    }
+
+    /// Whether a key belongs to an earlier membership of its device than the one with `createdTs`
+    /// (nil: the device is not in the call; then every key of it is old).
+    /// - With `sent_ts` (the explicit generation) the times decide: sent before the membership was
+    ///   created (beyond the clock slack) is old, sent after it is this membership's, whatever
+    ///   order the key and the membership were read in.
+    /// - Without it, only a key that had arrived before the previous membership was first seen
+    ///   (`firstSeq`) is surely old. Any other key may be the new one: it counts, and LiveKit's
+    ///   decryption state (KeyDecryption) tells whether it really works.
+    static func isStale(_ entry: Entry, createdTs: UInt64?, firstSeq: Int?) -> Bool {
+        guard let createdTs else { return true }
+        if let sent = entry.sentTs { return sent &+ generationSlackMs < createdTs }
+        guard let firstSeq else { return entry.stale }
+        return entry.seq <= firstSeq
     }
 
     /// The legacy call memberships of the room as read now (device -> `created_ts`). When a
-    /// device's membership changed since the last look (it left, or left and joined again with
-    /// another `created_ts`), the keys that had arrived by that last look become stale: they
-    /// belong to the old membership. Keys that came after it may already be the new one's and stay.
+    /// device's membership changed (it left, or left and joined again with another `created_ts`),
+    /// its keys are placed again (`isStale`). A read that still shows the old membership while a
+    /// new key has arrived (the state lags behind the to-device message) does not make that key
+    /// the old membership's.
     mutating func observe(members: [CallDevice: UInt64]) {
         let newest = nextSeq - 1
         for device in Set(generations.keys).union(members.keys) {
             let now = members[device]
-            if let seen = generations[device], seen.createdTs != now {
-                for position in entries.indices
-                    where entries[position].userId == device.userId && entries[position].deviceId == device.deviceId
-                    && entries[position].seq <= seen.seq {
-                    entries[position].stale = true
-                }
+            let seen = generations[device]
+            if let seen, seen.createdTs == now { continue }
+            for position in entries.indices
+                where entries[position].userId == device.userId && entries[position].deviceId == device.deviceId {
+                entries[position].stale = Self.isStale(entries[position], createdTs: now, firstSeq: seen?.firstSeq)
             }
             generations[device] = (now, newest)
         }
     }
 
-    /// The keys to set now (each identity once per key, oldest key first), marked as set.
+    /// The keys to set now (each identity once per key, oldest key first), marked as set. Keys of
+    /// an earlier membership are set too: one entry per device and slot means no newer key of
+    /// that slot exists, so setting it is harmless, and a key wrongly taken for an old one (a
+    /// sender's clock far off) still decrypts. They only do not count in `keysFrom`.
     mutating func installs(legacyMembers: Set<CallDevice>, liveKit: Set<String>) -> [Install] {
         var result: [Install] = []
-        for position in entries.indices where !entries[position].stale {
+        for position in entries.indices {
             let entry = entries[position]
             let device = CallDevice(userId: entry.userId, deviceId: entry.deviceId)
             let identities = CallKeyLogic.keyIdentities(
@@ -349,6 +380,41 @@ struct ReceivedKeyStore {
             if hashed != device.identity, liveKit.contains(hashed) { result.insert(device) }
         }
         return result
+    }
+}
+
+/// LiveKit's own word on the keys (`E2EEState` of each remote track): a track that decrypts means
+/// we have the slot its sender uses now; `missing_key` / `decryption_failed` mean we do not, even
+/// when a key of theirs is set (a rotation's key message got lost, or a key was placed in the
+/// wrong membership). For legacy identities, whose key messages carry no membership of their own,
+/// this decides what the call header shows and whom the key recovery asks.
+struct KeyDecryption {
+    enum State: Equatable { case decrypting, failing, unknown }
+
+    private var tracks: [String: [String: State]] = [:]
+
+    /// A remote track's E2EE state changed.
+    mutating func update(identity: String, track: String, state: State) {
+        if state == .unknown {
+            tracks[identity]?[track] = nil
+            if tracks[identity]?.isEmpty == true { tracks[identity] = nil }
+        } else {
+            tracks[identity, default: [:]][track] = state
+        }
+    }
+
+    /// Forgets participants that left.
+    mutating func retain(_ remote: Set<String>) {
+        tracks = tracks.filter { remote.contains($0.key) }
+    }
+
+    var failing: Set<String> { Set(tracks.filter { $0.value.values.contains(.failing) }.keys) }
+    var decrypting: Set<String> { Set(tracks.filter { $0.value.values.contains(.decrypting) }.keys) }
+
+    /// Whose media we can really decrypt: a key of their current membership set, or a track that
+    /// decrypts; never someone with a track LiveKit cannot decrypt.
+    func usable(keysFrom: Set<String>) -> Set<String> {
+        keysFrom.union(decrypting).subtracting(failing)
     }
 }
 
@@ -470,5 +536,109 @@ struct KeyResendQueue {
         pending = [:]
         return groups.map { Batch(key: $0.key.key, index: $0.key.index, devices: $0.value.sorted()) }
             .sorted { $0.index < $1.index }
+    }
+}
+
+/// A key rotation that is due because a device that had our key left (or left and joined again).
+///
+/// - The new key is fixed once made: its bytes and slot stay the same on every retry, and the
+///   devices it was sent to are remembered with the membership they had (R6). A homeserver that
+///   took a send whose answer got lost must never see other bytes for the same slot.
+/// - It is replaced deliberately only when a device it was sent to left in turn (that device may
+///   hold it); the replacement goes into the next slot. Slots are never reused for other bytes
+///   until the ring wraps.
+/// - Until the new key is in use the departed device could still decrypt us. After `pauseAfterMs`
+///   without that, sending pauses (R2): our active slot gets a random key nobody has, and the
+///   rotation is retried every `retryMs`. Using the new key ends the pause; a device that comes
+///   back (the rotation is no longer needed) gets the real key back into the slot.
+struct KeyRotation {
+    static let pauseAfterMs: UInt64 = 4_000
+    static let retryMs: UInt64 = 5_000
+
+    struct Pending: Equatable {
+        let key: Data
+        let index: Int32
+        /// Devices it was sent to (also when the send failed: it may have arrived), with the
+        /// `created_ts` of their membership then.
+        var sentTo: [CallDevice: UInt64] = [:]
+        /// Devices it surely reached.
+        var served: Set<CallDevice> = []
+    }
+
+    private(set) var pending: Pending?
+    /// Since when (ms) a rotation is needed and not done.
+    private(set) var neededSince: UInt64?
+    /// The newest slot handed out (in use or pending).
+    private(set) var lastIndex: Int32
+
+    init(currentIndex: Int32) { lastIndex = currentIndex }
+
+    var isNeeded: Bool { neededSince != nil }
+
+    /// A rotation is needed from `now` on; true when it was not before (start the deadline then).
+    mutating func needed(now: UInt64) -> Bool {
+        guard neededSince == nil else { return false }
+        neededSince = now
+        return true
+    }
+
+    func shouldPause(now: UInt64) -> Bool {
+        guard let neededSince else { return false }
+        return now >= neededSince && now - neededSince >= Self.pauseAfterMs
+    }
+
+    /// The pending key for `members`, made with `newKey` when there is none or the one there may
+    /// be held by a device that left since it was sent. `replaced` tells which.
+    mutating func prepare(members: [CallDevice: UInt64], senderFollowsKeyIndex: Bool,
+                          newKey: () throws -> Data) rethrows -> (pending: Pending, replaced: Bool) {
+        if let pending, !pending.sentTo.contains(where: { members[$0.key] != $0.value }) {
+            return (pending, false)
+        }
+        let replaced = pending != nil
+        let index = CallKeyLogic.nextKeyIndex(after: lastIndex, senderFollowsKeyIndex: senderFollowsKeyIndex)
+        let made = Pending(key: try newKey(), index: index)
+        lastIndex = index
+        pending = made
+        return (made, replaced)
+    }
+
+    /// Who still needs the pending key: members it did not surely reach.
+    func unserved(_ members: [CallDevice: UInt64]) -> [CallDevice] {
+        guard let pending else { return [] }
+        return members.keys.filter { !pending.served.contains($0) }.sorted()
+    }
+
+    /// A send of the pending key `key` went out: `tried` it may have reached, `served` it reached.
+    mutating func sent(key: Data, tried: Set<CallDevice>, served: Set<CallDevice>, members: [CallDevice: UInt64]) {
+        guard pending?.key == key else { return }
+        for device in tried { pending?.sentTo[device] = members[device] }
+        pending?.served.formUnion(served)
+    }
+
+    /// The pending key may be used: it reached someone, or there is nobody to send it to.
+    func canActivate(members: [CallDevice: UInt64]) -> Bool {
+        guard let pending else { return false }
+        let present = Set(members.keys)
+        return !pending.served.isDisjoint(with: present) || present.isSubset(of: pending.served)
+    }
+
+    /// The pending key is in use now.
+    mutating func activated() {
+        pending = nil
+        neededSince = nil
+    }
+
+    /// No rotation is needed any more (the device came back with the same membership). The
+    /// pending key's slot stays used up.
+    mutating func dropped() {
+        pending = nil
+        neededSince = nil
+    }
+
+    /// The retry delay for key sends: the back-off of `CallKeyLogic.resendDelayMs`, at most
+    /// `retryMs` while a rotation is due.
+    func resendDelayMs(failures: Int) -> UInt64 {
+        let delay = CallKeyLogic.resendDelayMs(failures: failures)
+        return isNeeded ? min(delay, Self.retryMs) : delay
     }
 }

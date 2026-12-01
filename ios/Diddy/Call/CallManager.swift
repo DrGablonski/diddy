@@ -435,8 +435,16 @@ final class CallSession: NSObject, ObservableObject {
     private var keyResend: Task<Void, Never>?
     /// Devices a key did not reach, with the key and slot meant for them (CallKeyLogic.swift).
     private var keyResendQueue = KeyResendQueue()
-    /// A new key that has been sent and is used shortly (rolloutKey).
-    private var rollingKey: Data?
+    /// A key rotation that is due: its fixed new key, who has it, and the deadline after which
+    /// sending pauses (CallKeyLogic.swift, rolloutKey).
+    private var rotation = KeyRotation(currentIndex: 0)
+    /// Pauses sending when the rotation is not done in time (KeyRotation.pauseAfterMs).
+    private var rotationWatch: Task<Void, Never>?
+    /// Our active key slot holds a random key nobody has: nobody (the departed device included)
+    /// can decrypt what we send until the new key is in use.
+    @Published private(set) var sendingPaused = false
+    /// LiveKit's decryption state of the others' tracks (KeyDecryption).
+    private var keyDecryption = KeyDecryption()
     /// Looks again when a key has been missing long enough (MissingKeyWatch.pendingChecks).
     private var missingKeyChecks: [String: Task<Void, Never>] = [:]
     /// Set once teardown starts: late LiveKit callbacks must not touch the dying room or republish tracks.
@@ -743,6 +751,8 @@ final class CallSession: NSObject, ObservableObject {
         membershipRefresh?.cancel()
         membershipRecovery?.cancel()
         keyResend?.cancel()
+        rotationWatch?.cancel()
+        rotationWatch = nil
         for check in missingKeyChecks.values { check.cancel() }
         missingKeyChecks = [:]
         toDeviceHandle?.cancel()
@@ -1954,8 +1964,10 @@ final class CallSession: NSObject, ObservableObject {
             keyProvider.setKey(keyData: install.key, participantId: install.identity, index: install.index)
         }
         // Exactly the identities with a key of their current membership: an old key of a device
-        // that joined again must not hide that its new one is missing.
-        let from = receivedKeys.keysFrom
+        // that joined again must not hide that its new one is missing. LiveKit's decryption state
+        // corrects it both ways (KeyDecryption): a track it cannot decrypt means the key is missing.
+        keyDecryption.retain(remoteIdentities)
+        let from = keyDecryption.usable(keysFrom: receivedKeys.keysFrom)
         if from != keysFrom { keysFrom = from }
     }
 
@@ -1982,36 +1994,98 @@ final class CallSession: NSObject, ObservableObject {
     private func rolloutKey() async {
         let members = callDevices
         guard CallKeyLogic.needsNewKey(sharedWith: keySharedWith, members: members) else {
+            // The device came back with the same membership before a new key was in use: the
+            // current key is fine again, also in a slot a pause had blinded.
+            if rotation.isNeeded { endRotation(activated: false) }
             let waiting = CallKeyLogic.waitingForKey(sharedWith: keySharedWith, members: members)
             guard !waiting.isEmpty else { return }
             let sent = await sendKey(ownKey, index: ownKeyIndex, to: waiting)
             for device in sent.served { keySharedWith[device] = members[device] }
             return
         }
-        let key: Data
+        if rotation.needed(now: Self.nowMs) { watchRotation() }
+        let prepared: (pending: KeyRotation.Pending, replaced: Bool)
         do {
-            key = try Self.randomKey()
+            prepared = try rotation.prepare(members: members, senderFollowsKeyIndex: Self.senderFollowsKeyIndex,
+                                            newKey: Self.randomKey)
         } catch {
             lastError = error.friendlyMessage
             return
         }
-        let index = CallKeyLogic.nextKeyIndex(after: ownKeyIndex, senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
-        DiagLog.shared.write("call: a device left the call, new media key (index \(index)) for \(members.count) device(s)")
-        rollingKey = key
-        defer { if rollingKey == key { rollingKey = nil } }
-        let sent = await sendKey(key, index: index, to: Array(members.keys))
-        // Reached nobody: the old key stays and the next membership update tries again.
-        guard !closed, sent.failed.isEmpty || !sent.served.isEmpty else { return }
-        // Who it did not reach gets this key again soon (KeyResendQueue), not marked as served.
-        keySharedWith = members.filter { sent.served.contains($0.key) }
+        let pending = prepared.pending
+        let targets = rotation.unserved(members)
+        if prepared.replaced {
+            DiagLog.shared.write("call: a device that may hold the pending key left, new media key (index \(pending.index))")
+        } else if pending.sentTo.isEmpty {
+            DiagLog.shared.write("call: a device left the call, new media key (index \(pending.index)) for \(members.count) device(s)")
+        }
+        // The same bytes and slot on every retry (KeyRotation): only to who does not surely have it.
+        let sent = await sendKey(pending.key, index: pending.index, to: targets)
+        guard !closed, rotation.pending?.key == pending.key else { return }
+        rotation.sent(key: pending.key, tried: sent.served.union(sent.failed), served: sent.served, members: members)
+        // Reached nobody: the old key stays (paused after the deadline), the retry sends it again.
+        guard rotation.canActivate(members: members) else { return }
         let delay = CallKeyLogic.useDelayMs(senderFollowsKeyIndex: Self.senderFollowsKeyIndex)
         if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
-        guard !closed else { return }
-        ownKey = key
-        ownKeyIndex = index
-        keyProvider.setKey(keyData: key, participantId: localKeyIdentity, index: index)
+        guard !closed, let current = rotation.pending, current.key == pending.key else { return }
+        // Who it did not reach gets it again soon (KeyResendQueue), not marked as served.
+        keySharedWith = members.filter { current.served.contains($0.key) }
+        ownKey = current.key
+        ownKeyIndex = current.index
+        keyProvider.setKey(keyData: current.key, participantId: localKeyIdentity, index: current.index)
         // LiveKit 2.19: in per-participant mode setKey does not move the sender to the new slot.
-        if Self.senderFollowsKeyIndex { keyProvider.setCurrentKeyIndex(index) }
+        // Moving it also ends a pause (the blinded slot is left behind).
+        if Self.senderFollowsKeyIndex { keyProvider.setCurrentKeyIndex(current.index) }
+        endRotation(activated: true)
+    }
+
+    private static var nowMs: UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
+
+    /// The deadline of a rotation, apart from the Matrix send (which may hang): past it, sending
+    /// pauses until the new key is in use.
+    private func watchRotation() {
+        rotationWatch?.cancel()
+        rotationWatch = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: KeyRotation.pauseAfterMs * 1_000_000)
+            guard !Task.isCancelled, let self, !self.closed, self.rotation.shouldPause(now: Self.nowMs) else { return }
+            self.pauseSending()
+        }
+    }
+
+    /// Our active slot gets a random key nobody has, so nobody can decrypt what we send (the
+    /// departed device included). Microphone, camera and screen stay as they are.
+    private func pauseSending() {
+        guard !sendingPaused, !closed else { return }
+        let blind: Data
+        do {
+            blind = try Self.randomKey()
+        } catch {
+            // Without a random key the departed device keeps listening: end the call instead.
+            DiagLog.shared.write("call: could not pause sending: \(error.friendlyMessage)")
+            lastError = "Call ended because its encryption key could not be changed."
+            onDropped?()
+            return
+        }
+        keyProvider.setKey(keyData: blind, participantId: localKeyIdentity, index: ownKeyIndex)
+        sendingPaused = true
+        DiagLog.shared.write("call: new media key not in use after \(KeyRotation.pauseAfterMs / 1000) s, sending paused")
+        lastError = "Others cannot hear or see you until the call's new encryption key is delivered. Retrying…"
+        ensureKeyDistribution()
+    }
+
+    /// The rotation is over: its key is in use (`activated`), or it is no longer needed. A pause
+    /// ends; without a new key the real one goes back into its slot.
+    private func endRotation(activated: Bool) {
+        if activated { rotation.activated() } else { rotation.dropped() }
+        rotationWatch?.cancel()
+        rotationWatch = nil
+        guard sendingPaused else { return }
+        if !activated {
+            keyProvider.setKey(keyData: ownKey, participantId: localKeyIdentity, index: ownKeyIndex)
+        }
+        sendingPaused = false
+        DiagLog.shared.write(activated ? "call: new media key in use, sending resumed" : "call: the device came back, sending resumed")
+        lastError = nil
     }
 
     /// Our media key to `devices` (Element Call's `io.element.call.encryption_keys`). Returns who
@@ -2057,7 +2131,8 @@ final class CallSession: NSObject, ObservableObject {
     /// the next membership change.
     private func retryKeyDistribution() {
         keySendFailures += 1
-        let delay = CallKeyLogic.resendDelayMs(failures: keySendFailures)
+        // While a rotation is due, every 5 s at most (KeyRotation.retryMs).
+        let delay = rotation.resendDelayMs(failures: keySendFailures)
         DiagLog.shared.write("call: media key not sent (\(keySendFailures)x), retrying in \(delay / 1000) s")
         keyResend?.cancel()
         keyResend = Task { [weak self] in
@@ -2073,9 +2148,13 @@ final class CallSession: NSObject, ObservableObject {
     /// it, to devices still in the call (the normal distribution skips devices marked as served).
     private func resendFailedKeys() async {
         var keys = [ownKey]
-        if let rollingKey { keys.append(rollingKey) }
+        let pendingKey = rotation.pending?.key
+        if let pendingKey { keys.append(pendingKey) }
         for batch in keyResendQueue.take(members: Set(callDevices.keys), validKeys: keys) {
             guard !closed else { return }
+            // The pending rotation's key goes again with the rotation that follows (to everyone it
+            // did not surely reach, same bytes and slot): not twice in one round.
+            if batch.key == pendingKey { continue }
             let sent = await sendKey(batch.key, index: batch.index, to: batch.devices)
             if batch.key == ownKey {
                 for device in sent.served { keySharedWith[device] = callDevices[device] }
@@ -2099,7 +2178,10 @@ final class CallSession: NSObject, ObservableObject {
         else { return }
         // Element Call's mapping (CallKeyLogic.keyIdentities): the sender's membership decides the
         // LiveKit identity; a key without one yet waits for it.
-        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: member["id"] as? String, index: index, key: key)
+        // `sent_ts` places the key in its sender's membership (ReceivedKeyStore.isStale).
+        let sentTs = (content["sent_ts"] as? NSNumber).flatMap { $0.doubleValue.isFinite && $0.doubleValue > 0 ? UInt64($0.doubleValue) : nil }
+        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: member["id"] as? String, index: index, key: key,
+                         sentTs: sentTs)
         applyReceivedKeys()
         if !callDevices.keys.contains(CallDevice(userId: message.senderId, deviceId: device)) {
             scheduleMembershipCheck()
@@ -2333,6 +2415,27 @@ extension CallSession: LiveKit.RoomDelegate {
         Task { @MainActor in
             self.refreshMembers()
             if publication.source == .screenShareVideo { self.playForOthers(.screenShareStopped) }
+        }
+    }
+
+    /// LiveKit's word on whether it can decrypt someone's track (KeyDecryption).
+    nonisolated func room(_ room: LiveKit.Room, trackPublication: LiveKit.TrackPublication, didUpdateE2EEState state: LiveKit.E2EEState) {
+        let sid = trackPublication.sid
+        let decryption: KeyDecryption.State
+        switch state {
+        case .ok, .key_ratcheted: decryption = .decrypting
+        case .missing_key, .decryption_failed: decryption = .failing
+        default: decryption = .unknown
+        }
+        Task { @MainActor in
+            guard !self.closed else { return }
+            // The publication's participant is internal to LiveKit: found by the track's sid.
+            // Our own tracks are not looked at (remote participants only).
+            guard let identity = self.liveKitRoom.remoteParticipants.values
+                .first(where: { $0.trackPublications[sid] != nil })?.identity?.stringValue else { return }
+            self.keyDecryption.update(identity: identity, track: sid.stringValue, state: decryption)
+            self.applyReceivedKeys()
+            self.noteMissingKeys()
         }
     }
 
