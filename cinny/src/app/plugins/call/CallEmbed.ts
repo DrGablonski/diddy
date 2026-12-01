@@ -50,13 +50,13 @@ import {
   createJoinTimer,
   isLivekitTokenRequest,
   JoinTimer,
-  TO_DEVICE_RETRY_MS,
   watchLivekitSignal,
   watchMediaConnected,
 } from './joinTiming';
 import { createThemeSync, ThemeSync } from './callThemeSync';
 import { diag } from '../diagnostics';
 import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
+import { callKeySlot, createToDeviceRetry, ToDeviceRetry, ToDeviceRetryEntry } from './toDeviceRetry';
 
 /** How long a hung-up call page may take to send its leave event before it is removed. */
 const LEAVE_GRACE_MS = 5000;
@@ -111,6 +111,12 @@ export class CallEmbed {
 
   /** To-device messages (call keys) that came before the page may receive them (#161). */
   private readonly heldToDevice: ToDeviceBuffer<{ raw: IRoomEvent; encrypted: boolean }>;
+
+  /** To-device messages (call keys) the page did not acknowledge, handed over again (toDeviceRetry). */
+  private readonly toDeviceRetry: ToDeviceRetry<{ raw: IRoomEvent; encrypted: boolean }> =
+    createToDeviceRetry((m) => callKeySlot(m.raw));
+
+  private toDeviceRetryTimer?: number;
 
   static getIntent(dm: boolean, ongoing: boolean, video?: boolean): ElementCallIntent {
     if (dm && ongoing) {
@@ -257,8 +263,17 @@ export class CallEmbed {
     this.heldToDevice = createToDeviceBuffer((m) => call.canReceiveToDeviceEvent(m.raw.type));
     // Capabilities approved: hand over the call keys that arrived while the page was starting.
     this.disposables.push(
-      this.listenEvent('capabilitiesNotified', () => this.releaseHeldToDevice())
+      this.listenEvent('capabilitiesNotified', () => {
+        this.releaseHeldToDevice();
+        this.retryToDevice(true);
+      })
     );
+    // The page answers again: what it missed goes over now instead of after the delay.
+    this.disposables.push(this.listenEvent('ready', () => this.retryToDevice(true)));
+    this.disposables.push(() => {
+      window.clearTimeout(this.toDeviceRetryTimer);
+      this.toDeviceRetry.clear();
+    });
 
     const controlState = initialControlState ?? new CallControlState(true, false, true);
     this.control = new CallControl(controlState, call, iframe);
@@ -589,36 +604,75 @@ export class CallEmbed {
       diag(`call to-device ${ev.getType()} held until the call page may receive it`);
       return;
     }
+    await this.handToPage(this.toDeviceRetry.track({ raw, encrypted: ev.isEncrypted() }));
+  }
+
+  /**
+   * Hands a to-device message to the call page. Not acknowledged (the page is still starting, or
+   * busy), a call key may not have arrived: it waits in toDeviceRetry and goes over again later
+   * (2 s, growing up to 60 s, six tries) or as soon as the page signals ready. A key that did
+   * arrive is simply set again. A startup "Request timed out" was reproduced with a theme message
+   * sent before the page listened (see callThemeSync), independently of this.
+   */
+  private async handToPage(
+    entry: ToDeviceRetryEntry<{ raw: IRoomEvent; encrypted: boolean }>
+  ): Promise<void> {
+    if (this.disposed) return;
+    const { raw, encrypted } = entry.message;
     try {
-      await this.call?.feedToDevice(raw, ev.isEncrypted());
+      await this.call.feedToDevice(raw, encrypted);
+      this.toDeviceRetry.delivered(entry);
+      if (entry.attempts > 0) {
+        diag(`call to-device ${raw.type} arrived on try ${entry.attempts + 1}`);
+      }
     } catch (e) {
-      // The call page did not answer in time (it is still starting, or busy), so a call key may not
-      // have arrived. Say so in the log (unhandled before) and hand the message over once more; a
-      // key that did arrive is simply set again. A startup "Request timed out" was reproduced with a
-      // theme message sent before the page listened (see callThemeSync), independently of this.
-      diag(
-        `call to-device ${ev.getType()} not acknowledged by the call page (${String(e)}), retrying`
-      );
-      await new Promise((resolve) => {
-        window.setTimeout(resolve, TO_DEVICE_RETRY_MS);
-      });
       if (this.disposed) return;
-      try {
-        await this.call?.feedToDevice(raw, ev.isEncrypted());
-      } catch (retry) {
-        diag(`call to-device ${ev.getType()} retry failed: ${String(retry)}`);
+      if (this.toDeviceRetry.failed(entry, Date.now())) {
+        diag(
+          `call to-device ${raw.type} not acknowledged by the call page (${String(
+            e
+          )}), retrying (try ${entry.attempts + 1})`
+        );
+        this.scheduleToDeviceRetry();
+      } else {
+        diag(`call to-device ${raw.type} not acknowledged, given up (tried enough, or a newer key replaced it): ${String(e)}`);
       }
     }
+  }
+
+  private scheduleToDeviceRetry(): void {
+    window.clearTimeout(this.toDeviceRetryTimer);
+    this.toDeviceRetryTimer = undefined;
+    const next = this.toDeviceRetry.nextDueAt();
+    if (next === undefined || this.disposed) return;
+    this.toDeviceRetryTimer = window.setTimeout(
+      () => this.retryToDevice(false),
+      Math.max(0, next - Date.now())
+    );
+  }
+
+  /** Hands the waiting messages over again: the due ones, or all when the page is ready. */
+  private retryToDevice(all: boolean): void {
+    if (this.disposed) return;
+    const entries = all ? this.toDeviceRetry.takeAll() : this.toDeviceRetry.takeDue(Date.now());
+    this.scheduleToDeviceRetry();
+    if (entries.length === 0) return;
+    diag(`call to-device: handing ${entries.length} unacknowledged message(s) over again`);
+    // in order: an older key of a slot must not overtake a newer one
+    entries
+      .reduce(
+        (previous, entry) => previous.then(() => this.handToPage(entry)),
+        Promise.resolve()
+      )
+      .finally(() => this.scheduleToDeviceRetry());
   }
 
   private releaseHeldToDevice(): void {
     const held = this.heldToDevice.take();
     if (held.length === 0 || this.disposed) return;
     diag(`call to-device: handing ${held.length} held message(s) to the call page`);
-    held.forEach(({ raw, encrypted }) => {
-      this.call.feedToDevice(raw, encrypted).catch((e) => {
-        diag(`call to-device ${raw.type} (held) not acknowledged: ${String(e)}`);
-      });
+    held.forEach((message) => {
+      this.handToPage(this.toDeviceRetry.track(message));
     });
   }
 

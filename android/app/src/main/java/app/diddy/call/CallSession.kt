@@ -117,13 +117,17 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var closed = false
     private var leaving = false
     private var ownKey = ByteArray(0)
-    private val ownKeyIndex = 0
-    private var ownKeyGeneration = 0L
+    private var ownKeyIndex = 0
     private val keyMutex = Mutex()
-    private var authorized = emptySet<String>()
-    private var membershipIds = emptyMap<String, String>()
-    private val pendingKeys = mutableMapOf<String, Pair<CallLogic.ReceivedKey, Long>>()
-    private var distributed = emptySet<String>()
+    /** Authorized call memberships (legacy identity to `created_ts`), without this device. */
+    private var keyMembers = emptyMap<String, Long>()
+    /** Devices that have our current key, with the membership they had when it was sent. */
+    private var keySharedWith = emptyMap<String, Long>()
+    /** Every media key others sent us, set for each LiveKit identity it belongs to. */
+    private val receivedKeys = CallLogic.ReceivedKeyStore()
+    private var keysFrom = emptySet<String>()
+    private val missingKeys = CallLogic.MissingKeyWatch()
+    private val keyRecovery = CallLogic.KeyRecovery()
     private val disconnectedDevices = mutableSetOf<String>()
     private var keysJob: Job? = null
     var encryptionStatus by mutableStateOf("Checking encryption…")
@@ -152,6 +156,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private val ownUserId get() = account.userId
     private val ownDeviceId get() = account.deviceId
     private val ownIdentity get() = CallLogic.identity(ownUserId, ownDeviceId)
+    /** Our real LiveKit identity (the voice server issues it); keys are set for this one. */
+    private val localKeyIdentity get() = liveKitRoom.localParticipant.identity?.value ?: ownIdentity
     private val stateKey get() = CallLogic.stateKey(ownUserId, ownDeviceId)
 
     // MARK: Connect / disconnect
@@ -200,10 +206,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         state = "Connecting…"
         liveKitRoom.connect(sfu.first, sfu.second)
         ensureOpen()
-        if (encrypted) {
-            val identity = liveKitRoom.localParticipant.identity?.value ?: ownIdentity
-            keyProvider.install(identity, ownKeyIndex, ownKey)
-        }
+        if (encrypted) keyProvider.install(localKeyIdentity, ownKeyIndex, ownKey)
         applySpeaker()
         refreshMembers()
         ensureOpen()
@@ -622,76 +625,146 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     // MARK: Media keys
 
-    private suspend fun distributeKey(identities: Set<String>) {
-        if (!encrypted || ownKey.isEmpty() || identities.isEmpty()) return
+    /** Our key in slot `index` to the member devices (legacy identities); false when not sent. */
+    private suspend fun sendKey(key: ByteArray, index: Int, identities: Set<String>): Boolean {
+        if (!encrypted || key.isEmpty()) return false
         val recipients = CallLogic.recipients(identities.toList())
-        val content = CallLogic.keysContent(roomId, ownUserId, ownDeviceId, ownKey, ownKeyIndex, System.currentTimeMillis())
-        account.client.sendEncryptedToDeviceMessage(CallLogic.KEYS_EVENT_TYPE, recipients, Json.encode(content))
+        if (recipients.isEmpty()) return true
+        val content = CallLogic.keysContent(roomId, ownUserId, ownDeviceId, key, index, System.currentTimeMillis())
+        return try {
+            account.client.sendEncryptedToDeviceMessage(CallLogic.KEYS_EVENT_TYPE, recipients, Json.encode(content))
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e
+        } catch (e: Exception) {
+            DiagLog.write("call: media key not sent: ${e.friendlyMessage}")
+            false
+        }
     }
 
+    private val liveIdentities get() = liveKitRoom.remoteParticipants.values.mapNotNull { it.identity?.value }.toSet()
+
+    /**
+     * Element Call's key rollout (matrix-js-sdk RTCEncryptionManager, see CallLogic.keyPlan): reads
+     * the memberships, sets received keys, sends our key to devices that joined, or a new key to
+     * everyone when a device with our key left. Runs every 5 s, so a key that did not go out is
+     * tried again then.
+     */
     private suspend fun refreshKeys() = keyMutex.withLock {
         if (closed || !encrypted) return@withLock
         try {
             val events = account.clientRequestArray("/_matrix/client/v3/rooms/${MatrixAccount.pathComponent(roomId)}/state")
             if (closed) return@withLock
-            membershipIds = CallLogic.authorizedMemberships(events, System.currentTimeMillis()) - ownIdentity
-            val current = membershipIds.keys
-            val live = liveKitRoom.remoteParticipants.values.mapNotNull { it.identity?.value }.toSet() - disconnectedDevices
-            val plan = CallLogic.keyPlan(authorized, distributed, current, live)
-            val recipients = plan.recipients
-            // A device that left Matrix OR the media server must lose access to future frames.
-            authorized = current
+            val members = CallLogic.authorizedMemberships(events, System.currentTimeMillis()).toMutableMap()
+            // Members of the newer kind (hashed LiveKit identity) are known from their key only.
+            for (device in receivedKeys.hashedDevices(liveIdentities)) members.putIfAbsent(device, 0L)
+            members.remove(ownIdentity)
+            keyMembers = members
+            applyReceivedKeys()
+            val plan = CallLogic.keyPlan(keySharedWith, members, disconnectedDevices)
             if (plan.rotate) {
-                try { rotateOwnKey() } catch (e: Exception) { onDropped?.invoke(); throw e }
-                distributed = emptySet()
+                rolloutNewKey(plan.recipients.associateWith { members.getValue(it) })
+            } else if (plan.recipients.isNotEmpty()) {
+                if (sendKey(ownKey, ownKeyIndex, plan.recipients)) keySharedWith = keySharedWith + plan.recipients.associateWith { members.getValue(it) }
+                else lastError = "Could not share the call encryption key. Retrying…"
             }
-            val sendingGeneration = ownKeyGeneration
-            distributeKey(recipients - distributed)
-            if (closed || ownKeyGeneration != sendingGeneration) return@withLock
-            distributed = recipients
-            applyPendingKeys()
             encryptionStatus = "End-to-end encrypted"
+            noteMissingKeys()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (_: Exception) {
-            authorized = emptySet()
-            membershipIds = emptyMap()
+            // Unknown is not "everyone left": keep what we know, try again in 5 s.
+            applyReceivedKeys()
             encryptionStatus = "End-to-end encrypted · member/key check failed"
             lastError = "Could not verify call members or share encryption keys. Retrying…"
         }
     }
 
-    private fun rotateOwnKey() {
+    /**
+     * A new key for `recipients`, like Element Call: next slot, sent first, used 1 s later, so the
+     * others have it before the first frame. The old key keeps encrypting meanwhile (the device that
+     * left can still decrypt for that long, as with Element Call). Without a way to move LiveKit's
+     * senders to another slot (SenderKeyIndex) the new key replaces the current slot right after
+     * it was sent.
+     */
+    private suspend fun rolloutNewKey(recipients: Map<String, Long>) {
+        val canSwitch = SenderKeyIndex.supported()
+        val index = CallLogic.nextKeyIndex(ownKeyIndex, canSwitch)
+        val key = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val identity = localKeyIdentity
+        if (canSwitch) keyProvider.install(identity, index, key, current = false)
+        DiagLog.write("call: new media key (index $index) for ${recipients.size} device(s)")
+        if (!sendKey(key, index, recipients.keys)) {
+            // The old key stays; the next round (5 s) tries again.
+            lastError = "Could not share the new call encryption key. Retrying…"
+            return
+        }
+        keySharedWith = recipients
+        if (canSwitch) delay(CallLogic.USE_KEY_DELAY_MS)
+        if (closed) return
+        try {
+            if (canSwitch) {
+                keyProvider.use(identity, index)
+                if (!SenderKeyIndex.apply(liveKitRoom, identity, index)) {
+                    delay(200)
+                    check(SenderKeyIndex.apply(liveKitRoom, identity, index)) { "Could not switch to the new call encryption key." }
+                }
+            } else {
+                keyProvider.install(identity, index, key)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e
+        } catch (e: Exception) {
+            lastError = "Call ended because its encryption key could not be changed."
+            onDropped?.invoke()
+            return
+        }
         ownKey.fill(0)
-        ownKey = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        ownKeyGeneration++
-        // Keep the sender's existing cryptor and slot. LiveKit 2.30 has no public setter for an
-        // active sender's index; removing/recreating it briefly detaches frame encryption.
-        // Replacing this slot's random key keeps every frame encrypted throughout the switch.
-        keyProvider.install(ownIdentity, ownKeyIndex, ownKey)
+        ownKey = key
+        ownKeyIndex = index
     }
 
-    private suspend fun receiveKeys(message: ToDeviceMessage) {
+    private fun receiveKeys(message: ToDeviceMessage) {
         if (closed || message.eventType != CallLogic.KEYS_EVENT_TYPE) return
         val received = CallLogic.parseKeys(message.content, message.senderId, roomId) ?: return
         val encryption = message.encryptionInfo ?: return
-        val device = CallLogic.split(received.participantId)?.second ?: return
-        if (encryption.senderId != message.senderId || encryption.senderDeviceId != device) return
-        if (pendingKeys.size >= 64) pendingKeys.remove(pendingKeys.keys.first())
-        pendingKeys[received.participantId] = received to System.currentTimeMillis()
-        refreshKeys()
+        if (encryption.senderId != message.senderId || encryption.senderDeviceId != received.deviceId) return
+        receivedKeys.add(received)
+        applyReceivedKeys()
+        // Not placed yet (membership not read): read the memberships now instead of in 5 s.
+        if (received.participantId !in keyMembers) scope.launch { refreshKeys() }
     }
 
-    private fun applyPendingKeys() {
+    /** Sets every received key for the identities it belongs to now (CallLogic.keyIdentities). */
+    private fun applyReceivedKeys() {
+        for (install in receivedKeys.installs(keyMembers.keys, liveIdentities)) {
+            runCatching { keyProvider.install(install.identity, install.index, install.key) }
+                .onFailure { DiagLog.write("call: media key of ${install.identity} not set: ${it.message}") }
+        }
+        keysFrom = receivedKeys.keysFrom
+    }
+
+    /**
+     * Keys that do not arrive (CallLogic.MissingKeyWatch): logged, our key goes to that device once
+     * more, and a fresh membership asks everyone for theirs again (CallLogic.KeyRecovery, bounded).
+     */
+    private suspend fun noteMissingKeys() {
+        if (!connected || closed) return
         val now = System.currentTimeMillis()
-        val iterator = pendingKeys.iterator()
-        while (iterator.hasNext()) {
-            val (_, value) = iterator.next()
-            val (key, arrived) = value
-            if (now - arrived > 30_000) { iterator.remove(); continue }
-            val memberId = membershipIds[key.participantId] ?: continue
-            if (key.memberId != null && key.memberId != memberId && key.memberId != key.participantId) { iterator.remove(); continue }
-            keyProvider.install(key.participantId, key.index, key.key)
-            iterator.remove()
+        val seen = missingKeys.update(liveIdentities, keysFrom, now)
+        for (identity in seen.missing) DiagLog.write("call: no media key from $identity after ${missingKeys.delayMs / 1000} s; keys from: ${keysFrom.sorted().joinToString()}")
+        for (identity in seen.arrived) DiagLog.write("call: media key from $identity arrived late")
+        val again = CallLogic.devicesFor(seen.missing, keyMembers.keys)
+        if (again.isNotEmpty()) sendKey(ownKey, ownKeyIndex, again)
+        if (!keyRecovery.shouldAnnounce(seen.waiting.size, now)) return
+        DiagLog.write("call: asking for media keys again (fresh membership ${keyRecovery.announces}/${keyRecovery.maxAnnounces}), missing: ${seen.waiting.joinToString()}")
+        // Without created_ts the membership counts from now: Element Call and Diddy treat it as a
+        // rejoin and send us their key.
+        val previous = membershipCreatedTs
+        membershipCreatedTs = null
+        try {
+            sendMembership()
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e
+        } catch (e: Exception) {
+            if (membershipCreatedTs == null) membershipCreatedTs = previous
+            DiagLog.write("call: fresh membership failed: ${e.friendlyMessage}")
         }
     }
 
@@ -708,16 +781,10 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             }
             is RoomEvent.ParticipantDisconnected -> {
                 if (encrypted && connected) {
+                    // The departed device knows our key: the next round sends a new one to everyone
+                    // else and switches to it 1 s later (CallLogic.keyPlan, rolloutNewKey).
                     event.participant.identity?.value?.let { disconnectedDevices.add(it) }
-                    try {
-                        // Switch before any network wait: the departed device knows the old key.
-                        rotateOwnKey()
-                        distributed = emptySet()
-                        scope.launch { refreshKeys() }
-                    } catch (_: Exception) {
-                        lastError = "Call ended because its encryption key could not be changed."
-                        onDropped?.invoke()
-                    }
+                    scope.launch { refreshKeys() }
                 }
                 if (connected && !deafened && !leaving) Sounds.play(Sound.USER_LEFT)
             }
