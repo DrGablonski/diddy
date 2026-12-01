@@ -205,6 +205,14 @@ struct ScreenCapturePaths {
         running[path, default: 0] += 1
     }
 
+    /// What a queued Start or Stop of the in-app share does when its turn comes: true starts,
+    /// false stops, nil does nothing (a second Start finds the share running or reserved, a Stop
+    /// finds it stopped). With the start counted before its first await, the same share is never
+    /// counted twice (Q4).
+    static func inAppSwitch(wantOn: Bool, sharingNow: Bool) -> Bool? {
+        wantOn == sharingNow ? nil : wantOn
+    }
+
     /// One start of `path` has ended for sure.
     mutating func ended(_ path: Path) {
         guard let count = running[path] else { return }

@@ -365,6 +365,8 @@ final class CallSession: NSObject, ObservableObject {
     private var capturePaths = ScreenCapturePaths() {
         didSet { updateScreenShield() }
     }
+    /// Starts and stops of the in-app share, one at a time (Q4).
+    private let screenSwitches = SerialTaskQueue()
     /// The broadcast sheet is open and Diddy waits for "Diddy" to be picked there.
     @Published private(set) var awaitingBroadcast = false
 
@@ -1103,22 +1105,37 @@ final class CallSession: NSObject, ObservableObject {
     /// iOS 27 SDK use ScreenCaptureKit here (system picker, other apps too).
     func toggleScreenShare() async {
         guard !closed else { return }
-        if !screenSharing, mediaHeldForComputer() { return }
+        // What the tap means, read before anything is awaited: Start while nothing is shared.
+        let wantOn = !screenSharing
+        if wantOn, mediaHeldForComputer() { return }
+        // One start or stop at a time (Q4): a second Start while the first still closes a waiting
+        // broadcast sheet finds the share started (or starting) and does nothing.
+        await screenSwitches.run { [self] in await self.switchInAppShare(wantOn) }
+    }
+
+    private func switchInAppShare(_ wantOn: Bool) async {
+        guard !closed else { return }
         // The whole screen goes through the extension: its own stop (endBroadcast).
         if broadcastPublication != nil || capturePaths.isRunning(.broadcast) {
-            if screenSharing { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
+            if !wantOn { await endBroadcast(announce: true) } else { lastError = "The whole screen is being shared already." }
             return
         }
-        let enable = !liveKitRoom.localParticipant.isScreenShareEnabled() && !capturePaths.isRunning(.inApp)
-        // One capture path at a time (R3): a broadcast sheet that still waits is closed first, so
-        // the extension cannot add a second share from Control Center.
-        if enable, broadcastReceiver != nil { await endBroadcast(announce: false) }
-        guard !closed, !enable || capturePaths.mayStart(.inApp) else { return }
+        let sharingNow = liveKitRoom.localParticipant.isScreenShareEnabled() || capturePaths.isRunning(.inApp)
+        guard let enable = ScreenCapturePaths.inAppSwitch(wantOn: wantOn, sharingNow: sharingNow) else { return }
         // LiveKit starts the capture inside setScreenShare, before the publish returns: secrets are
-        // hidden first, and stay hidden until the share stopped for sure or did not start.
+        // hidden first, and stay hidden until the share stopped for sure or did not start. The start
+        // is counted before the first await (Q4), so the extension cannot publish meanwhile either.
         if enable {
+            guard capturePaths.mayStart(.inApp) else { return }
             screenShareStarting = true
             capturePaths.began(.inApp)
+            // One capture path at a time (R3): a broadcast sheet that still waits is closed first.
+            if broadcastReceiver != nil { await endBroadcast(announce: false) }
+            guard !closed else {
+                capturePaths.ended(.inApp)
+                screenShareStarting = false
+                return
+            }
         } else {
             screenShareStopping = true
         }
