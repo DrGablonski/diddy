@@ -72,6 +72,9 @@ class Loop:
         self._error: Optional[Coro] = None
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
+        # restart(): the old run that must end (after_loop included) before the new one begins
+        self._draining: Optional[asyncio.Task] = None
+        self._waiting_old = False
         self._owner: Any = None
         self._cache: dict[int, "Loop"] = {}
         self._set_interval(seconds, minutes, hours, time)
@@ -117,6 +120,7 @@ class Loop:
                 fn = getattr(self, hook)
                 setattr(bound, hook, types.MethodType(fn, obj) if fn else None)
             bound._task, bound._stopping, bound.current_loop = None, False, 0
+            bound._draining, bound._waiting_old = None, False
             bound._owner = obj
             cache[id(self)] = bound
         return cache[id(self)]
@@ -136,6 +140,8 @@ class Loop:
             raise RuntimeError("start a loop while the bot runs (@bot.loop, on_start or cog_load)") \
                 from None
         self._stopping = False
+        self._waiting_old = False
+        self._draining = None
         self.current_loop = 0
         self._task = asyncio.ensure_future(self._run(args or self.start_args, kwargs))
         return self._task
@@ -143,7 +149,8 @@ class Loop:
     def stop(self) -> None:
         """Let the current run finish, then end."""
         self._stopping = True
-        if self._task and self._sleeping:
+        # a restart still waiting for the old run has nothing running yet: drop it
+        if self._task and (self._sleeping or self._waiting_old):
             self._task.cancel()
 
     def cancel(self) -> None:
@@ -152,9 +159,26 @@ class Loop:
             self._task.cancel()
 
     def restart(self, *args: Any, **kwargs: Any) -> asyncio.Task:
-        self.cancel()
+        """Cancel the running loop and start it again. The new run begins only after the old one
+        has ended, ``after_loop`` included, so a hook that closes a shared resource never hits the
+        new run."""
+        if self._waiting_old and self._draining is not None:
+            # an earlier restart is still waiting: replace only its pending start
+            old = self._draining
+            if self._task:
+                self._task.cancel()
+        else:
+            old = self._task
+            if old is not None and not old.done():
+                self._stopping = True  # ends the old run even if its body swallows the cancel
+                old.cancel()
         self._task = None
-        return self.start(*args, **kwargs)
+        if old is None or old.done():
+            return self.start(*args, **kwargs)
+        self._draining = old
+        self._waiting_old = True
+        self._task = asyncio.ensure_future(self._run_after(old, args or self.start_args, kwargs))
+        return self._task
 
     @property
     def next_iteration(self) -> Optional[datetime.datetime]:
@@ -174,6 +198,19 @@ class Loop:
             await asyncio.sleep(delay)
         finally:
             self._sleeping = False
+
+    async def _run_after(self, old: asyncio.Task, args: tuple, kwargs: dict) -> None:
+        try:
+            # asyncio.wait neither raises the old run's outcome nor cancels it with us
+            await asyncio.wait({old})
+        finally:
+            # a later restart() may already have replaced this pending start
+            if asyncio.current_task() is self._task:
+                self._waiting_old = False
+                self._draining = None
+        self._stopping = False
+        self.current_loop = 0
+        await self._run(args, kwargs)
 
     async def _run(self, args: tuple, kwargs: dict) -> None:
         try:

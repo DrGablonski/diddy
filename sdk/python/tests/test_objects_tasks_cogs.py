@@ -394,3 +394,48 @@ async def test_start_without_login_after_earlier_login():
     bot.stop()
     await asyncio.wait_for(runner, 5)
     assert calls == ["login"]
+
+
+async def test_restart_starts_the_new_run_after_the_old_after_loop():
+    events = []
+
+    @tasks.loop(seconds=0.01)
+    async def job():
+        events.append("run")
+
+    @job.before_loop
+    async def opened():
+        events.append("open")
+
+    @job.after_loop
+    async def closed():
+        events.append("closing")
+        await asyncio.sleep(0.05)               # e.g. closing a shared HTTP session
+        events.append("closed")
+
+    job.start()
+    await asyncio.sleep(0.03)
+    events.clear()
+    second = job.restart()
+    assert job.is_running() and job.start() is second
+    await asyncio.sleep(0.12)
+    # the old run finished its after_loop completely before the new run opened
+    assert events[:3] == ["closing", "closed", "open"], events
+    assert "run" in events[3:]
+
+    # restarting twice while the old run still closes starts exactly one new run
+    events.clear()
+    job.restart()
+    third = job.restart()
+    await asyncio.sleep(0.12)
+    assert events[:3] == ["closing", "closed", "open"], events
+    assert events.count("open") == 1 and job._task is third
+
+    # stop() while a restart waits for the old run: nothing new starts
+    events.clear()
+    job.restart()
+    job.stop()
+    await asyncio.sleep(0.12)
+    assert events == ["closing", "closed"], events
+    assert not job.is_running()
+    job.cancel()

@@ -18,6 +18,7 @@ function setup({
   prefs = { input: '', inputLabel: '' },
 } = {}) {
   const sockets = [];
+  const logs = [];
   class FakeTrack extends EventTarget {
     constructor() {
       super();
@@ -94,7 +95,7 @@ function setup({
       Error,
       Math,
       require: (id) => {
-        if (id === '../diagnostics') return { diag() {} };
+        if (id === '../diagnostics') return { diag: (m) => logs.push(m) };
         if (id === './sharedAudio') return { getSharedAudioContext: () => ctx };
         if (id === './audioDevices') return { getAudioPrefs: () => prefs };
         throw new Error(id);
@@ -102,7 +103,7 @@ function setup({
     },
     { filename }
   );
-  return { mod, sockets, track, node };
+  return { mod, sockets, track, node, logs };
 }
 
 test('the native microphone asks the bridge for the chosen device at the context rate', async () => {
@@ -143,6 +144,27 @@ test('when the app side ends, the track reports ended', async () => {
   s.sockets[0].onclose();
   assert.equal(ended, 1);
   assert.equal(s.sockets[0].closed, 1);
+});
+
+test('an unplugged device ends the track with the reason from the app side', async () => {
+  const s = setup();
+  const track = await s.mod.openNativeMic({});
+  let ended = 0;
+  track.addEventListener('ended', () => {
+    ended += 1;
+  });
+  const pcm = new ArrayBuffer(8);
+  s.sockets[0].onmessage({ data: pcm });
+  assert.equal(s.node.port.posted.length, 1);
+  s.sockets[0].onmessage({ data: JSON.stringify({ type: 'error', message: 'microphone disconnected' }) });
+  s.sockets[0].onmessage({ data: 'not json' });
+  // text frames never reach the audio worklet
+  assert.equal(s.node.port.posted.length, 1);
+  assert.equal(ended, 0);
+  s.sockets[0].onclose();
+  assert.equal(ended, 1);
+  assert.equal(s.track.stopped, 1);
+  assert.ok(s.logs.includes('native microphone ended: microphone disconnected'), s.logs.join('\n'));
 });
 
 test('errors from the bridge reject so callers can fall back to WebKit', async () => {
