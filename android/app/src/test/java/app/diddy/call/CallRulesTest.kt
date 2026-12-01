@@ -109,10 +109,34 @@ class CallRulesTest {
     }
 
     @Test fun companionOffersExpire() {
-        val received = 1_000_000L
-        assertTrue(CompanionProtocol.offerFresh(received, received))
-        assertTrue(CompanionProtocol.offerFresh(received, received + CompanionProtocol.OFFER_MAX_AGE_MS - 1))
-        assertFalse(CompanionProtocol.offerFresh(received, received + CompanionProtocol.OFFER_MAX_AGE_MS))
-        assertFalse(CompanionProtocol.offerFresh(received, received - 1))
+        val max = CompanionProtocol.OFFER_MAX_AGE_MS
+        val slack = CompanionProtocol.CLOCK_SLACK_MS
+        val received = 1_000_000_000L
+        fun request(sentAt: Long?) = CompanionProtocol.Request("r", "!a:x", "", "DESK", CompanionProtocol.Media(true, false, false), sentAt)
+        // Without sent_at (older computers): the arrival counts, as before.
+        val old = request(null)
+        assertFalse(CompanionProtocol.requestExpired(old, received, received + max - 1))
+        assertTrue(CompanionProtocol.requestExpired(old, received, received + max))
+        assertEquals(max, CompanionProtocol.msLeft(old, received, received))
+        assertEquals(0L, CompanionProtocol.msLeft(old, received, received + max))
+        // Sent long ago, delivered just now on a late sync: dropped on arrival.
+        assertTrue(CompanionProtocol.requestExpired(request(received - max - slack), received, received))
+        assertFalse(CompanionProtocol.requestExpired(request(received - max - slack + 1), received, received))
+        // Sent a minute ago: only the rest of the wait (plus the clock slack) is left.
+        assertEquals(max + slack - 60_000, CompanionProtocol.msLeft(request(received - 60_000), received, received))
+        // A slightly early clock on the computer is fine; arrival still caps the time left.
+        assertEquals(max, CompanionProtocol.msLeft(request(received + slack), received, received))
+        // Far in the future: a wrong clock, ignored; the arrival counts.
+        val future = request(received + slack + 1)
+        assertFalse(CompanionProtocol.requestExpired(future, received, received + max - 1))
+        assertEquals(max, CompanionProtocol.msLeft(future, received, received))
+    }
+
+    @Test fun companionRequestsCarrySentAt() {
+        fun parse(extra: String) = CompanionProtocol.parseRequest("""{"v":1,"request_id":"r1","room_id":"!a:x","device_id":"DESK","camera":true$extra}""")!!
+        assertEquals(1_700_000_000_123L, parse(""","sent_at":1700000000123""").sentAt)
+        assertNull(parse("").sentAt)
+        assertNull(parse(""","sent_at":"soon"""").sentAt)
+        assertNull(parse(""","sent_at":-5""").sentAt)
     }
 }

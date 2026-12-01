@@ -27,17 +27,36 @@ object CompanionProtocol {
     /** LiveKit attribute of the phone's participant: the device it works for. */
     const val ATTRIBUTE = "diddy.companion_of"
     const val HEARTBEAT_SECONDS = 20
-    /** The computer waits this long for an answer (desktop companion.ts ANSWER_TIMEOUT_MS). */
+    /** The computer waits this long for an answer (companionProtocol.ts COMPANION_ANSWER_MS). */
     const val OFFER_MAX_AGE_MS = 2 * 60 * 1000L
+    /** Clocks of two devices differ a little; `sent_at` is trusted only within this. */
+    const val CLOCK_SLACK_MS = 30_000L
 
     /**
-     * Whether an offer may still be shown or accepted. The request carries no time, so its arrival
-     * counts; a clock that jumped back (arrival in the future) counts as expired too.
+     * The request is too old to answer (ios CompanionProtocol.requestExpired): on this phone longer
+     * than the computer waits, or, when the computer said when it sent it, sent longer ago than that
+     * (delivered on a late sync). A `sent_at` far in the future comes from a wrong clock and is
+     * ignored; requests without one (older computers) count from their arrival only.
      */
-    fun offerFresh(receivedAt: Long, now: Long) = now >= receivedAt && now - receivedAt < OFFER_MAX_AGE_MS
+    fun requestExpired(request: Request, receivedAt: Long, now: Long): Boolean {
+        if (now - receivedAt >= OFFER_MAX_AGE_MS) return true
+        val sentAt = request.sentAt ?: return false
+        if (sentAt - now > CLOCK_SLACK_MS) return false
+        return now - sentAt >= OFFER_MAX_AGE_MS + CLOCK_SLACK_MS
+    }
+
+    /** Milliseconds until the request expires (0 when it has), to close the offer on the phone then. */
+    fun msLeft(request: Request, receivedAt: Long, now: Long): Long {
+        if (requestExpired(request, receivedAt, now)) return 0
+        var left = OFFER_MAX_AGE_MS - (now - receivedAt)
+        val sentAt = request.sentAt
+        if (sentAt != null && sentAt - now <= CLOCK_SLACK_MS) left = minOf(left, OFFER_MAX_AGE_MS + CLOCK_SLACK_MS - (now - sentAt))
+        return maxOf(0L, left)
+    }
 
     data class Media(val camera: Boolean, val microphone: Boolean, val screen: Boolean)
-    data class Request(val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media)
+    /** [sentAt]: when the computer sent it (`sent_at`, ms since 1970); older computers do not say. */
+    data class Request(val id: String, val roomId: String, val roomName: String, val deviceId: String, val media: Media, val sentAt: Long? = null)
     data class Control(val requestId: String, val microphone: Boolean?, val camera: Boolean?, val end: Boolean)
 
     private fun text(value: Any?, max: Int): String? = (value as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= max }
@@ -52,7 +71,8 @@ object CompanionProtocol {
         val deviceId = text(c["device_id"], 255) ?: return null
         val media = Media(c["camera"] as? Boolean ?: false, c["microphone"] as? Boolean ?: false, c["screen"] as? Boolean ?: false)
         if (!media.camera && !media.microphone && !media.screen) return null
-        return Request(id, roomId, text(c["room_name"], 200) ?: "", deviceId, media)
+        val sentAt = (c["sent_at"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0 }?.toLong()
+        return Request(id, roomId, text(c["room_name"], 200) ?: "", deviceId, media, sentAt)
     }
 
     fun parseControl(json: String): Control? {
@@ -84,7 +104,8 @@ data class CompanionRole(val requestId: String, val deviceId: String, val media:
 object CompanionService {
     data class Pending(val accountId: String, val request: CompanionProtocol.Request, val receivedAt: Long = System.currentTimeMillis()) {
         /** The computer stops waiting after a while; an old request is not offered anymore. */
-        val fresh: Boolean get() = CompanionProtocol.offerFresh(receivedAt, System.currentTimeMillis())
+        val fresh: Boolean get() = !CompanionProtocol.requestExpired(request, receivedAt, System.currentTimeMillis())
+        val msLeft: Long get() = CompanionProtocol.msLeft(request, receivedAt, System.currentTimeMillis())
     }
 
     var pending by mutableStateOf<Pending?>(null)
@@ -115,9 +136,15 @@ object CompanionService {
                     DiagLog.write("companion: ignored a request (not from an own device, or not encrypted)")
                     return
                 }
+                val offer = Pending(account.id, request)
+                if (!offer.fresh) {
+                    // Delivered after the computer stopped waiting (e.g. on a late sync).
+                    DiagLog.write("companion: ignored an expired request")
+                    return
+                }
                 DiagLog.write("companion: request from another own device")
-                pending = Pending(account.id, request)
-                Notifications.announceCompanion(account, request.roomId, request.roomName)
+                pending = offer
+                Notifications.announceCompanion(account, request.roomId, request.roomName, offer.msLeft)
             }
             CompanionProtocol.CONTROL_TYPE -> {
                 if (message.senderId != account.userId || message.encryptionInfo == null) return

@@ -223,7 +223,7 @@ fun CompanionOfferDialog() {
     val pending = app.diddy.call.CompanionService.pending ?: return
     LaunchedEffect(pending) {
         // Gone by itself when the computer has stopped waiting.
-        kotlinx.coroutines.delay(maxOf(0L, app.diddy.call.CompanionProtocol.OFFER_MAX_AGE_MS - (System.currentTimeMillis() - pending.receivedAt)))
+        kotlinx.coroutines.delay(pending.msLeft)
         if (app.diddy.call.CompanionService.pending == pending) app.diddy.call.CompanionService.pending = null
     }
     val media = pending.request.media
