@@ -449,6 +449,9 @@ const commands = {
   soundboard_hotkeys_bind: ({ hotkeys }, sender) => soundboardHotkeys.bind(hotkeys, soundboardHotkeys.ownerFor(sender)),
   soundboard_hotkeys_wait: (args, sender) =>
     soundboardHotkeys.wait({ after: Number(args?.after) || 0, timeoutMs: args?.timeoutMs }, soundboardHotkeys.ownerFor(sender)),
+  // Typing guard of the macOS shell (R6). globalShortcut takes the key from every window here, so a
+  // text field never types it: nothing to decide (see lib/soundboardHotkeys.cjs).
+  soundboard_hotkeys_editing: () => null,
   // Other hotkeys of the page by slot (push-to-talk): bind system-wide (null: unbind), then wait for the key.
   // `key` (the key code) is for the macOS shell, which reads the key itself; here the bound slot answers.
   hotkey_bind: ({ slot, hotkey }) => hotkeySlots.bind(slot, sanitizeHotkey(hotkey)),

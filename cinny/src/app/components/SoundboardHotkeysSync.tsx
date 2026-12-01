@@ -17,6 +17,8 @@ import {
   clashesWithAgentHotkey,
   nativeHandledClips,
   parseHotkeyString,
+  playableNativePresses,
+  typingFlags,
 } from '../plugins/call/soundboardHotkeys';
 import { callEmbedAtom } from '../state/callEmbed';
 import { canInvoke, invoke } from '../plugins/tauri';
@@ -25,6 +27,13 @@ import { isMacOS } from '../utils/user-agent';
 import { getAgentVoicePrefs, useAgentVoicePrefs } from '../state/agentVoice';
 
 type Props = { joined: boolean };
+
+/** A text field of this window has the focus (the chat editor, a search field ...). */
+const editingInDocument = (doc: Document): boolean => {
+  if (!doc.hasFocus()) return false;
+  const el = doc.activeElement as HTMLElement | null;
+  return isEditableTarget(el) || !!el?.closest?.('[contenteditable="true"]');
+};
 
 export function SoundboardHotkeysSync({ joined }: Props) {
   const callEmbed = useAtomValue(callEmbedAtom);
@@ -87,6 +96,39 @@ export function SoundboardHotkeysSync({ joined }: Props) {
     return () => targets.forEach((w) => w.removeEventListener('keydown', onKeyDown, true));
   }, [active, hotkeys]);
 
+  // --- typing guard for the macOS shell (R6) ------------------------------------------------
+  // The macOS shell reads the key state without taking the key, so a text field would type
+  // Option + 1 ("¡") while the shell plays the clip. Every window tells the shell whether one of
+  // its text fields has the focus, also outside a call (another window may own the key).
+  useEffect(() => {
+    if (!isMacOS() || !canInvoke()) return undefined;
+    let reported: boolean | undefined;
+    let timer: number | undefined;
+    const report = () => {
+      window.clearTimeout(timer);
+      // focusout comes before the next element has the focus: look once it moved
+      timer = window.setTimeout(() => {
+        const editing = editingInDocument(document);
+        if (editing === reported) return;
+        reported = editing;
+        invoke('soundboard_hotkeys_editing', { editing }).catch(() => undefined);
+      }, 0);
+    };
+    document.addEventListener('focusin', report, true);
+    document.addEventListener('focusout', report, true);
+    window.addEventListener('focus', report);
+    window.addEventListener('blur', report);
+    report();
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('focusin', report, true);
+      document.removeEventListener('focusout', report, true);
+      window.removeEventListener('focus', report);
+      window.removeEventListener('blur', report);
+      if (reported) invoke('soundboard_hotkeys_editing', { editing: false }).catch(() => undefined);
+    };
+  }, []);
+
   // --- system-wide, desktop shell ----------------------------------------------------------
   useEffect(() => {
     if (!active || !hotkeysGlobal || !canInvoke()) return undefined;
@@ -97,10 +139,14 @@ export function SoundboardHotkeysSync({ joined }: Props) {
     );
     if (bindings.length === 0) return undefined;
     let stopped = false;
+    const typing = typingFlags(bindings, isMacOS());
     const run = async () => {
       try {
         const info = parseBindInfo(
-          await invoke('soundboard_hotkeys_bind', { hotkeys: bindings.map((b) => b.hotkey) })
+          await invoke('soundboard_hotkeys_bind', {
+            hotkeys: bindings.map((b) => b.hotkey),
+            typing,
+          })
         );
         if (!info || stopped) return;
         diag(`soundboard: global shortcuts via ${info.path}${info.reason ? ` (${info.reason})` : ''}`);
@@ -113,7 +159,8 @@ export function SoundboardHotkeysSync({ joined }: Props) {
           );
           if (!answer || answer.generation !== info.generation || stopped) return;
           if (!soundboard.isRecordingHotkey() && acceptNativePress(info)) {
-            answer.presses.forEach((index) => {
+            const editingHere = editingInDocument(document);
+            playableNativePresses(answer.presses, typing, editingHere).forEach((index) => {
               const binding = bindings[index];
               if (binding && soundboard.hasClip(binding.id)) {
                 soundboard.toggle(binding.id).catch(() => undefined);
