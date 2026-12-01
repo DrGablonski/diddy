@@ -398,5 +398,34 @@ do {
     check(empty.canActivate(members: [:]), "nobody left to send to: used at once")
 }
 
+// MARK: Numbers from received JSON (Q1)
+
+do {
+    // a finite, positive sent_ts beyond UInt64 crashed the app (UInt64(Double) traps)
+    func message(_ extra: String, index: String = "0") -> K.KeyMessage? {
+        K.parseKeyMessage(#"{"room_id":"!r:hs","keys":{"index":"# + index + #","key":"AQID"},"member":{"claimed_device_id":"D","id":"m"}"# + extra + "}",
+                          roomId: "!r:hs")
+    }
+    check(message(#","sent_ts":1e30"#)?.sentTs == nil && message(#","sent_ts":1e30"#) != nil, "sent_ts beyond UInt64: dropped, the key stays")
+    check(message(#","sent_ts":1.8446744073709552e19"#)?.sentTs == nil, "sent_ts at 2^64: dropped")
+    check(message(#","sent_ts":-5"#)?.sentTs == nil && message(#","sent_ts":0"#)?.sentTs == nil, "negative or zero: dropped")
+    check(message(#","sent_ts":1700000000000.5"#)?.sentTs == nil, "fractional: dropped")
+    check(message(#","sent_ts":true"#)?.sentTs == nil && message(#","sent_ts":"1"#+#"7""#)?.sentTs == nil, "boolean or string: dropped")
+    check(message(#","sent_ts":1700000000000"#)?.sentTs == 1_700_000_000_000, "a real time is kept")
+    check(message("", index: "255")?.index == 255 && message("", index: "256") == nil, "slots 0...255 only")
+    check(message("", index: "4294967299") == nil, "a slot beyond Int32 is not cut down to a small one")
+    check(message("", index: "1e30") == nil && message("", index: "-1") == nil && message("", index: "1.5") == nil, "odd slots refused")
+    check(message("", index: "true") == nil, "a boolean is no slot")
+    check(message("")?.key == Data([1, 2, 3]) && message("")?.deviceId == "D", "the rest read")
+    check(K.parseKeyMessage(#"{"room_id":"!other:hs","keys":{"index":0,"key":"AQID"},"member":{"claimed_device_id":"D"}}"#, roomId: "!r:hs") == nil,
+          "another room's key")
+    check(K.number(1e30) == nil && K.number(-1) == nil && K.number(Double.infinity) == nil && K.number(true) == nil, "membership numbers never trap")
+    check(K.number(1_700_000_000_000.7) == 1_700_000_000_000, "membership times: fraction cut off")
+    let huge = CallMemberEvent(sender: "@a:hs", stateKey: "_@a:hs_A_m.call",
+                               contentJson: #"{"application":"m.call","call_id":"","scope":"m.room","device_id":"A","focus_active":{"type":"livekit"},"created_ts":1e300,"expires":1e300}"#,
+                               timestamp: 5)
+    check(K.member(of: huge, now: 10)?.createdTs == 5, "an absurd created_ts falls back to the event's time, no crash")
+}
+
 if failures > 0 { print("\(failures) call key check(s) failed"); exit(1) }
 print("call key checks passed")

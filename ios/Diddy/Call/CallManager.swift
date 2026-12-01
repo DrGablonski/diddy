@@ -1829,9 +1829,11 @@ final class CallSession: NSObject, ObservableObject {
                   let focus = foci.first(where: { $0["type"] as? String == "livekit" }),
                   let url = focus["livekit_service_url"] as? String
             else { continue }
-            let created = (content["created_ts"] as? NSNumber)?.uint64Value ?? event.timestamp ?? now
-            let expires = (content["expires"] as? NSNumber)?.uint64Value ?? Self.membershipExpiryMs
-            if created + expires < now { continue }
+            // Failable reads and an addition that cannot overflow: a huge value is not a crash (Q1).
+            let created = CallKeyLogic.number(content["created_ts"]) ?? event.timestamp ?? now
+            let expires = CallKeyLogic.number(content["expires"]) ?? Self.membershipExpiryMs
+            let (end, overflow) = created.addingReportingOverflow(expires)
+            if !overflow, end < now { continue }
             if event.stateKey == stateKey { continue }
             if oldest == nil || created < oldest!.created {
                 oldest = (created, url, focus["livekit_alias"] as? String ?? roomId)
@@ -2332,24 +2334,16 @@ final class CallSession: NSObject, ObservableObject {
 
     private func receiveKeys(_ message: ToDeviceMessage) {
         guard !closed else { return }
+        // Every number is read failably (CallKeyLogic.parseKeyMessage): a sent_ts or index outside
+        // the integer range drops the value or the message instead of crashing (Q1).
         guard message.eventType == Self.keysEventType,
-              let data = message.content.data(using: .utf8),
-              let content = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              content["room_id"] as? String == roomId,
-              let keys = content["keys"] as? [String: Any],
-              let keyBase64 = keys["key"] as? String,
-              let key = Self.decodeBase64(keyBase64),
-              let index = (keys["index"] as? NSNumber)?.int32Value,
-              (0..<CallKeyLogic.keyRingSize).contains(index),
-              let member = content["member"] as? [String: Any],
-              let device = member["claimed_device_id"] as? String, !device.isEmpty
-        else { return }
+              let parsed = CallKeyLogic.parseKeyMessage(message.content, roomId: roomId) else { return }
+        let device = parsed.deviceId
         // Element Call's mapping (CallKeyLogic.keyIdentities): the sender's membership decides the
-        // LiveKit identity; a key without one yet waits for it.
-        // `sent_ts` places the key in its sender's membership (ReceivedKeyStore.isStale).
-        let sentTs = (content["sent_ts"] as? NSNumber).flatMap { $0.doubleValue.isFinite && $0.doubleValue > 0 ? UInt64($0.doubleValue) : nil }
-        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: member["id"] as? String, index: index, key: key,
-                         sentTs: sentTs)
+        // LiveKit identity; a key without one yet waits for it. `sent_ts` places the key in its
+        // sender's membership (ReceivedKeyStore.isStale).
+        receivedKeys.add(userId: message.senderId, deviceId: device, memberId: parsed.memberId, index: parsed.index,
+                         key: parsed.key, sentTs: parsed.sentTs)
         applyReceivedKeys()
         if !callDevices.keys.contains(CallDevice(userId: message.senderId, deviceId: device)) {
             scheduleMembershipCheck()
@@ -2366,13 +2360,6 @@ final class CallSession: NSObject, ObservableObject {
         if #available(iOS 27.0, *) { return !BroadcastPicker.isAvailable }
         #endif
         return false
-    }
-
-    /// Element Call sends unpadded base64.
-    private static func decodeBase64(_ string: String) -> Data? {
-        var padded = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        while padded.count % 4 != 0 { padded += "=" }
-        return Data(base64Encoded: padded)
     }
 
     // MARK: Members

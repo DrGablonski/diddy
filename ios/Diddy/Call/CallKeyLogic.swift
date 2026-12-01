@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -85,11 +86,61 @@ enum CallKeyLogic {
         return preferred.contains { $0["type"] as? String == "livekit" }
     }
 
-    private static func number(_ value: Any?) -> UInt64? {
-        guard let number = value as? NSNumber else { return nil }
+    /// A time or duration of a membership (`created_ts`, `expires`) in ms; fractions are cut off.
+    /// nil for anything that is not a non-negative finite number within `maxSafeInteger`: never
+    /// traps on a value outside `UInt64` (Q1).
+    static func number(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, !isBoolean(number) else { return nil }
         let double = number.doubleValue
-        guard double.isFinite, double >= 0, double < 1.8e19 else { return nil }
-        return UInt64(double)
+        guard double.isFinite, double >= 0, double <= Double(maxSafeInteger) else { return nil }
+        return UInt64(exactly: double.rounded(.down))
+    }
+
+    /// The largest integer JSON carries exactly (2^53 - 1, as in JavaScript and canonical JSON).
+    static let maxSafeInteger: UInt64 = 9_007_199_254_740_991
+
+    /// A whole number from received JSON, at most `max`; nil for anything else (a boolean, a
+    /// string, negative, fractional, NaN, infinite or too large). Never traps (Q1).
+    static func wholeNumber(_ value: Any?, max: UInt64 = maxSafeInteger) -> UInt64? {
+        guard let number = value as? NSNumber, !isBoolean(number) else { return nil }
+        guard let whole = UInt64(exactly: number.doubleValue), whole <= max else { return nil }
+        return whole
+    }
+
+    private static func isBoolean(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    /// `io.element.call.encryption_keys` as received: the key, its slot, the sender's device and
+    /// membership id, and when it was sent (`sent_ts`, dropped when it is not a valid time).
+    struct KeyMessage: Equatable {
+        let key: Data
+        let index: Int32
+        let deviceId: String
+        let memberId: String?
+        let sentTs: UInt64?
+    }
+
+    static func parseKeyMessage(_ json: String, roomId: String) -> KeyMessage? {
+        guard let data = json.data(using: .utf8),
+              let content = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              content["room_id"] as? String == roomId,
+              let keys = content["keys"] as? [String: Any],
+              let keyBase64 = keys["key"] as? String,
+              let key = decodeBase64(keyBase64), !key.isEmpty,
+              let slot = wholeNumber(keys["index"], max: UInt64(keyRingSize - 1)),
+              let member = content["member"] as? [String: Any],
+              let device = member["claimed_device_id"] as? String, !device.isEmpty
+        else { return nil }
+        let sentTs = wholeNumber(content["sent_ts"]).flatMap { $0 > 0 ? $0 : nil }
+        return KeyMessage(key: key, index: Int32(slot), deviceId: device, memberId: member["id"] as? String, sentTs: sentTs)
+    }
+
+    /// Element Call sends unpadded base64, sometimes URL-safe.
+    static func decodeBase64(_ string: String) -> Data? {
+        var padded = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while padded.count % 4 != 0 { padded += "=" }
+        return Data(base64Encoded: padded)
     }
 
     // MARK: Who gets the key
