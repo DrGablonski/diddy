@@ -396,3 +396,46 @@ test('the wanted microphone follows the request at once, before the echo', async
   assert.equal(control.wantedMicrophone, true);
   await wait(10);
 });
+
+const until = async (predicate) => {
+  for (let i = 0; i < 200 && !predicate(); i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await wait(1);
+  }
+  assert.ok(predicate(), 'condition not reached');
+};
+
+test('deafen while a microphone restart re-enable is on its way stays a full mute (S1)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (on) =>
+    control.onMediaState({ detail: { data: { audio_enabled: on, video_enabled: false } } });
+  const restart = control.restartMicrophone();
+  await until(() => sent.length === 1);
+  echo(false); // the page confirms the restart's off
+  await until(() => sent.length === 2); // the restart asked for "on" again
+  assert.equal(sent[1].audio_enabled, true);
+  control.toggleSound(true); // deafen before the "on" echo arrives
+  echo(true); // the late echo of the restart's "on"
+  await restart;
+  await wait(10);
+  assert.equal(control.sound, false, 'still fully muted');
+  assert.equal(sent[sent.length - 1].audio_enabled, false, 'the microphone is switched off again');
+  // lifting the deafen brings the microphone back (the restart wanted it on)
+  echo(false);
+  const before = sent.length;
+  control.toggleSound(true);
+  await wait(10);
+  assert.equal(sent.length, before + 1);
+  assert.equal(sent[sent.length - 1].audio_enabled, true);
+});
+
+test('deafen always asks for the microphone off, also when it is reported off already', async () => {
+  const sent = [];
+  const state = { microphone: false, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  control.toggleSound(true);
+  await wait(5);
+  assert.deepEqual(sent, [{ audio_enabled: false, video_enabled: false }]);
+});

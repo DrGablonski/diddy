@@ -51,6 +51,12 @@ export class CallControl extends EventEmitter implements CallControlState {
   /** The microphone state Diddy last asked the call page for (deafenGuard.ts, #225). */
   private requestedMicrophone: boolean | undefined;
 
+  /**
+   * Whether that request came from Diddy itself (microphone restart, re-mute) rather than from
+   * you. Only your own "on" may lift the full mute when its echo arrives (deafenGuard.ts).
+   */
+  private requestIsAutomatic = false;
+
   /** Audio elements that re-mute themselves while deafened when the call unmutes them (#225). */
   private guardedAudio = new WeakSet<HTMLMediaElement>();
 
@@ -231,8 +237,12 @@ export class CallControl extends EventEmitter implements CallControlState {
    * Before, every caller that did not catch (mute keys, deafen, agent voice, the join itself) left
    * "Request timed out" / "Transport stopped" as unhandled rejections in the app log (#161).
    */
-  private async setMediaState(state: ElementMediaStatePayload): Promise<boolean> {
+  private async setMediaState(
+    state: ElementMediaStatePayload,
+    automatic = false
+  ): Promise<boolean> {
     this.requestedMicrophone = state.audio_enabled;
+    this.requestIsAutomatic = automatic;
     this.mediaRequests += 1;
     try {
       await this.call.transport.send(ElementWidgetActions.DeviceMute, state);
@@ -414,7 +424,10 @@ export class CallControl extends EventEmitter implements CallControlState {
         diag(`call: microphone restart not finished (${reason})`);
         return;
       }
-      await withTimeout(this.setMicrophone(true));
+      // automatic: its echo must never count as your own unmute (it would lift a full mute)
+      await withTimeout(
+        this.setMediaState({ audio_enabled: true, video_enabled: this.video }, true)
+      );
     } finally {
       this.restarting = false;
     }
@@ -426,13 +439,17 @@ export class CallControl extends EventEmitter implements CallControlState {
 
     // The page switched the microphone on by itself while you are fully muted (it does when a
     // stream starts, #225): keep the full mute and switch the microphone off again.
-    if (pageMicDecision(!this.sound, data.audio_enabled, this.requestedMicrophone) === 'remute') {
+    const askedOn = this.requestIsAutomatic ? false : this.requestedMicrophone;
+    if (pageMicDecision(!this.sound, data.audio_enabled, askedOn) === 'remute') {
       diag('call: the call page turned the microphone on while fully muted; muting it again');
       if (this.mediaStatePromiseResolver) {
         this.mediaStatePromiseResolver();
         this.mediaStatePromiseResolver = undefined;
       }
-      this.setMediaState({ audio_enabled: false, video_enabled: data.video_enabled ?? this.video });
+      this.setMediaState(
+        { audio_enabled: false, video_enabled: data.video_enabled ?? this.video },
+        true
+      );
       return;
     }
 
@@ -517,22 +534,22 @@ export class CallControl extends EventEmitter implements CallControlState {
     this.emitStateUpdate();
 
     if (!sound) {
-      // Deafen: remember mic state, then mute it too.
+      // Deafen: remember the microphone you wanted, then mute it, always and absolutely. The
+      // reported state can be behind: an "on" still on its way (a microphone restart) would
+      // otherwise arrive after the deafen and lift it.
       if (!quiet) playCallSound('deafen');
-      this.micWasOnBeforeDeafen = this.microphone;
-      if (this.microphone) {
-        this.toggleMicrophone(true);
-      }
+      this.micWasOnBeforeDeafen = this.wantedMicrophone;
+      this.setMicrophone(false);
       return;
     }
 
     // Un-deafen: bring the microphone back if it was live before. With push-to-talk the key
     // decides (a key still held opens it again), never the state from before the full mute.
-    const restoreMic = this.micWasOnBeforeDeafen && !this.microphone && !isPushToTalkMode();
+    const restoreMic = this.micWasOnBeforeDeafen && !this.wantedMicrophone && !isPushToTalkMode();
     this.micWasOnBeforeDeafen = false;
     if (!quiet) playCallSound('undeafen');
     if (restoreMic) {
-      this.toggleMicrophone(true);
+      this.setMicrophone(true);
     }
   }
 

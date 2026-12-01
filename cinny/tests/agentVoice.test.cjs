@@ -172,8 +172,12 @@ function sessionSetup({ muteMode = 'mute', live = true, deafened = false } = {})
     deafened,
     sets: [],
     deafens: [],
+    open: undefined,
     isLive() {
       return this.live;
+    },
+    isOpen() {
+      return this.open ?? this.live;
     },
     setLive(value) {
       this.sets.push(value);
@@ -457,4 +461,16 @@ test('mute mode: deafened in between, the end of the session does not lift the f
   t.mic.deafened = true;
   t.s.reset();
   assert.deepEqual(t.mic.sets, [false]);
+});
+
+test('mute mode: a microphone the call still reports open is muted even if the wish says off (S2)', () => {
+  // an earlier mute request failed: the wish is off, the call still sends
+  const t = sessionSetup({ live: false });
+  t.mic.open = true;
+  t.s.set('hotkey', true);
+  assert.deepEqual(t.mic.sets, [false], 'muted absolutely for the agent');
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false], 'and left off afterwards: you wanted it off');
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/AgentVoiceSync.tsx'), 'utf8');
+  assert.match(sync, /isOpen: \(\) => embed\.control\.microphone/);
 });

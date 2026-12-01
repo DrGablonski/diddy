@@ -48,6 +48,8 @@ const callMic = (embed: CallEmbed): AgentMic => {
       // What Diddy asked for, not the page's echo: a session that ends before the echo of its own
       // mute must still see the microphone as off and switch it on again.
       isLive: () => embed.control.wantedMicrophone,
+      // what the call confirmed: a failed mute request leaves the microphone open (S2)
+      isOpen: () => embed.control.microphone,
       // absolute and silent: a toggle would read the echo, and a tone would end up in the dictation
       setLive: (live) => {
         embed.control.setMicrophone(live);
