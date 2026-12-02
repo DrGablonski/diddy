@@ -49,6 +49,11 @@
         diddy = final.callPackage ./nix/package.nix { };
       };
 
+      # Use the system's Electron and glibc alongside its Mesa drivers on Wayland.
+      nixosModules.default = {
+        nixpkgs.overlays = [ self.overlays.default ];
+      };
+
       devShells = forAllSystems (system:
         let
           pkgs = pkgsFor system;

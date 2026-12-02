@@ -54,19 +54,22 @@ Das Paket enthält einen Menüeintrag und Icons. Diddy belegt den lokalen Port `
 
 ## In die NixOS-System-Flake einbinden
 
-Für den **aktuellen lokalen Stand** den Checkout als Input verwenden (Pfad anpassen):
+Mit dem NixOS-Modul baut Diddy gegen das nixpkgs deines Systems. So passen Electron,
+glibc und die Mesa-Treiber unter Wayland zusammen. Du kannst einen Git-Tag wählen
+oder den aktuellen lokalen Checkout als Input verwenden.
 
 ```nix
 {
-  inputs.diddy.url = "path:/home/DEINNAME/src/diddy";
+  inputs.diddy.url = "github:Lndr2501/diddy";
 
   outputs = { nixpkgs, diddy, ... }: {
     nixosConfigurations.DEINRECHNER = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux"; # oder aarch64-linux
       modules = [
         ./configuration.nix
+        diddy.nixosModules.default
         ({ pkgs, ... }: {
-          environment.systemPackages = [ diddy.packages.${pkgs.stdenv.hostPlatform.system}.diddy ];
+          environment.systemPackages = [ pkgs.diddy ];
         })
       ];
     };
@@ -74,27 +77,22 @@ Für den **aktuellen lokalen Stand** den Checkout als Input verwenden (Pfad anpa
 }
 ```
 
-Das Beispiel ergänzt eine bestehende System-Flake; deren `nixpkgs`-Input bleibt
-bestehen. Diddys eigenes, gelocktes nixpkgs nicht mit `follows` ersetzen, wenn der
-getestete Abhängigkeitsstand erhalten bleiben soll.
+Wenn du `diddy.packages.${system}.diddy` direkt verwendest, setze
+`inputs.diddy.inputs.nixpkgs.follows = "nixpkgs";`. Das gilt auch für Home Manager
+und ältere Diddy-Tags ohne NixOS-Modul. Sonst kann Electron mit der älteren glibc
+aus Diddys Lockfile starten und beim Laden neuerer System-Mesa-Treiber scheitern.
+Typisch sind ein laufender Prozess ohne Fenster und `GLIBC_… not found` im Log.
+Zum Überbrücken startet `diddy --disable-gpu` mit Software-Rendering.
+
+Für einen lokalen Checkout setze `inputs.diddy.url = "path:/home/DEINNAME/src/diddy";`.
 
 **Achtung:** Ein `path:`-Input kann den ganzen angegebenen Ordner in den Nix-Store
 kopieren, auch unversionierte private Dateien. Dafür einen sauberen Checkout ohne
 Zugangsdaten/Übergaben verwenden, niemals ungeprüft `/root/diddy` als System-Input.
 Der eigentliche Paket-Quellfilter nimmt nur die Anwendungsquellen auf.
 
-Nach einem ausdrücklich gewünschten Push kann stattdessen der private
-Git-Input genutzt werden:
-
-```nix
-inputs.diddy.url = "git+ssh://git@github.com/Lndr2501/diddy?ref=main";
-```
-
-Dieser benötigt einen bereits eingerichteten SSH-Zugang und enthält nur den
-gepushten Stand. Keine Tokens in Flake-URLs schreiben. Installation über die
-System-Flake: `sudo nixos-rebuild switch --flake /PFAD/ZUR/SYSTEM-FLAKE#DEINRECHNER`.
-Home Manager kann entsprechend `home.packages = [ diddy.packages.${pkgs.stdenv.hostPlatform.system}.diddy ];`
-verwenden.
+Installation über die System-Flake mit
+`sudo nixos-rebuild switch --flake /PFAD/ZUR/SYSTEM-FLAKE#DEINRECHNER`.
 
 ## Entwicklung und Prüfung
 
