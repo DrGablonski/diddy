@@ -29,6 +29,13 @@ export class CallControl extends EventEmitter implements CallControlState {
 
   private mediaStatePromiseResolver: undefined | (() => void);
 
+  /**
+   * A microphone request whose echo has not come yet (cleared by that echo, or after
+   * MEDIA_STATE_ECHO_MS). Kept apart from camera requests: a microphone change Element Call
+   * reports while only a camera request waits is still yours (Q2).
+   */
+  private micEchoPending = 0;
+
   private readonly stopAudioPrefs: () => void;
 
   private mediaObserver?: MutationObserver;
@@ -268,6 +275,15 @@ export class CallControl extends EventEmitter implements CallControlState {
       this.requestIsAutomatic = automatic;
       if (!automatic) this.userMicrophone = state.audio_enabled;
       this.mediaRequests += 1;
+      // Element Call echoes only a real change: a request for the state it has waits for nothing
+      // (an earlier request's echo may still be on its way and keeps waiting)
+      if (state.audio_enabled !== this.state.microphone) {
+        const pending = this.mediaRequests;
+        this.micEchoPending = pending;
+        window.setTimeout(() => {
+          if (this.micEchoPending === pending) this.micEchoPending = 0;
+        }, MEDIA_STATE_ECHO_MS);
+      }
     }
     try {
       await this.call.transport.send(ElementWidgetActions.DeviceMute, state);
@@ -477,12 +493,15 @@ export class CallControl extends EventEmitter implements CallControlState {
       return;
     }
 
-    // You switched the microphone in the call page itself (its "m" key) while Diddy waited for
-    // nothing: that is your wish now, and what Diddy asks for next starts from it (Q2).
+    // The echo of Diddy's own microphone request: nothing waits for the microphone any more.
+    if (data.audio_enabled === this.requestedMicrophone) this.micEchoPending = 0;
+    // You switched the microphone in the call page itself (its "m" key) while no microphone
+    // request of Diddy waits and no restart runs (a camera request may): that is your wish now,
+    // and what Diddy asks for next starts from it (Q2).
     if (
       typeof data.audio_enabled === 'boolean' &&
       !this.restarting &&
-      !this.mediaStatePromiseResolver &&
+      !this.micEchoPending &&
       data.audio_enabled !== this.requestedMicrophone
     ) {
       this.requestedMicrophone = data.audio_enabled;

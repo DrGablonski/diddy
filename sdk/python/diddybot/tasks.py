@@ -295,7 +295,8 @@ class Loop:
 
     async def _run_after_loop(self) -> None:
         """Runs after_loop to its end when a restart cancels the loop meanwhile: the run counts as
-        ended, and the next run may begin, only after it. An explicit cancel() ends the hook."""
+        ended, and the next run may begin, only after it. An explicit cancel() cancels the hook,
+        and the run still ends only once the cancelled hook has finished its cleanup."""
         assert self._after is not None
         me = asyncio.current_task()
         self._hooking, self._abort_hook = me, False
@@ -309,8 +310,9 @@ class Loop:
                     if hook.done():
                         return
                     if self._abort_hook:
+                        # an explicit cancel() ends the hook; its cleanup (finally) still runs to
+                        # its end before the run counts as ended and the next one may begin
                         hook.cancel()
-                        return
                 except Exception:  # noqa: BLE001
                     log.exception("after_loop failed")
                     return

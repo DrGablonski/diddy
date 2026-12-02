@@ -599,3 +599,37 @@ test('a camera start without its microphone shows the microphone as muted, your 
   const embed = fs.readFileSync(path.join(__dirname, '../src/app/plugins/call/CallEmbed.ts'), 'utf8');
   assert.match(embed, /installSoundboard\(iframe\.contentWindow, \(\) => this\.control\.micUnavailable\(\)\)/);
 });
+
+test('a mute in the call page while a camera request waits is your wish: undeafen keeps it (Q2)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (audio, video) =>
+    control.onMediaState({ detail: { data: { audio_enabled: audio, video_enabled: video } } });
+  control.setMicrophone(true); // the microphone you wanted, already on: no echo to wait for
+  control.toggleVideo(); // the camera starts, Diddy waits for its echo ...
+  for (let i = 0; i < 5; i += 1) await Promise.resolve(); // the request reached the page
+  echo(false, false); // ... while you press "m" in the call page
+  assert.equal(control.wantedMicrophone, false, 'your mute in the page is your wish');
+  echo(false, true); // the camera echo
+  control.toggleSound(true); // deafen
+  control.toggleSound(true); // undeafen
+  await wait(10);
+  assert.ok(
+    !sent.slice(1).some((s) => s.audio_enabled === true),
+    `the microphone stays muted: ${JSON.stringify(sent)}`
+  );
+});
+
+test('the echo of a pending microphone request is not taken as a new wish (Q2)', async () => {
+  const sent = [];
+  const state = { microphone: false, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (audio) =>
+    control.onMediaState({ detail: { data: { audio_enabled: audio, video_enabled: false } } });
+  control.setMicrophone(true);
+  control.setMicrophone(false); // push-to-talk released at once
+  echo(true); // the late echo of the first request
+  assert.equal(control.wantedMicrophone, false, 'still the newest request');
+  await wait(10);
+});
