@@ -586,3 +586,16 @@ test('Element Call applies partial device mute requests (Q2)', () => {
   assert.match(bundle, /e\.detail\.data\.audio_enabled!=null&&typeof e\.detail\.data\.audio_enabled==`boolean`/);
   assert.match(bundle, /e\.detail\.data\.video_enabled!=null&&typeof e\.detail\.data\.video_enabled==`boolean`/);
 });
+
+test('a camera start without its microphone shows the microphone as muted, your wish stays (Q3)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: true, sound: true, screenshare: false, spotlight: false };
+  const { control, diagnostics } = setup({ call: recordingCall(sent), state });
+  control.micUnavailable();
+  await wait(5);
+  assert.deepEqual(sent, [{ audio_enabled: false }]);
+  assert.equal(control.wantedMicrophone, true, 'not your mute: unmuting opens a new microphone');
+  assert.ok(diagnostics.some((d) => /without its microphone/.test(d)));
+  const embed = fs.readFileSync(path.join(__dirname, '../src/app/plugins/call/CallEmbed.ts'), 'utf8');
+  assert.match(embed, /installSoundboard\(iframe\.contentWindow, \(\) => this\.control\.micUnavailable\(\)\)/);
+});

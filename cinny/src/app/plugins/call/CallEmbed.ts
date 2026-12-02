@@ -331,7 +331,8 @@ export class CallEmbed {
       // the call view is its own document: without this it showed the web view menu again
       installContextMenuGuard(iframe.contentWindow?.document);
       installCallFrameMenu(iframe.contentWindow?.document, iframe);
-      installSoundboard(iframe.contentWindow);
+      // a camera start without its microphone: show the microphone as muted (Q3)
+      installSoundboard(iframe.contentWindow, () => this.control.micUnavailable());
       // after the soundboard: measures the microphone exactly as the call gets it (#76)
       installLocalSpeaking(iframe.contentWindow);
       // #201: the camera picked in Diddy, also switched while the call runs

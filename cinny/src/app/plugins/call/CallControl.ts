@@ -454,9 +454,7 @@ export class CallControl extends EventEmitter implements CallControlState {
         return;
       }
       // automatic: its echo must never count as your own unmute (it would lift a full mute)
-      await withTimeout(
-        this.setMediaState({ audio_enabled: true }, true)
-      );
+      await withTimeout(this.setMediaState({ audio_enabled: true }, true));
     } finally {
       this.restarting = false;
     }
@@ -533,6 +531,18 @@ export class CallControl extends EventEmitter implements CallControlState {
   public toggleMicrophone(silent = false) {
     if (!silent) playCallSound(this.microphone ? 'mute' : 'unmute');
     return this.setMediaState({ audio_enabled: !this.microphone });
+  }
+
+  /**
+   * The call got its camera but no microphone (the microphone failed while it was set up,
+   * soundboard.ts withoutFailedMic). Element Call would still show the microphone as on while
+   * nothing is sent: ask for it off, so the call shows it muted and your next unmute opens a new
+   * microphone. Automatic: your wish stays (Q3).
+   */
+  public micUnavailable(): void {
+    if (this.disposed) return;
+    diag('call: the camera started without its microphone; showing the microphone as muted');
+    this.setMediaState({ audio_enabled: false }, true);
   }
 
   /**

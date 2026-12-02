@@ -129,7 +129,7 @@ class FakeStream {
 
 const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1 } });
 
-function setup({ devices = ['usb', 'builtin'], native = false, suppressor } = {}) {
+function setup({ devices = ['usb', 'builtin'], native = false, suppressor, micLost } = {}) {
   const diag = [];
   /** the source the mixer reads from right now */
   const sources = [];
@@ -236,7 +236,7 @@ function setup({ devices = ['usb', 'builtin'], native = false, suppressor } = {}
     },
     { filename: 'soundboard.ts' }
   );
-  exports.installSoundboard(win);
+  exports.installSoundboard(win, micLost);
   return { sb: exports, win, plugged, opened, nativeOpened, sources, diag, gumHooks, FakeTrack, FakeStream };
 }
 
@@ -526,11 +526,15 @@ test('an input that ends during setup and comes back in time is handed out live 
 test('camera and microphone together: a failed microphone setup hands over the camera alone (Q3)', async () => {
   let env;
   let mic;
+  let lost = 0;
   const camera = new FakeTrack('camera', 'video');
   env = setup({
     suppressor: async () => {
       mic.unplug(); // the microphone goes away while RNNoise loads
       return { connect() {}, disconnect() {} };
+    },
+    micLost: () => {
+      lost += 1;
     },
   });
   env.sb.soundboard.setupRecoveryWaitMs = 30;
@@ -547,6 +551,12 @@ test('camera and microphone together: a failed microphone setup hands over the c
   assert.equal(camera.readyState, 'live');
   assert.equal(mic.readyState, 'ended');
   assert.equal(env.sb.soundboard.hasMix(), false, 'no silent mix is left running');
+  // the call is told, after the hand-over, so it shows the microphone as muted (Q3)
+  assert.equal(lost, 0, 'not before the camera was handed over');
+  await new Promise((resolve) => {
+    setTimeout(resolve, 5);
+  });
+  assert.equal(lost, 1);
 });
 
 test('a failed microphone setup without a live camera stops every track and fails (Q3)', async () => {
