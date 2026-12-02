@@ -491,11 +491,11 @@ async def test_no_start_path_overlaps_a_run_that_is_still_ending():
     await settle()
     assert_drained_first()
 
-    # a second cancel or restart while after_loop runs does not cut the hook short
+    # a restart while after_loop runs does not cut the hook short
     events.clear()
     job.cancel()
     await asyncio.sleep(0.01)
-    job.cancel()
+    job.restart()
     job.restart()
     await settle()
     assert_drained_first()
@@ -541,4 +541,40 @@ async def test_cancel_ends_a_run_whose_body_swallows_the_cancel():
     assert job._task is third and job.is_running()
     job.cancel()
     await asyncio.sleep(0.06)
+    assert not job.is_running()
+
+
+async def test_cancel_ends_an_after_loop_that_waits_forever():
+    events = []
+
+    @tasks.loop(seconds=0.01)
+    async def job():
+        events.append("run")
+
+    @job.after_loop
+    async def closed():
+        events.append("closing")
+        await asyncio.Event().wait()            # e.g. closing a connection that never answers
+
+    job.start()
+    await asyncio.sleep(0.03)
+    job.cancel()
+    await asyncio.sleep(0.02)
+    assert events[-1] == "closing"
+    # a restart waits for the hook ...
+    job.restart()
+    await asyncio.sleep(0.03)
+    assert job._old_run() is not None, "still waiting for after_loop"
+    # ... an explicit cancel ends it, and the next start begins
+    job.cancel()
+    await asyncio.sleep(0.01)
+    assert job._old_run() is None
+    events.clear()
+    job.start()
+    await asyncio.sleep(0.03)
+    assert "run" in events
+    job.cancel()
+    await asyncio.sleep(0.02)
+    job.cancel()
+    await asyncio.sleep(0.01)
     assert not job.is_running()

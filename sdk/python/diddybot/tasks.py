@@ -78,6 +78,9 @@ class Loop:
         # self._task only waits for the draining run and has not begun its own run yet
         self._waiting_old = False
         self._owner: Any = None
+        # the run whose after_loop runs right now, and whether an explicit cancel() ends that hook
+        self._hooking: Optional[asyncio.Task] = None
+        self._abort_hook = False
         self._cache: dict[int, "Loop"] = {}
         self._set_interval(seconds, minutes, hours, time)
 
@@ -123,6 +126,7 @@ class Loop:
                 setattr(bound, hook, types.MethodType(fn, obj) if fn else None)
             bound._task, bound._stopping, bound.current_loop = None, False, 0
             bound._draining, bound._waiting_old = None, False
+            bound._hooking, bound._abort_hook = None, False
             bound._owner = obj
             cache[id(self)] = bound
         return cache[id(self)]
@@ -166,7 +170,17 @@ class Loop:
                 task.cancel()
 
     def cancel(self) -> None:
-        """End now, also in the middle of a run."""
+        """End now, also in the middle of a run, and also a running ``after_loop`` hook."""
+        # An explicit cancel also ends an after_loop that is running (one that waits forever would
+        # otherwise keep the task alive, and a later start() would wait for it forever).
+        hooking = self._hooking
+        if hooking is not None and not hooking.done():
+            self._abort_hook = True
+            hooking.cancel()
+        self._cancel_run()
+
+    def _cancel_run(self) -> None:
+        """Cancels the run; a running after_loop is still awaited (restart)."""
         # Also ends the old run when its body catches the CancelledError and returns: otherwise
         # it would loop on with the old arguments and a later start() would wait for it forever.
         self._stopping = True
@@ -187,7 +201,9 @@ class Loop:
             # an earlier restart is still waiting for the old run: replace only its pending start
             self._drop_pending()
         elif self._task is not None and not self._task.done():
-            self.cancel()  # also sets _stopping: ends the old run even if its body swallows the cancel
+            # also sets _stopping: ends the old run even if its body swallows the cancel; a running
+            # after_loop is waited for, not cut short
+            self._cancel_run()
         self._task = None
         return self.start(*args, **kwargs)
 
@@ -278,20 +294,29 @@ class Loop:
                 await self._run_after_loop()
 
     async def _run_after_loop(self) -> None:
-        """Runs after_loop to its end even when the loop is cancelled again meanwhile (a second
-        cancel or restart): the run counts as ended, and the next run may begin, only after it."""
+        """Runs after_loop to its end when a restart cancels the loop meanwhile: the run counts as
+        ended, and the next run may begin, only after it. An explicit cancel() ends the hook."""
         assert self._after is not None
+        me = asyncio.current_task()
+        self._hooking, self._abort_hook = me, False
         hook = asyncio.ensure_future(self._after())
-        while True:
-            try:
-                await asyncio.shield(hook)
-                return
-            except asyncio.CancelledError:
-                if hook.done():
+        try:
+            while True:
+                try:
+                    await asyncio.shield(hook)
                     return
-            except Exception:  # noqa: BLE001
-                log.exception("after_loop failed")
-                return
+                except asyncio.CancelledError:
+                    if hook.done():
+                        return
+                    if self._abort_hook:
+                        hook.cancel()
+                        return
+                except Exception:  # noqa: BLE001
+                    log.exception("after_loop failed")
+                    return
+        finally:
+            if self._hooking is me:
+                self._hooking, self._abort_hook = None, False
 
 
 def loop(*, seconds: float = 0, minutes: float = 0, hours: float = 0, time: TimeArg = None,
