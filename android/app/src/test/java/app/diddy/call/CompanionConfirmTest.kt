@@ -103,4 +103,37 @@ class CompanionConfirmTest {
         CallRules.reconcile(target = { true }, current = { false }) { tries++ }
         assertEquals(1, tries)
     }
+
+    @Test fun theMicButtonSwitchesTheStoredWishWhileWaiting() {
+        // The request has no microphone; you tap the button on, then off again before `confirmed`.
+        var choice: Boolean? = null
+        repeat(2) {
+            val shown = C.waitingMicrophone(requested = false, localChoice = choice, deafened = false)
+            choice = !shown
+        }
+        assertEquals(false, choice)
+        assertFalse("nothing goes out at the go-ahead", C.startMicrophone(false, choice))
+        assertFalse("deafened: shown off", C.waitingMicrophone(requested = true, localChoice = null, deafened = true))
+    }
+
+    @Test fun anOlderLocalTapNeverOverridesANewerCommand() = kotlinx.coroutines.test.runTest {
+        // You turn the camera on here (the target is set before anything suspends); during the
+        // slow start the computer turns it on, then off.
+        var camera = false
+        var target: Boolean? = true
+        var calls = 0
+        CallRules.reconcile(target = { target }, current = { camera }) {
+            camera = !camera
+            if (++calls == 1) {
+                target = true
+                target = false
+            }
+        }
+        assertFalse("the newest command, off, wins", camera)
+    }
+
+    @Test fun aRequestWhoseEndOvertookItIsNotOffered() {
+        assertFalse(C.offerAllowed("r1", listOf("r0", "r1")))
+        assertTrue(C.offerAllowed("r2", listOf("r0", "r1")))
+    }
 }

@@ -122,6 +122,13 @@ object CompanionProtocol {
      */
     fun startMicrophone(requested: Boolean, localChoice: Boolean?): Boolean = localChoice ?: requested
 
+    /** The microphone button while waiting for the go-ahead: the wish that applies then, off while deafened. */
+    fun waitingMicrophone(requested: Boolean, localChoice: Boolean?, deafened: Boolean): Boolean =
+        startMicrophone(requested, localChoice) && !deafened
+
+    /** A request is offered only when the computer has not called it off already (its `end` can overtake it). */
+    fun offerAllowed(requestId: String, cancelled: Collection<String>): Boolean = requestId !in cancelled
+
     /** What starts once the media may: the request's choice, changed by the computer's latest switch. */
     fun startMedia(requested: Media, wish: Wish?): Media =
         Media(camera = wish?.camera ?: requested.camera, microphone = wish?.microphone ?: requested.microphone, screen = requested.screen)
@@ -247,6 +254,11 @@ object CompanionService {
                 val request = CompanionProtocol.parseRequest(message.content)
                 if (request == null || !CompanionProtocol.accepts(message.senderId, account.userId, message.encryptionInfo != null, request.deviceId, account.deviceId)) {
                     DiagLog.write("companion: ignored a request (not from an own device, or not encrypted)")
+                    return
+                }
+                if (!CompanionProtocol.offerAllowed(request.id, cancelled)) {
+                    // Its `end` overtook it in transit: the computer no longer waits for it.
+                    DiagLog.write("companion: ignored a request the computer had already called off")
                     return
                 }
                 val offer = Pending(account.id, request)

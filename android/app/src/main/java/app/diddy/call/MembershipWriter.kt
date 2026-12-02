@@ -55,7 +55,18 @@ object MembershipWriter {
         /** The session whose membership is (or may be) in the room state: the last one that started a write. */
         @Volatile var owner: Token? = null
         var started = 0L
+        /**
+         * The newest request, kept only while a timed-out one still runs and could make a rewrite
+         * necessary: its closure holds the whole call session, which must not outlive the call.
+         */
         var newest: Intent? = null
+        /** Requests that timed out and have not ended yet. */
+        var late = 0
+
+        /** No late request is left that could call for a rewrite: let the newest intent go. */
+        fun release() {
+            if (CallRules.releaseNewest(late)) newest = null
+        }
     }
 
     /** Requests that timed out and still run (they may yet reach the server). */
@@ -66,6 +77,9 @@ object MembershipWriter {
     private fun slot(key: String): Slot = synchronized(slots) { slots.getOrPut(key) { Slot() } }
 
     fun token(roomId: String, stateKey: String) = Token("$roomId|$stateKey")
+
+    /** Whether a request for this state key is still kept for a rewrite (tests). */
+    internal fun holdsIntent(roomId: String, stateKey: String): Boolean = slot("$roomId|$stateKey").newest != null
 
     /** The session left: writes it has not started are dropped from now on (no waiting). */
     fun markLeft(token: Token) {
@@ -86,24 +100,33 @@ object MembershipWriter {
         // Failures are kept in the result, never cancel the scope.
         val running: Deferred<Result<T>> = background.async(dispatcher) { runCatching { send() } }
         return withContext(NonCancellable) {
-            try {
-                withTimeout(timeoutMs) { running.await() }.getOrThrow()
+            val result = try {
+                withTimeout(timeoutMs) { running.await() }
             } catch (e: TimeoutCancellationException) {
+                slot.late++
                 background.launch(dispatcher) {
                     running.await()
                     lateEnd(slot, seq, timeoutMs, background)
                 }
                 throw TimedOut()
             }
+            // Ended in time (answered or failed): nothing of it can land later.
+            slot.release()
+            result.getOrThrow()
         }
     }
 
     /** A timed-out request ended: when a newer one was started meanwhile, the newest intent is written again. */
     private suspend fun lateEnd(slot: Slot, seq: Long, timeoutMs: Long, background: CoroutineScope) {
         slot.mutex.withLock {
-            val newest = slot.newest ?: return
-            if (!CallRules.rewriteNewest(endedSeq = seq, newestSeq = newest.seq, newestIsLeave = newest.leave, newestLeft = newest.token.left)) return
-            runCatching { request(slot, newest.token, newest.leave, timeoutMs, background, newest.send) }
+            slot.late--
+            val newest = slot.newest
+            if (newest != null &&
+                CallRules.rewriteNewest(endedSeq = seq, newestSeq = newest.seq, newestIsLeave = newest.leave, newestLeft = newest.token.left)
+            ) {
+                runCatching { request(slot, newest.token, newest.leave, timeoutMs, background, newest.send) }
+            }
+            slot.release()
         }
     }
 

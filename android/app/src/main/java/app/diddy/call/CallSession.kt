@@ -148,13 +148,13 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      */
     private var companionMediaStarted = false
     /** Your own microphone choice on this phone while it waited for the computer (wins at the start). */
-    private var localMicrophoneChoice: Boolean? = null
+    private var localMicrophoneChoice by mutableStateOf<Boolean?>(null)
     /**
      * The camera the computer (or you, on this phone) wants now. Switching it suspends, and a newer
      * command may come meanwhile: the camera is brought to this target after every change
      * (reconcileCompanionCamera), never to a value read before.
      */
-    private var companionCameraTarget: Boolean? = null
+    private var companionCameraTarget by mutableStateOf<Boolean?>(null)
     private val cameraMutex = Mutex()
     private var companionSent: CompanionProtocol.Media? = null
     private var companionSendJob: Job? = null
@@ -401,14 +401,42 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     // MARK: Controls
 
+    /**
+     * What the microphone button shows. While waiting for the computer's go-ahead nothing runs, so
+     * the button shows (and switches) the stored wish that will apply then (CompanionProtocol
+     * .waitingMicrophone); otherwise whether the voice really goes out.
+     */
+    val microphoneButtonOn: Boolean
+        get() = waitingMedia()?.let { CompanionProtocol.waitingMicrophone(it.microphone, localMicrophoneChoice, deafened) } ?: microphoneOn
+
+    /** The camera button, likewise: the target that applies at the go-ahead while waiting. */
+    val cameraButtonOn: Boolean
+        get() = waitingMedia()?.let { companionCameraTarget ?: it.camera } ?: cameraOn
+
+    /** While waiting for the computer's go-ahead: what the request and its latest switches ask for. */
+    private fun waitingMedia(): CompanionProtocol.Media? {
+        val role = companion ?: return null
+        if (!awaitingComputer) return null
+        return CompanionProtocol.startMedia(role.media, CompanionService.wish(role))
+    }
+
     suspend fun toggleMicrophone(allowed: Boolean) {
-        val enable = !microphoneOn
+        val enable = !microphoneButtonOn
         if (enable && !allowed) {
             lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
             return
         }
-        // Waiting for the computer's go-ahead: your choice is kept and wins when the media start.
-        if (companion != null && !companionMediaStarted) localMicrophoneChoice = enable
+        if (waitingMedia() != null) {
+            // Only the wish: capture stays blocked until the computer's `confirmed` (mediaMayStart),
+            // where this choice wins (startCompanion). Unmute lifts a deafen as usual.
+            localMicrophoneChoice = enable
+            if (enable && deafened) {
+                deafened = false
+                applyVolumes()
+            }
+            refreshMembers()
+            return
+        }
         setMicrophoneWish(enable)
         if (connected) Sounds.play(if (enable) Sound.UNMUTE else Sound.MUTE)
         refreshMembers()
@@ -491,7 +519,27 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         handler.selectDevice(wanted)
     }
 
-    suspend fun toggleCamera(allowed: Boolean, fromUser: Boolean = true) {
+    /**
+     * Your camera tap. As the computer's camera, a tap is a target like the computer's commands:
+     * set before anything suspends and brought about by the same routine (reconcileCompanionCamera),
+     * so an older tap never overrides a newer command.
+     */
+    suspend fun toggleCamera(allowed: Boolean) {
+        if (companion != null) {
+            val enable = !cameraButtonOn
+            if (enable && !allowed) {
+                lastError = "Camera access is off. Allow it for Diddy in Android's settings."
+                return
+            }
+            companionCameraTarget = enable
+            // While waiting for the go-ahead only the target changes; it applies then (startCompanion).
+            if (waitingMedia() == null) reconcileCompanionCamera()
+            return
+        }
+        switchCamera(allowed)
+    }
+
+    private suspend fun switchCamera(allowed: Boolean) {
         if (!cameraOn && !allowed) {
             lastError = "Camera access is off. Allow it for Diddy in Android's settings."
             return
@@ -507,8 +555,6 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
                 return
             }
             cameraOn = enable
-            // Your tap on this phone is the newest wish for the camera (reconcileCompanionCamera).
-            if (fromUser && companion != null) companionCameraTarget = enable
             Sounds.play(if (cameraOn) Sound.CAMERA_ON else Sound.CAMERA_OFF)
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (e: Exception) {
@@ -922,7 +968,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         // permission dialog answers later).
         microphoneMuted = !CompanionProtocol.startMicrophone(start.microphone, localMicrophoneChoice)
         wishChanged()
-        companionCameraTarget = start.camera
+        // A tap on this phone during the wait set the target already and wins.
+        companionCameraTarget = companionCameraTarget ?: start.camera
         syncMicrophone()
         // A later change (the camera on) goes to the computer through refreshMembers.
         reconcileCompanionCamera()
@@ -1010,7 +1057,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     /** The camera to its current target, read again after every switch (CallRules.reconcile). */
     private suspend fun reconcileCompanionCamera() = cameraMutex.withLock {
         CallRules.reconcile(target = { companionCameraTarget.takeUnless { closed } }, current = { cameraOn }) {
-            toggleCamera(CallManager.cameraAllowed, fromUser = false)
+            switchCamera(CallManager.cameraAllowed)
         }
     }
 

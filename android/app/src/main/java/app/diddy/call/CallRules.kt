@@ -199,6 +199,9 @@ object CallRules {
     fun rewriteNewest(endedSeq: Long, newestSeq: Long, newestIsLeave: Boolean, newestLeft: Boolean) =
         endedSeq < newestSeq && (newestIsLeave || !newestLeft)
 
+    /** The newest membership request is kept only while timed-out ones still run (MembershipWriter). */
+    fun releaseNewest(lateRequests: Int) = lateRequests <= 0
+
     /** The leave's empty state: over our own membership, or none, never over a newer session's. */
     fun membershipLeaveAllowed(ownerIsSelf: Boolean, ownerIsNone: Boolean, alsoIfUnwritten: Boolean) =
         ownerIsSelf || (ownerIsNone && alsoIfUnwritten)
