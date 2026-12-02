@@ -977,6 +977,13 @@ export const installSoundboard = (win: Window | null | undefined) => {
   liveSwitch = async () => {
     // bound to this switch's ticket: an older switch that fails never ends what a newer one runs
     let ticket: MicSwitchTicket<MicMix> | undefined;
+    // A newer switch (or the end of the call) took over: it decides, so this failure is handled
+    // and the device picker must not restart the microphone over it (Q4).
+    const superseded = (): boolean => {
+      if (!ticket || soundboard.isMicSwitchCurrent(ticket)) return false;
+      diag('live microphone switch failed late; a newer switch took over');
+      return true;
+    };
     try {
       if (
         await switchMic(undefined, (t) => {
@@ -985,9 +992,11 @@ export const installSoundboard = (win: Window | null | undefined) => {
       )
         return true;
     } catch (e) {
+      if (superseded()) return true;
       soundboard.failEndedMixes(ticket);
       throw e;
     }
+    if (superseded()) return true;
     // a switch that found the microphone already ended must not leave a silent mix behind
     soundboard.failEndedMixes(ticket);
     return false;

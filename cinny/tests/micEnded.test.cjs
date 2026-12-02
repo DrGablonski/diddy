@@ -603,7 +603,8 @@ test('an older manual switch that fails does not end the mix a newer switch is o
   await flush();
   assert.ok(rejectFirst && resolveSecond, 'both switches wait for getUserMedia');
   rejectFirst(new Error('NotReadableError')); // the older switch fails first
-  assert.equal(await first, false);
+  // handled: the newer switch decides, so the device picker restarts nothing (Q4)
+  assert.equal(await first, true);
   await flush();
   assert.equal(call.published.readyState, 'live', 'the newer switch still decides');
   const fresh = new env.FakeTrack('builtin');
