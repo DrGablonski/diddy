@@ -13,7 +13,7 @@ import {
 } from 'folds';
 import { Direction } from 'matrix-js-sdk';
 import { useSetAtom } from 'jotai';
-import FileSaver from 'file-saver';
+import { saveAttachment } from '../../../utils/saveAttachment';
 import { EncryptedAttachmentInfo } from 'browser-encrypt-attachment';
 import { Page, PageContent, PageHeader } from '../../../components/page';
 import { useRoom } from '../../../hooks/useRoom';
@@ -168,8 +168,8 @@ function FileRow({ item, onJump }: FileRowProps) {
     setError(false);
     try {
       const { src, blob } = await load(item.mxc, item.file, item.mimeType);
-      FileSaver.saveAs(blob ?? (await downloadMedia(src)), item.name);
-      if (blob) setTimeout(() => URL.revokeObjectURL(src), 60_000);
+      if (blob) URL.revokeObjectURL(src);
+      await saveAttachment(blob ?? (await downloadMedia(src)), item.name);
     } catch {
       setError(true);
     } finally {

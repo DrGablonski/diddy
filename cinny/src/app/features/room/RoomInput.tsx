@@ -29,7 +29,6 @@ import {
   RectCords,
   Scroll,
   Text,
-  color,
   config,
   toRem,
 } from 'folds';
@@ -215,6 +214,7 @@ export const RoomInput = forwardRef<HTMLDivElement, RoomInputProps>(
       legacyUsernameColor || direct ? colorMXID(replyUserID ?? '') : replyPowerColor;
 
     const [pollOpen, setPollOpen] = useState(false);
+    const [addMenuAnchor, setAddMenuAnchor] = useState<RectCords>();
     const [uploadBoard, setUploadBoard] = useState(true);
     const [selectedFiles, setSelectedFiles] = useAtom(roomIdToUploadItemsAtomFamily(roomId));
     const uploadFamilyObserverAtom = createUploadFamilyObserverAtom(
@@ -865,15 +865,54 @@ export const RoomInput = forwardRef<HTMLDivElement, RoomInputProps>(
             )
           }
           before={
-            <details style={{ position: 'relative', alignSelf: 'center' }}>
-              <summary aria-label="Add attachment or poll" title="Add attachment or poll" style={{ cursor: 'pointer', listStyle: 'none' }}>
+            <PopOut
+              anchor={addMenuAnchor}
+              position="Top"
+              align="Start"
+              offset={10}
+              content={
+                <FocusTrap
+                  focusTrapOptions={{
+                    onDeactivate: () => setAddMenuAnchor(undefined),
+                    clickOutsideDeactivates: true,
+                  }}
+                >
+                  <Menu style={{ padding: config.space.S100 }}>
+                    <MenuItem
+                      onClick={() => {
+                        pickFile('');
+                        setAddMenuAnchor(undefined);
+                      }}
+                    >
+                      <Text size="T300">{t('composer.input.attachFile')}</Text>
+                    </MenuItem>
+                    <MenuItem
+                      onClick={() => {
+                        setAddMenuAnchor(undefined);
+                        setPollOpen(true);
+                      }}
+                    >
+                      <Text size="T300">📊 Poll</Text>
+                    </MenuItem>
+                  </Menu>
+                </FocusTrap>
+              }
+            >
+              <IconButton
+                size="300"
+                variant="SurfaceVariant"
+                fill="None"
+                radii="Pill"
+                className={css.ComposerIconButton}
+                aria-label="Add attachment or poll"
+                aria-expanded={!!addMenuAnchor}
+                onClick={(event) =>
+                  setAddMenuAnchor(addMenuAnchor ? undefined : event.currentTarget.getBoundingClientRect())
+                }
+              >
                 <Icon src={Icons.PlusCircle} />
-              </summary>
-              <div style={{ position: 'absolute', bottom: '100%', left: 0, zIndex: 10, background: color.SurfaceVariant.Container, color: color.SurfaceVariant.OnContainer, padding: 8, borderRadius: 8, display: 'grid', minWidth: 150 }}>
-                <button type="button" onClick={(e) => { pickFile('*'); e.currentTarget.closest('details')?.removeAttribute('open'); }}>Attach file</button>
-                <button type="button" onClick={(e) => { setPollOpen(true); e.currentTarget.closest('details')?.removeAttribute('open'); }}>📊 Poll</button>
-              </div>
-            </details>
+              </IconButton>
+            </PopOut>
           }
           after={
             <>
