@@ -522,7 +522,13 @@ export type SoundboardBindInfo = {
   reason?: string;
 };
 
-export type SoundboardWaitAnswer = { generation: number; seq: number; presses: number[] };
+export type SoundboardWaitAnswer = {
+  generation: number;
+  seq: number;
+  presses: number[];
+  /** the keys this window owns now (macOS shell; older shells and Electron do not send it) */
+  bound?: boolean[];
+};
 
 const num = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
@@ -556,32 +562,39 @@ export const parseWaitAnswer = (raw: unknown): SoundboardWaitAnswer | undefined 
   const presses = Array.isArray(v.presses)
     ? v.presses.filter((i): i is number => Number.isInteger(i) && (i as number) >= 0)
     : [];
-  return { generation, seq, presses };
+  const bound = Array.isArray(v.bound) ? v.bound.map((b) => b === true) : undefined;
+  return { generation, seq, presses, bound };
 };
 
 /**
- * The clips whose keys the shell handles (see `native`). The window's own keydown skips them, also
- * when the window is focused: otherwise a focused window played the clip from its keydown while
- * another window in a call, which owns the shared key, played it from the shell too (macOS reads
- * the key state and does not take the key away from the focused window).
+ * The clips whose keys the window's own keydown leaves to the shell, so exactly one window plays a
+ * key two windows in calls share (S10):
+ * - a shell that takes the key (Linux / Windows globalShortcut): every key it handles, the page
+ *   never sees them anyway;
+ * - the macOS shell, which only reads the key state: the keys another window owns. The keys this
+ *   window owns play from keydown while it is focused, as before the sweep: the shell's 30 ms poll
+ *   can miss a press shorter than that (Q12). `owned` is the newest ownership (wait answers).
  */
 export const nativeHandledClips = (
   bindings: { id: string }[],
-  info: SoundboardBindInfo
+  info: SoundboardBindInfo,
+  owned: boolean[] = info.bound
 ): Set<string> => {
   const ids = new Set<string>();
   if (info.path === 'window') return ids;
   bindings.forEach((binding, index) => {
-    if (info.native[index]) ids.add(binding.id);
+    if (info.native[index] && (info.consumes || !owned[index])) ids.add(binding.id);
   });
   return ids;
 };
 
 /**
- * Whether a press the shell reported should play a clip: always, the shell reports only keys this
- * window owns, and the keydown path leaves those keys to the shell (nativeHandledClips).
+ * Whether a press the shell reported should play a clip. The shell reports only keys this window
+ * owns. The macOS shell does not take the key, so while this window is focused its keydown has
+ * played the press already (nativeHandledClips) and the shell's report is skipped (Q12).
  */
-export const acceptNativePress = (info: SoundboardBindInfo): boolean => info.path !== 'window';
+export const acceptNativePress = (info: SoundboardBindInfo, focused = false): boolean =>
+  info.path !== 'window' && (info.consumes || !focused);
 
 /**
  * Per binding: whether its key types text in a focused text field (`isTypingHotkey`). Sent to the

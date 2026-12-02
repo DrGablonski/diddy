@@ -70,8 +70,8 @@ export function SoundboardHotkeysSync({ joined }: Props) {
       );
       if (!id || !soundboard.hasClip(id)) return;
       if (shellClips.current.has(id)) {
-        // The shell plays it in the window that owns the key: one call, even when another
-        // window in a call is focused and shares the key.
+        // The shell plays it in the window that owns the key (or takes the key itself): one
+        // call, even when another window in a call is focused and shares the key.
         evt.preventDefault();
         evt.stopPropagation();
         return;
@@ -158,7 +158,9 @@ export function SoundboardHotkeysSync({ joined }: Props) {
             await invoke('soundboard_hotkeys_wait', { after, timeoutMs: 25000 })
           );
           if (!answer || answer.generation !== info.generation || stopped) return;
-          if (!soundboard.isRecordingHotkey() && acceptNativePress(info)) {
+          // another window may have taken a shared key, or let it go (macOS shell)
+          if (answer.bound) shellClips.current = nativeHandledClips(bindings, info, answer.bound);
+          if (!soundboard.isRecordingHotkey() && acceptNativePress(info, document.hasFocus())) {
             const editingHere = editingInDocument(document);
             playableNativePresses(answer.presses, typing, editingHere).forEach((index) => {
               const binding = bindings[index];
