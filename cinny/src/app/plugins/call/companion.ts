@@ -74,15 +74,21 @@ export const useCompanion = (): CompanionSnapshot => useSyncExternalStore(subscr
 
 type Recipient = { userId: string; deviceId: string };
 
+/**
+ * Encrypts and queues a to-device message. `stillWanted` is asked again after the encryption
+ * (which can take a while): a request called off meanwhile is not sent after its `end` (Q10).
+ */
 const sendEncrypted = async (
   mx: MatrixClient,
   eventType: string,
   recipients: Recipient[],
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  stillWanted?: () => boolean
 ): Promise<void> => {
   const crypto = mx.getCrypto();
   if (!crypto) throw new Error('Encryption is not available in this session.');
   const batch = await crypto.encryptToDeviceMessages(eventType, recipients, payload);
+  if (stillWanted && !stillWanted()) return;
   await mx.queueToDevice(batch);
 };
 
@@ -191,10 +197,12 @@ export const requestCompanion = async (
       mx,
       COMPANION_REQUEST,
       recipients,
-      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media, Date.now())
+      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media, Date.now()),
+      // cancelled while it was being encrypted: it never goes out (its `end` may already have)
+      () => snapshot.requestId === requestId && snapshot.phase === 'waiting'
     );
   } catch (e) {
-    set(IDLE);
+    if (snapshot.requestId === requestId) set(IDLE);
     throw e;
   }
 };

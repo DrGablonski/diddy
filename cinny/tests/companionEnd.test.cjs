@@ -105,3 +105,18 @@ test('cancelling while waiting tells every asked device to end, and a late join 
   assert.equal(sent.filter((m) => m.confirmed).length, 0);
   assert.ok(sent.some((m) => m.end && m.to.includes('PHONE')));
 });
+
+// Q10: cancelled while the request is still being encrypted: the request must not go out after
+// its end (the phones would show a question that was called off).
+test('a request cancelled during its encryption is never sent', async () => {
+  const companion = load();
+  const { mx, sent, release } = slowClient();
+  const asking = companion.requestCompanion(mx, '!r:hs', 'Room', { camera: true, microphone: false, screen: false });
+  await new Promise((r) => setTimeout(r, 0)); // device list read, request now encrypting
+  const ending = companion.endCompanion(mx);
+  await release();
+  await asking;
+  await ending;
+  assert.equal(sent.filter((m) => m.type === 'app.diddy.call.companion.request').length, 0, 'the request is not sent');
+  assert.ok(sent.some((m) => m.end && m.to.includes('PHONE')), 'the end still goes out');
+});
