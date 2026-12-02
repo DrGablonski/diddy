@@ -318,10 +318,6 @@ struct ReceivedKeyStore {
         /// When the sender sent it (`sent_ts` of the key message, the sender's clock): the explicit
         /// generation of a key. Element Call and Diddy send it; nil for senders that do not.
         var sentTs: UInt64? = nil
-        /// How many membership changes of its device had been seen when it arrived. `sent_ts`
-        /// orders keys only within one such generation: a device clock set back between two
-        /// memberships must not make the new membership's key lose to the old one (Q6).
-        var epoch = 0
         /// Sent for an earlier membership of its device (it left, or left and joined again): it
         /// no longer counts as "their key arrived", or a lost new key would never be noticed.
         var stale = false
@@ -343,7 +339,7 @@ struct ReceivedKeyStore {
     private var nextSeq = 1
     /// Per legacy member device seen in the call: the `created_ts` of its membership (nil: not in
     /// the call), and the newest key that had arrived when that membership was first seen (`seq`).
-    private var generations: [CallDevice: (createdTs: UInt64?, firstSeq: Int, epoch: Int)] = [:]
+    private var generations: [CallDevice: (createdTs: UInt64?, firstSeq: Int)] = [:]
 
     init(limit: Int = ReceivedKeyStore.defaultLimit) { self.limit = limit }
 
@@ -351,35 +347,22 @@ struct ReceivedKeyStore {
     mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data, sentTs: UInt64? = nil) {
         let device = CallDevice(userId: userId, deviceId: deviceId)
         var entry = Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key,
-                          seq: nextSeq, sentTs: sentTs, epoch: generations[device]?.epoch ?? 0)
+                          seq: nextSeq, sentTs: sentTs)
         // The device's membership is known: a key with its own time is placed at once (one sent
         // before that membership was created is an earlier one's). Without a membership (yet),
         // or without a time, it waits for the next look.
         if sentTs != nil, let createdTs = generations[device]?.createdTs {
             entry.stale = Self.isStale(entry, createdTs: createdTs, firstSeq: nil)
         }
-        // A late key must not push out the one already there for the same slot (Q6): after a
-        // rejoin the new key of slot 0 may arrive first and the old one later.
-        if let existing = entries.first(where: { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }),
-           !Self.replaces(entry, existing) {
-            return
-        }
+        // The newest arrival takes the slot, as on main and in Element Call (round 6, Q6). Ordering
+        // by sent_ts or by membership generation dropped valid keys when a sender's clock had been
+        // set back. Limit: an old key that arrives after the new one of the same slot replaces
+        // it; LiveKit then cannot decrypt (KeyDecryption reports the identity as missing a key)
+        // and the key recovery asks for the current key again.
         entries.removeAll { $0.userId == userId && $0.deviceId == deviceId && $0.index == index }
         entries.append(entry)
         nextSeq += 1
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
-    }
-
-    /// Whether `incoming` takes the slot of `existing` (same device and slot):
-    /// - a key of an earlier membership never replaces one of the current membership;
-    /// - within one membership generation (no change of the device's membership seen between the
-    ///   two arrivals) and with both times known, a key sent earlier never replaces one sent later;
-    /// - otherwise the newest arrival wins, as on main and in Element Call: across an observed
-    ///   leave and rejoin the newer generation's key wins, whatever the sender's clock said (Q6).
-    static func replaces(_ incoming: Entry, _ existing: Entry) -> Bool {
-        if incoming.stale, !existing.stale { return false }
-        if incoming.epoch == existing.epoch, let new = incoming.sentTs, let old = existing.sentTs, new < old { return false }
-        return true
     }
 
     /// Whether a key belongs to an earlier membership of its device than the one with `createdTs`
@@ -412,14 +395,13 @@ struct ReceivedKeyStore {
                 where entries[position].userId == device.userId && entries[position].deviceId == device.deviceId {
                 entries[position].stale = Self.isStale(entries[position], createdTs: now, firstSeq: seen?.firstSeq)
             }
-            generations[device] = (now, newest, (seen?.epoch ?? 0) + 1)
+            generations[device] = (now, newest)
         }
     }
 
-    /// The keys to set now (each identity once per key, oldest key first), marked as set. A key of
-    /// an earlier membership is set only into a slot that holds no key of the current membership
-    /// for that identity (Q6): it may still decrypt when a sender's clock is far off, but it never
-    /// replaces a valid one. It does not count in `keysFrom`.
+    /// The keys to set now (each identity once per key, oldest key first), marked as set. Every
+    /// key is set, also one taken for an earlier membership's (the slot holds the newest arrival;
+    /// a sender's clock may be off); such a key only does not count in `keysFrom`.
     mutating func installs(legacyMembers: Set<CallDevice>, liveKit: Set<String>) -> [Install] {
         var result: [Install] = []
         for position in entries.indices {
@@ -430,23 +412,13 @@ struct ReceivedKeyStore {
                 legacyMember: legacyMembers.contains(device), liveKit: liveKit
             )
             for identity in identities where !entry.installedFor.contains(identity) {
-                let slot = SlotKey(identity: identity, index: entry.index)
-                if entry.stale, let held = slots[slot], !held.stale, held.seq != entry.seq { continue }
                 entries[position].installedFor.insert(identity)
-                slots[slot] = (entry.seq, entry.stale)
                 result.append(Install(identity: identity, index: entry.index, key: entry.key))
             }
         }
         return result
     }
 
-    private struct SlotKey: Hashable {
-        let identity: String
-        let index: Int32
-    }
-
-    /// What was set last per LiveKit identity and slot: which entry, and whether it was stale then.
-    private var slots: [SlotKey: (seq: Int, stale: Bool)] = [:]
 
     /// Every identity a key of its current membership has been set for.
     var keysFrom: Set<String> {

@@ -78,6 +78,11 @@ final class CompanionService: ObservableObject {
                 DiagLog.shared.write("companion: ignored a request (not from an own device, or not encrypted)")
                 return
             }
+            // The computer called it off already: its end can overtake the request (Q10).
+            guard !isCancelled(request.id) else {
+                DiagLog.shared.write("companion: ignored a request the computer had already called off")
+                return
+            }
             let offer = Pending(accountId: account.id, request: request)
             // a late sync can bring a request the computer gave up on long ago
             guard !offer.expired else {
