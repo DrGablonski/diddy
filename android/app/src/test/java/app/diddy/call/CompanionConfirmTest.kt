@@ -64,4 +64,43 @@ class CompanionConfirmTest {
         assertEquals("the latest switch wins", CompanionProtocol.Media(camera = true, microphone = false, screen = false), C.startMedia(requested, wish))
         assertEquals("a confirmation alone changes nothing", wish, wish.merge(CompanionProtocol.Control("r", null, null, end = false, confirmed = true)))
     }
+
+    @Test fun aLocalDeafenOrChoiceDuringTheWaitWins() {
+        // The computer confirms a request with the microphone; you deafened on the phone meanwhile.
+        val start = C.startMedia(CompanionProtocol.Media(camera = false, microphone = true, screen = false), null)
+        val wished = C.startMicrophone(start.microphone, localChoice = null)
+        assertTrue(wished)
+        assertFalse("the deafen stays: no voice", CallRules.microphoneWanted(muted = !wished, deafened = true))
+        // Your own tap on this phone during the wait beats the request and the computer's switch.
+        val desk = CompanionProtocol.Wish(microphone = true)
+        assertFalse(C.startMicrophone(C.startMedia(CompanionProtocol.Media(false, true, false), desk).microphone, localChoice = false))
+        assertTrue(C.startMicrophone(false, localChoice = true))
+    }
+
+    @Test fun theWishIsKeptWithoutPermissionAndOpensWhenItComes() {
+        // Confirmed while Android's permission dialog is still open: the wish is stored anyway.
+        val wished = C.startMicrophone(true, localChoice = null)
+        val wanted = CallRules.microphoneWanted(muted = !wished, deafened = false)
+        assertTrue(wanted)
+        assertFalse("no permission yet: closed", CallRules.voiceOpen(wanted && false, trackOn = false))
+        assertTrue("permission granted: the same wish opens it", CallRules.voiceOpen(wanted && true, trackOn = true))
+    }
+
+    @Test fun theCameraFollowsTheNewestTargetNotAStaleOne() = kotlinx.coroutines.test.runTest {
+        // The start wants the camera off; while that switch runs, the computer turns it on.
+        var camera = true
+        var target: Boolean? = false
+        val switches = mutableListOf<Boolean>()
+        CallRules.reconcile(target = { target }, current = { camera }) {
+            camera = !camera
+            switches += camera
+            if (switches.size == 1) target = true
+        }
+        assertEquals("on again: the command that came meanwhile wins", listOf(false, true), switches)
+        assertTrue(camera)
+        // A switch that changes nothing (no permission) stops instead of looping.
+        var tries = 0
+        CallRules.reconcile(target = { true }, current = { false }) { tries++ }
+        assertEquals(1, tries)
+    }
 }

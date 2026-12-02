@@ -93,41 +93,72 @@ class MembershipWriterTest {
         assertTrue(leave.exceptionOrNull() is MembershipWriter.TimedOut)
     }
 
-    @Test fun aLateLeaveOfTheOldCallMakesTheNewOneCheckItsMembership() = runTest {
+    /** The state key as the homeserver has it: the content of the last PUT it applied. */
+    private class Server {
+        var state = ""
+        val log = mutableListOf<String>()
+        fun put(content: String) {
+            state = content
+            log += content
+        }
+    }
+
+    @Test fun aLateLeaveOfTheOldCallIsFollowedByTheNewJoinAgain() = runTest {
         val roomId = newRoom()
+        val server = Server()
         val old = MembershipWriter.token(roomId, "_@me:x_D_m.call")
-        MembershipWriter.write(old) { "old join" }
-        val oldLeaveReturns = CompletableDeferred<Unit>()
+        MembershipWriter.write(old, background = this) { server.put("A join") }
+        val oldLeaveArrives = CompletableDeferred<Unit>()
         // The old call's {} hangs past the timeout; the hang-up goes on regardless.
-        val leave = runCatching { MembershipWriter.leave(old, alsoIfUnwritten = true, timeoutMs = 1_000, background = this) { oldLeaveReturns.await() } }
+        val leave = runCatching {
+            MembershipWriter.leave(old, alsoIfUnwritten = true, timeoutMs = 1_000, background = this) { oldLeaveArrives.await(); server.put("{}") }
+        }
         assertTrue(leave.exceptionOrNull() is MembershipWriter.TimedOut)
         // A companion call joins the same room right after; its join is stored first.
         val rejoin = MembershipWriter.token(roomId, "_@me:x_D_m.call")
-        var checks = 0
-        rejoin.onDisplaced = { checks++ }
-        MembershipWriter.write(rejoin) { "new join" }
-        testScheduler.runCurrent()
-        assertEquals("nothing known yet", 0, checks)
-        // Now the old {} returns: it may have cleared the new membership.
-        oldLeaveReturns.complete(Unit)
-        testScheduler.runCurrent()
-        assertEquals(1, checks)
+        MembershipWriter.write(rejoin, background = this) { server.put("B join") }
+        assertEquals("B join", server.state)
+        // Now the old {} lands and clears it; once it returned, B's membership is written again.
+        oldLeaveArrives.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("A join", "B join", "{}", "B join"), server.log)
+        assertEquals("B join", server.state)
     }
 
-    @Test fun aLateLeaveWithNobodyAfterItChecksNothing() = runTest {
+    @Test fun aLateMembershipWriteAfterHangUpIsClearedAgain() = runTest {
         val roomId = newRoom()
-        val old = MembershipWriter.token(roomId, "_@me:x_D_m.call")
-        var checks = 0
-        old.onDisplaced = { checks++ }
-        MembershipWriter.write(old) { "join" }
-        val returns = CompletableDeferred<Unit>()
-        runCatching { MembershipWriter.leave(old, alsoIfUnwritten = true, timeoutMs = 1_000, background = this) { returns.await() } }
-        returns.completeExceptionally(java.io.IOException("lost"))
-        testScheduler.runCurrent()
-        assertEquals(0, checks)
-        assertTrue(CallRules.membershipCleared(emptyMap()))
-        assertTrue(CallRules.membershipCleared(null))
-        assertFalse(CallRules.membershipCleared(mapOf("application" to "m.call")))
-        assertFalse("a newer call that has left again", CallRules.repairAfterStrayLeave(ownerIsLeaver = false, ownerLeft = true))
+        val server = Server()
+        val call = MembershipWriter.token(roomId, "_@me:x_D_m.call")
+        MembershipWriter.write(call, background = this) { server.put("B join") }
+        // A membership write (key recovery, a refresh) is on its way and times out.
+        val lateWriteArrives = CompletableDeferred<Unit>()
+        val write = runCatching {
+            MembershipWriter.write(call, timeoutMs = 1_000, background = this) { lateWriteArrives.await(); server.put("B join again") }
+        }
+        assertTrue(write.exceptionOrNull() is MembershipWriter.TimedOut)
+        // Hung up: the {} goes out after the queue is free.
+        MembershipWriter.markLeft(call)
+        assertTrue(MembershipWriter.leave(call, alsoIfUnwritten = false, background = this) { server.put("{}") })
+        assertEquals("{}", server.state)
+        // The homeserver applies the late write after the {}: the call shows up again ...
+        lateWriteArrives.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        // ... until the newest intent, the {}, is written once more.
+        assertEquals(listOf("B join", "{}", "B join again", "{}"), server.log)
+        assertEquals("{}", server.state)
+    }
+
+    @Test fun aLateRequestThatWasTheNewestWritesNothingMore() = runTest {
+        val roomId = newRoom()
+        val server = Server()
+        val call = MembershipWriter.token(roomId, "_@me:x_D_m.call")
+        val arrives = CompletableDeferred<Unit>()
+        runCatching { MembershipWriter.write(call, timeoutMs = 1_000, background = this) { arrives.await(); server.put("join") } }
+        arrives.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("join"), server.log)
+        assertTrue(CallRules.rewriteNewest(endedSeq = 1, newestSeq = 2, newestIsLeave = true, newestLeft = true))
+        assertFalse("its {} follows", CallRules.rewriteNewest(endedSeq = 1, newestSeq = 2, newestIsLeave = false, newestLeft = true))
+        assertFalse(CallRules.rewriteNewest(endedSeq = 2, newestSeq = 2, newestIsLeave = false, newestLeft = false))
     }
 }
