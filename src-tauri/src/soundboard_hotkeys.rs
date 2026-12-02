@@ -1,6 +1,8 @@
 //! Opt-in soundboard shortcuts on macOS. Like agent_voice_wait, this reads CoreGraphics' hardware
-//! key state without an event tap or accessibility permission. A binding exists only during a call;
-//! the page ignores native presses while focused, since the keydown already reached the page.
+//! key state without an event tap or accessibility permission. A binding exists only during a call.
+//! The key is not taken from the focused window: there the page plays the keys this window owns
+//! from keydown (a press shorter than one poll is never lost) and ignores this poll's presses,
+//! while keys another window owns are left to that window's poll (Q12, one window plays).
 //!
 //! Every window (connection) has its own bindings, keyed by its label: a call in a second window
 //! must not replace the first window's shortcuts, and one window's cleanup must not clear the
@@ -44,6 +46,9 @@ pub struct WaitAnswer {
     generation: u64,
     seq: u64,
     presses: Vec<usize>,
+    /// the keys this window owns now (another window may have bound one later, or let go): the
+    /// focused page plays its own keys from keydown and leaves the others to their owner (Q12)
+    bound: Vec<bool>,
 }
 
 /// The bindings of one window.
@@ -126,8 +131,8 @@ impl Registry {
             Some(binding) if binding.generation == generation => {
                 binding.keys.iter().map(|key| key.as_ref().is_some_and(|k| self.owns(label, k))).collect()
             }
-            Some(binding) => return WaitAnswer { generation: binding.generation, seq: binding.seq, presses: Vec::new() },
-            None => return WaitAnswer { generation: 0, seq: 0, presses: Vec::new() },
+            Some(binding) => return WaitAnswer { generation: binding.generation, seq: binding.seq, presses: Vec::new(), bound: Vec::new() },
+            None => return WaitAnswer { generation: 0, seq: 0, presses: Vec::new(), bound: Vec::new() },
         };
         let typing_now = !self.editing.is_empty();
         let binding = self.windows.get_mut(label).expect("checked above");
@@ -144,7 +149,7 @@ impl Registry {
         if !presses.is_empty() {
             binding.seq += 1;
         }
-        WaitAnswer { generation: binding.generation, seq: binding.seq, presses }
+        WaitAnswer { generation: binding.generation, seq: binding.seq, presses, bound: owned }
     }
 
     fn generation_of(&self, label: &str) -> u64 {
@@ -230,16 +235,20 @@ pub async fn soundboard_hotkeys_wait(window: tauri::Window, after: u64, timeout_
         let start = Instant::now();
         let limit = Duration::from_millis(timeout_ms.unwrap_or(25_000).min(25_000));
         let generation = state().lock().unwrap_or_else(|e| e.into_inner()).generation_of(&label);
+        let mut owned: Option<Vec<bool>> = None;
         loop {
             let result = state().lock().unwrap_or_else(|e| e.into_inner()).poll(&label, generation, native::pressed);
-            if generation == 0 || result.generation != generation || !result.presses.is_empty() || result.seq > after || start.elapsed() >= limit { return result; }
+            // the ownership changed while waiting: the page must know which keys it plays (Q12)
+            let moved = owned.as_ref().is_some_and(|o| *o != result.bound);
+            if generation == 0 || result.generation != generation || !result.presses.is_empty() || result.seq > after || moved || start.elapsed() >= limit { return result; }
+            owned.get_or_insert_with(|| result.bound.clone());
             std::thread::sleep(Duration::from_millis(30));
         }
     }).await.unwrap_or_else(|_| {
         let lock = state().lock().unwrap_or_else(|e| e.into_inner());
         let generation = lock.generation_of(&fallback);
         let seq = lock.windows.get(&fallback).map_or(0, |b| b.seq);
-        WaitAnswer { generation, seq, presses: Vec::new() }
+        WaitAnswer { generation, seq, presses: Vec::new(), bound: Vec::new() }
     })
 }
 
@@ -301,6 +310,19 @@ mod tests {
         reg.forget("conn-2");
         board.set("KeyA", true);
         assert_eq!(reg.poll("main", again.generation, board.pressed()).presses, vec![0]);
+    }
+
+    #[test]
+    fn every_answer_tells_which_keys_the_window_owns_now() {
+        let board = Keyboard::new();
+        let mut reg = Registry::default();
+        let first = reg.bind("main", vec![Some(key("KeyA"))], Vec::new(), board.pressed());
+        assert_eq!(reg.poll("main", first.generation, board.pressed()).bound, vec![true]);
+        // another window binds the same key later: it owns it now
+        reg.bind("conn-2", vec![Some(key("KeyA"))], Vec::new(), board.pressed());
+        assert_eq!(reg.poll("main", first.generation, board.pressed()).bound, vec![false]);
+        reg.forget("conn-2");
+        assert_eq!(reg.poll("main", first.generation, board.pressed()).bound, vec![true]);
     }
 
     #[test]
