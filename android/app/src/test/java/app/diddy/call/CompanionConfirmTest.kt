@@ -54,82 +54,116 @@ class CompanionConfirmTest {
             C.joinGate(true, confirmedAt = joinedAt + C.CONFIRM_WAIT_MS - 1, cancelled = false, deadline = 0, wallNow = 5, joinedAt = joinedAt, now = late + 200))
     }
 
-    @Test fun switchesDuringTheWaitApplyAtTheStart() {
-        val requested = CompanionProtocol.Media(camera = true, microphone = true, screen = false)
-        assertEquals("nothing switched", requested, C.startMedia(requested, null))
-        var wish = CompanionProtocol.Wish()
-        wish = wish.merge(CompanionProtocol.Control("r", microphone = false, camera = null, end = false))
-        wish = wish.merge(CompanionProtocol.Control("r", microphone = null, camera = false, end = false))
-        wish = wish.merge(CompanionProtocol.Control("r", microphone = null, camera = true, end = false))
-        assertEquals("the latest switch wins", CompanionProtocol.Media(camera = true, microphone = false, screen = false), C.startMedia(requested, wish))
-        assertEquals("a confirmation alone changes nothing", wish, wish.merge(CompanionProtocol.Control("r", null, null, end = false, confirmed = true)))
+    /** Confirmed (or an older computer), the permission given: what LiveKit is brought to. */
+    private fun CallRules.MediaWishes.afterGoAhead() = microphoneTarget(mediaAllowed = true, permission = true) to cameraTarget(mediaAllowed = true, permission = true)
+
+    @Test fun nothingStartsBeforeTheGoAheadWhateverIsWished() {
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = true) }
+        assertFalse(media.microphoneTarget(mediaAllowed = false, permission = true))
+        assertFalse(media.cameraTarget(mediaAllowed = false, permission = true))
+        assertEquals(true to true, media.afterGoAhead())
     }
 
-    @Test fun aLocalDeafenOrChoiceDuringTheWaitWins() {
-        // The computer confirms a request with the microphone; you deafened on the phone meanwhile.
-        val start = C.startMedia(CompanionProtocol.Media(camera = false, microphone = true, screen = false), null)
-        val wished = C.startMicrophone(start.microphone, localChoice = null)
-        assertTrue(wished)
-        assertFalse("the deafen stays: no voice", CallRules.microphoneWanted(muted = !wished, deafened = true))
-        // Your own tap on this phone during the wait beats the request and the computer's switch.
-        val desk = CompanionProtocol.Wish(microphone = true)
-        assertFalse(C.startMicrophone(C.startMedia(CompanionProtocol.Media(false, true, false), desk).microphone, localChoice = false))
-        assertTrue(C.startMicrophone(false, localChoice = true))
+    @Test fun inputsCountInTheOrderTheyCome() {
+        // Q3: during the wait you turn the camera off here, then the computer turns it on.
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = true) }
+        media.tapCamera()
+        assertFalse(media.camera)
+        media.wantCamera(true)
+        assertTrue("the button shows the newer command", media.camera)
+        assertTrue("at the go-ahead the newer command wins", media.afterGoAhead().second)
+        // And the other way round: the computer first, your tap after it.
+        val other = CallRules.MediaWishes().also { it.request(microphone = true, camera = false) }
+        other.wantCamera(true)
+        other.tapCamera()
+        assertFalse(other.afterGoAhead().second)
+    }
+
+    @Test fun theRequestCountsOnlyBeforeAnyOtherInput() {
+        val media = CallRules.MediaWishes()
+        media.tapMicrophone()
+        media.request(microphone = true, camera = true)
+        assertFalse("your tap came first", media.microphone)
+        assertFalse(media.camera)
+    }
+
+    @Test fun aDeafenDuringTheWaitWinsOverTheRequest() {
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = false) }
+        media.deafen(true)
+        assertFalse("deafened: shown off", media.microphoneShown)
+        assertFalse("no voice at the go-ahead", media.afterGoAhead().first)
+        // Only a tap here (Unmute) turns it on again.
+        media.wantMicrophone(true)
+        assertFalse(media.deafened)
+        assertTrue(media.afterGoAhead().first)
+    }
+
+    @Test fun theComputerNeverLiftsADeafenOnThePhone() {
+        val media = CallRules.MediaWishes().also { it.request(microphone = false, camera = false) }
+        media.deafen(true)
+        // The computer turns the microphone on, during the wait or after the go-ahead.
+        media.remoteMicrophone(true)
+        assertTrue("still deafened", media.deafened)
+        assertTrue("the wish is kept", media.microphone)
+        assertFalse("shown off", media.microphoneShown)
+        assertFalse("no voice", media.afterGoAhead().first)
+        // Undeafen here: now the computer's wish opens it.
+        media.deafen(false)
+        assertTrue(media.afterGoAhead().first)
+        // A muted phone too: the computer's "on" wins only as a wish, deafen still decides.
+        media.deafen(true)
+        media.remoteMicrophone(false)
+        media.remoteMicrophone(true)
+        assertFalse(media.afterGoAhead().first)
     }
 
     @Test fun theWishIsKeptWithoutPermissionAndOpensWhenItComes() {
-        // Confirmed while Android's permission dialog is still open: the wish is stored anyway.
-        val wished = C.startMicrophone(true, localChoice = null)
-        val wanted = CallRules.microphoneWanted(muted = !wished, deafened = false)
-        assertTrue(wanted)
-        assertFalse("no permission yet: closed", CallRules.voiceOpen(wanted && false, trackOn = false))
-        assertTrue("permission granted: the same wish opens it", CallRules.voiceOpen(wanted && true, trackOn = true))
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = false) }
+        assertFalse("no permission yet: closed", media.microphoneTarget(mediaAllowed = true, permission = false))
+        assertTrue("permission granted: the same wish opens it", media.microphoneTarget(mediaAllowed = true, permission = true))
     }
 
-    @Test fun theCameraFollowsTheNewestTargetNotAStaleOne() = kotlinx.coroutines.test.runTest {
-        // The start wants the camera off; while that switch runs, the computer turns it on.
-        var camera = true
-        var target: Boolean? = false
+    @Test fun theMicButtonSwitchesTheWishNotTheTrack() {
+        // Q6: confirmed, the wish is on, LiveKit still publishes (the track is off). Tapping the
+        // button shown as on turns the wish off; tapping again before the go-ahead too.
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = false) }
+        assertTrue(media.microphoneShown)
+        assertFalse(media.tapMicrophone())
+        assertFalse("no voice after the publish", media.afterGoAhead().first)
+        // On and off again while waiting: off.
+        val waiting = CallRules.MediaWishes().also { it.request(microphone = false, camera = false) }
+        waiting.tapMicrophone()
+        waiting.tapMicrophone()
+        assertFalse(waiting.microphone)
+    }
+
+    @Test fun aTapDuringThePublishIsAppliedAfterIt() = kotlinx.coroutines.test.runTest {
+        // The routine starts the microphone; while LiveKit publishes, you tap it off.
+        val media = CallRules.MediaWishes().also { it.request(microphone = true, camera = false) }
+        var trackOn = false
         val switches = mutableListOf<Boolean>()
-        CallRules.reconcile(target = { target }, current = { camera }) {
-            camera = !camera
-            switches += camera
-            if (switches.size == 1) target = true
+        CallRules.reconcile(target = { media.microphoneTarget(mediaAllowed = true, permission = true) }, current = { trackOn }) {
+            trackOn = !trackOn
+            switches += trackOn
+            if (switches.size == 1) media.tapMicrophone()
         }
-        assertEquals("on again: the command that came meanwhile wins", listOf(false, true), switches)
-        assertTrue(camera)
+        assertEquals("published, then taken back at once", listOf(true, false), switches)
+        // Same for the camera: on here, then the computer says on and off during the slow start.
+        var cameraOn = false
+        media.tapCamera()
+        var calls = 0
+        CallRules.reconcile(target = { media.cameraTarget(mediaAllowed = true, permission = true) }, current = { cameraOn }) {
+            cameraOn = !cameraOn
+            if (++calls == 1) {
+                media.wantCamera(true)
+                media.wantCamera(false)
+            }
+        }
+        assertFalse("the newest command, off, wins", cameraOn)
         // A switch that changes nothing (no permission) stops instead of looping.
         var tries = 0
         CallRules.reconcile(target = { true }, current = { false }) { tries++ }
         assertEquals(1, tries)
-    }
-
-    @Test fun theMicButtonSwitchesTheStoredWishWhileWaiting() {
-        // The request has no microphone; you tap the button on, then off again before `confirmed`.
-        var choice: Boolean? = null
-        repeat(2) {
-            val shown = C.waitingMicrophone(requested = false, localChoice = choice, deafened = false)
-            choice = !shown
-        }
-        assertEquals(false, choice)
-        assertFalse("nothing goes out at the go-ahead", C.startMicrophone(false, choice))
-        assertFalse("deafened: shown off", C.waitingMicrophone(requested = true, localChoice = null, deafened = true))
-    }
-
-    @Test fun anOlderLocalTapNeverOverridesANewerCommand() = kotlinx.coroutines.test.runTest {
-        // You turn the camera on here (the target is set before anything suspends); during the
-        // slow start the computer turns it on, then off.
-        var camera = false
-        var target: Boolean? = true
-        var calls = 0
-        CallRules.reconcile(target = { target }, current = { camera }) {
-            camera = !camera
-            if (++calls == 1) {
-                target = true
-                target = false
-            }
-        }
-        assertFalse("the newest command, off, wins", camera)
     }
 
     @Test fun aRequestWhoseEndOvertookItIsNotOffered() {

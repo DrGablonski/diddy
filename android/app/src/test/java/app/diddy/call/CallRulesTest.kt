@@ -51,9 +51,8 @@ class CallRulesTest {
         // Deafened during "Connecting…", muted, or the computer's camera only: never opened.
         assertFalse(CallRules.microphoneWanted(muted = false, deafened = true))
         assertFalse(CallRules.microphoneWanted(muted = true, deafened = false))
-        assertTrue(CallRules.mutedAtJoin(companionMicrophone = false))
-        assertFalse(CallRules.mutedAtJoin(companionMicrophone = true))
-        assertFalse(CallRules.mutedAtJoin(companionMicrophone = null))
+        // The computer's camera only: the request starts the microphone off.
+        assertFalse(CallRules.MediaWishes().also { it.request(microphone = false, camera = true) }.microphoneShown)
         // The voice opens only when wanted and the track really went on.
         assertTrue(CallRules.voiceOpen(wanted = true, trackOn = true))
         assertFalse(CallRules.voiceOpen(wanted = true, trackOn = false))

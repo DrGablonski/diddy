@@ -90,14 +90,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         private set
     var microphoneOn by mutableStateOf(true)
         private set
-    private var deafenedState by mutableStateOf(false)
-    var deafened: Boolean
-        get() = deafenedState
-        private set(value) {
-            deafenedState = value
-            // The voice stops at the next buffer, before any track change (CallRules.VoiceSwitch).
-            voiceSwitch.wanted = microphoneWanted
-        }
+    /** The one microphone wish, camera target and deafen of this call (CallRules.MediaWishes). */
+    private val media = CallRules.MediaWishes()
+    val deafened: Boolean get() = media.deafened
     var cameraOn by mutableStateOf(false)
         private set
     var screenSharing by mutableStateOf(false)
@@ -123,9 +118,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     var companion: CompanionRole? = null
         set(value) {
             field = value
-            // As the computer's camera only, the microphone starts muted (a wish, not a track state).
-            microphoneMuted = CallRules.mutedAtJoin(value?.media?.microphone)
-            if (!microphoneReady) microphoneOn = microphoneWanted
+            // The request's microphone and camera, unless something newer was set already.
+            if (value != null) media.request(microphone = value.media.microphone, camera = value.media.camera)
+            wishChanged()
         }
     /** The phone leaves as the computer's camera; the message says why when it is not "the computer left". */
     var onCompanionComputerGone: ((String?) -> Unit)? = null
@@ -147,15 +142,6 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      * camera, microphone or screen starts, and its buttons switch nothing.
      */
     private var companionMediaStarted = false
-    /** Your own microphone choice on this phone while it waited for the computer (wins at the start). */
-    private var localMicrophoneChoice by mutableStateOf<Boolean?>(null)
-    /**
-     * The camera the computer (or you, on this phone) wants now. Switching it suspends, and a newer
-     * command may come meanwhile: the camera is brought to this target after every change
-     * (reconcileCompanionCamera), never to a value read before.
-     */
-    private var companionCameraTarget by mutableStateOf<Boolean?>(null)
-    private val cameraMutex = Mutex()
     private var companionSent: CompanionProtocol.Media? = null
     private var companionSendJob: Job? = null
 
@@ -203,17 +189,12 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     private var eventsJob: Job? = null
     private var refreshJob: Job? = null
     private var ringTimeout: Job? = null
-    /** You muted (or the computer did, or this phone is its camera only). Deafen is separate. */
-    private var microphoneMuted = false
-        set(value) {
-            field = value
-            voiceSwitch.wanted = microphoneWanted
-        }
-    /** connect() got to where the microphone may start; before that only the wish changes. */
+    /** connect() got to where microphone and camera may start; before that only the wishes change. */
     private var microphoneReady = false
-    private val microphoneMutex = Mutex()
-    private val microphoneWanted get() = CallRules.microphoneWanted(microphoneMuted, deafened)
-    /** Closed until the microphone is really on and wanted (syncMicrophone), and at once when unwanted. */
+    /** One routine at a time brings LiveKit to the wishes (reconcileMedia). */
+    private val mediaMutex = Mutex()
+    private val microphoneWanted get() = media.microphoneShown
+    /** Closed until the microphone is really on and wanted (reconcileMedia), and at once when unwanted. */
     private val voiceSwitch = CallRules.VoiceSwitch()
     private val voiceGate = VoiceGate(voiceSwitch)
     init {
@@ -297,7 +278,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         liveKitRoom.connect(sfu.first, sfu.second, ConnectOptions(autoSubscribe = false))
         ensureOpen()
         if (encrypted) keyProvider.install(localKeyIdentity, ownKeyIndex, ownKey)
-        // The voice gate sits on the microphone before any track can start (syncMicrophone).
+        // The voice gate sits on the microphone before any track can start (reconcileMedia).
         attachSoundboard()
         applySpeaker()
         // Whoever is in the call already: their shares start silent, deafen and own devices apply.
@@ -316,9 +297,8 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         // Read now, not at join time: the permission may have been granted meanwhile. The wish
         // (muted, deafened during "Connecting…", the computer's camera only) decides, not this call.
         // Too late for the computer (it stopped waiting or called it off): the microphone stays off.
-        if (!mediaMayStart()) microphoneMuted = true
         microphoneReady = true
-        syncMicrophone()
+        reconcileMedia()
         ensureOpen()
         connected = true
         state = "Voice connected"
@@ -401,64 +381,31 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     // MARK: Controls
 
-    /**
-     * What the microphone button shows. While waiting for the computer's go-ahead nothing runs, so
-     * the button shows (and switches) the stored wish that will apply then (CompanionProtocol
-     * .waitingMicrophone); otherwise whether the voice really goes out.
-     */
-    val microphoneButtonOn: Boolean
-        get() = waitingMedia()?.let { CompanionProtocol.waitingMicrophone(it.microphone, localMicrophoneChoice, deafened) } ?: microphoneOn
+    /** What the microphone button shows and switches: the wish (CallRules.MediaWishes), never the track. */
+    val microphoneButtonOn: Boolean get() = media.microphoneShown
 
-    /** The camera button, likewise: the target that applies at the go-ahead while waiting. */
-    val cameraButtonOn: Boolean
-        get() = waitingMedia()?.let { companionCameraTarget ?: it.camera } ?: cameraOn
-
-    /** While waiting for the computer's go-ahead: what the request and its latest switches ask for. */
-    private fun waitingMedia(): CompanionProtocol.Media? {
-        val role = companion ?: return null
-        if (!awaitingComputer) return null
-        return CompanionProtocol.startMedia(role.media, CompanionService.wish(role))
-    }
+    /** What the camera button shows and switches: the target, never the track. */
+    val cameraButtonOn: Boolean get() = media.camera
 
     suspend fun toggleMicrophone(allowed: Boolean) {
-        val enable = !microphoneButtonOn
+        val enable = !media.microphoneShown
         if (enable && !allowed) {
             lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
             return
         }
-        if (waitingMedia() != null) {
-            // Only the wish: capture stays blocked until the computer's `confirmed` (mediaMayStart),
-            // where this choice wins (startCompanion). Unmute lifts a deafen as usual.
-            localMicrophoneChoice = enable
-            if (enable && deafened) {
-                deafened = false
-                applyVolumes()
-            }
-            refreshMembers()
-            return
-        }
-        setMicrophoneWish(enable)
+        media.wantMicrophone(enable)
+        wishChanged()
+        // Unmute lifts a deafen.
+        applyVolumes()
         if (connected) Sounds.play(if (enable) Sound.UNMUTE else Sound.MUTE)
+        reconcileMedia()
         refreshMembers()
     }
 
-    /** Your choice for the microphone, kept apart from the track; closes at once, opens via syncMicrophone. */
-    private suspend fun setMicrophoneWish(on: Boolean) {
-        microphoneMuted = !on
-        if (on && deafened) {
-            deafened = false
-            applyVolumes()
-        }
-        wishChanged()
-        syncMicrophone()
-    }
-
-    /** The voice stops the moment you no longer want it, even while a track change is pending. */
+    /** The voice stops the moment it is no longer wanted, even while a track change is pending. */
     private fun wishChanged() {
         voiceSwitch.wanted = microphoneWanted
         if (!microphoneWanted) voiceSwitch.opened = false
-        // While joining, the button shows the wish; connect() applies it.
-        if (!microphoneReady) microphoneOn = microphoneWanted
     }
 
     /**
@@ -496,11 +443,11 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     }
 
     suspend fun toggleDeafen() {
-        deafened = !deafened
+        media.deafen(!media.deafened)
+        wishChanged()
         applyVolumes()
         Sounds.play(if (deafened) Sound.DEAFEN else Sound.UNDEAFEN)
-        wishChanged()
-        syncMicrophone()
+        reconcileMedia()
         refreshMembers()
     }
 
@@ -519,36 +466,22 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         handler.selectDevice(wanted)
     }
 
-    /**
-     * Your camera tap. As the computer's camera, a tap is a target like the computer's commands:
-     * set before anything suspends and brought about by the same routine (reconcileCompanionCamera),
-     * so an older tap never overrides a newer command.
-     */
+    /** Your camera tap: switches the target (CallRules.MediaWishes); LiveKit follows (reconcileMedia). */
     suspend fun toggleCamera(allowed: Boolean) {
-        if (companion != null) {
-            val enable = !cameraButtonOn
-            if (enable && !allowed) {
-                lastError = "Camera access is off. Allow it for Diddy in Android's settings."
-                return
-            }
-            companionCameraTarget = enable
-            // While waiting for the go-ahead only the target changes; it applies then (startCompanion).
-            if (waitingMedia() == null) reconcileCompanionCamera()
-            return
-        }
-        switchCamera(allowed)
-    }
-
-    private suspend fun switchCamera(allowed: Boolean) {
-        if (!cameraOn && !allowed) {
+        val enable = !media.camera
+        if (enable && !allowed) {
             lastError = "Camera access is off. Allow it for Diddy in Android's settings."
             return
         }
-        val enable = !cameraOn
-        if (enable && startTooLate("camera")) return
+        media.wantCamera(enable)
+        reconcileMedia()
+        refreshMembers()
+    }
+
+    /** One camera switch; the publish can outlast the computer's wait or its `end`: then it is taken back. */
+    private suspend fun switchCamera(enable: Boolean) {
         try {
             liveKitRoom.localParticipant.setCameraEnabled(enable)
-            // The publish can outlast the computer's wait or its `end`: take it back at once.
             if (enable && startTooLate("camera")) {
                 runCatching { liveKitRoom.localParticipant.setCameraEnabled(false) }
                 refreshMembers()
@@ -641,14 +574,14 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         appSoundProbe = probe
         applyCaptureOptions()
         // A muted microphone keeps its track on now, with only the voice silenced.
-        syncMicrophone()
+        reconcileMedia()
         // The sound needs the microphone track carrying it. Without that track (never started,
         // e.g. joined without permission and deafened since) nothing would be sent; the voice
         // stays gated either way.
         val publication = liveKitRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
         if (screenAudio !== capturer || publication?.track == null || publication.muted) {
             if (screenAudio === capturer) stopAppAudio() else if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { capturer.releaseAudioResources() }
-            if (!closed) syncMicrophone()
+            if (!closed) reconcileMedia()
             lastError = "App sound is not shared: it goes out with your microphone, which is not running. Turn the microphone on once, then share again."
             DiagLog.write("call: app sound not shared, no microphone track")
             return
@@ -681,7 +614,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         stopAppAudio()
         lastError = "App sound is not shared: Android did not let Diddy record it. Only the screen is shared."
         // Without app sound a muted microphone is a muted track again.
-        scope.launch { syncMicrophone() }
+        scope.launch { reconcileMedia() }
     }
 
     /** Ends app sound; the voice gate stays as it is, so a muted microphone stays silent. */
@@ -700,7 +633,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
         if (!screenSharing) return
         stopAppAudio()
         // Without app sound a muted microphone is a muted track again.
-        if (!closed) syncMicrophone()
+        if (!closed) reconcileMedia()
         runCatching { liveKitRoom.localParticipant.setScreenShareEnabled(false) }
         screenSharing = false
         Sounds.play(Sound.SCREEN_SHARE_STOPPED)
@@ -848,7 +781,7 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     suspend fun microphonePermissionGranted() {
         if (closed) return
         if (lastError?.startsWith("Microphone access is off") == true) lastError = null
-        syncMicrophone()
+        reconcileMedia()
         refreshMembers()
     }
 
@@ -858,16 +791,36 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
      * again after the track change (a suspension: deafen, mute or the computer's command may come
      * meanwhile), and the gate opens only at the end, when wish, permission and track agree.
      */
-    private suspend fun syncMicrophone() = microphoneMutex.withLock {
+    /**
+     * The one routine that brings LiveKit to the wishes (CallRules.MediaWishes): microphone and
+     * camera to `wish && allowed`, where allowed is the computer's go-ahead (or an older computer
+     * still waiting), not deafened, the permission, and the call still open. Runs after every
+     * change of a wish, a permission or the go-ahead, one at a time, and reads the wishes again
+     * after every suspending switch.
+     */
+    private suspend fun reconcileMedia() = mediaMutex.withLock {
+        syncMicrophoneLocked()
+        syncCameraLocked()
+    }
+
+    private suspend fun syncCameraLocked() {
+        CallRules.reconcile(
+            target = { if (closed || !microphoneReady) null else media.cameraTarget(mediaMayStart(), CallManager.cameraAllowed) },
+            current = { cameraOn },
+        ) { switchCamera(!cameraOn) }
+        if (media.camera && !CallManager.cameraAllowed && !closed) lastError = "Camera access is off. Allow it for Diddy in Android's settings."
+    }
+
+    private suspend fun syncMicrophoneLocked() {
         var passes = 0
         while (microphoneReady && !closed && passes++ < 4) {
-            // As the computer's camera: not after its wait ended or its `end` (mediaMayStart).
-            if (!mediaMayStart() && !microphoneMuted) microphoneMuted = true
             val wanted = microphoneWanted
             voiceSwitch.wanted = wanted
             val allowed = CallManager.microphoneAllowed
+            // As the computer's camera: nothing before its go-ahead, nothing after its `end`.
+            val mayStart = mediaMayStart()
             val appSound = screenAudio != null
-            val target = wanted && allowed
+            val target = media.microphoneTarget(mayStart, allowed)
             val published = liveKitRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE) != null
             val rule = CallRules.microphoneTrack(target, appSound, published)
             if (rule.voiceSilenced) voiceSwitch.opened = false
@@ -884,19 +837,19 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             // A track published just now gets the gate and the mixers too.
             attachSoundboard()
             if (closed) break
-            // The publish may have outlasted the computer's wait: the next pass turns it off.
-            if (!mediaMayStart() && !microphoneMuted) microphoneMuted = true
-            if (microphoneWanted != wanted || CallManager.microphoneAllowed != allowed || (screenAudio != null) != appSound) continue
+            // A tap, deafen or command during the switch, or the publish outlasted the computer's
+            // wait: the next pass reads it all again.
+            if (microphoneWanted != wanted || CallManager.microphoneAllowed != allowed || mediaMayStart() != mayStart || (screenAudio != null) != appSound) continue
             val trackOn = rule.trackOn && done
             val open = CallRules.voiceOpen(target, trackOn)
             voiceSwitch.opened = open
             microphoneOn = open
             when {
-                wanted && !allowed -> lastError = "Microphone access is off. You can listen, and allow it in Android's settings."
+                wanted && mayStart && !allowed -> lastError = "Microphone access is off. You can listen, and allow it in Android's settings."
                 rule.trackOn && !done -> lastError = "The microphone could not be started."
             }
             if (trackOn) applyCaptureOptions()
-            return@withLock
+            return
         }
         // Not settled: never leave the voice open against the wish.
         voiceSwitch.wanted = microphoneWanted
@@ -959,20 +912,10 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
             }
         }
         applyVolumes()
-        // Held back until now (mediaMayStart): what the request asked for, changed by the
-        // computer's latest switch while the phone waited (its toggles show once it joined), and
-        // by your own choice on this phone then. Taken at this instant, before anything suspends.
-        val start = CompanionProtocol.startMedia(role.media, CompanionService.wish(role))
-        // Only the wish: a deafen stays (it is not lifted like a tap on Unmute would), and the
-        // permission is checked when the microphone really opens (syncMicrophone, also after the
-        // permission dialog answers later).
-        microphoneMuted = !CompanionProtocol.startMicrophone(start.microphone, localMicrophoneChoice)
-        wishChanged()
-        // A tap on this phone during the wait set the target already and wins.
-        companionCameraTarget = companionCameraTarget ?: start.camera
-        syncMicrophone()
+        // Held back until now (mediaMayStart): the wishes as they are now, set by the request, your
+        // taps and the computer's switches in the order they came (CallRules.MediaWishes).
         // A later change (the camera on) goes to the computer through refreshMembers.
-        reconcileCompanionCamera()
+        reconcileMedia()
         refreshMembers()
     }
 
@@ -1040,25 +983,15 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
 
     /** The computer switched the microphone or camera. */
     suspend fun applyCompanionControl(control: CompanionProtocol.Control) {
-        // Before the computer's go-ahead nothing runs; CompanionService keeps the switch
-        // (CompanionProtocol.Wish) and startCompanion applies it with the media.
-        if (!companionMediaStarted) return
-        // A wish, also while the microphone waits for its permission or the call is still joining.
-        control.microphone?.let { on ->
-            if (on && !CallManager.microphoneAllowed) lastError = "Microphone access is off. Allow it for Diddy in Android's settings."
-            else setMicrophoneWish(on)
-        }
-        control.camera?.let {
-            companionCameraTarget = it
-            reconcileCompanionCamera()
-        }
-    }
-
-    /** The camera to its current target, read again after every switch (CallRules.reconcile). */
-    private suspend fun reconcileCompanionCamera() = cameraMutex.withLock {
-        CallRules.reconcile(target = { companionCameraTarget.takeUnless { closed } }, current = { cameraOn }) {
-            switchCamera(CallManager.cameraAllowed)
-        }
+        // The same wishes as your taps, in the order they come, also while waiting for the
+        // go-ahead and without permission yet (it opens once granted). A deafen on this phone
+        // stays: only you lift it here.
+        control.microphone?.let { media.remoteMicrophone(it) }
+        control.camera?.let { media.wantCamera(it) }
+        wishChanged()
+        applyVolumes()
+        reconcileMedia()
+        refreshMembers()
     }
 
     private suspend fun sendCompanionState(joined: Boolean, awaitingConfirm: Boolean = false) {

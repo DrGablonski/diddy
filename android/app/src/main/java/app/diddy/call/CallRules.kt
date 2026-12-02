@@ -1,5 +1,9 @@
 package app.diddy.call
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
 import java.nio.ByteBuffer
 
 /**
@@ -84,8 +88,72 @@ object CallRules {
      */
     fun microphoneWanted(muted: Boolean, deafened: Boolean) = !muted && !deafened
 
-    /** Muted from the start: as the computer's camera without its microphone. */
-    fun mutedAtJoin(companionMicrophone: Boolean?) = companionMicrophone == false
+    /**
+     * The one microphone wish and camera target of a call, and its deafen. Every input changes
+     * them in the order it arrives: a tap on this phone, the computer's command, deafen (lifted only
+     * by a tap here: Unmute or Undeafen, never by the computer); the
+     * request's values ([request]) only while nothing else was set. The buttons show [microphoneShown]
+     * and [camera] and their taps switch exactly these, never the LiveKit track (which may still be
+     * publishing). CallSession brings LiveKit to [microphoneTarget] / [cameraTarget] in one routine
+     * after every change.
+     */
+    class MediaWishes(microphone: Boolean = true, camera: Boolean = false) {
+        var microphone by mutableStateOf(microphone)
+            private set
+        var camera by mutableStateOf(camera)
+            private set
+        var deafened by mutableStateOf(false)
+            private set
+        private var touched = false
+
+        /** The microphone button: the wish, off while deafened. */
+        val microphoneShown: Boolean get() = microphoneWanted(muted = !microphone, deafened = deafened)
+
+        /** The request's values (the computer's camera and microphone): only before any other input. */
+        fun request(microphone: Boolean, camera: Boolean) {
+            if (touched) return
+            this.microphone = microphone
+            this.camera = camera
+        }
+
+        /** Microphone on or off by a tap on this phone. On lifts a deafen, like Unmute. */
+        fun wantMicrophone(on: Boolean) {
+            touched = true
+            microphone = on
+            if (on) deafened = false
+        }
+
+        /**
+         * The computer's microphone command: changes the wish, never a deafen on this phone. The
+         * voice then goes out only after you undeafen here.
+         */
+        fun remoteMicrophone(on: Boolean) {
+            touched = true
+            microphone = on
+        }
+
+        /** A tap on the microphone button: switches what it shows. */
+        fun tapMicrophone(): Boolean = (!microphoneShown).also { wantMicrophone(it) }
+
+        fun wantCamera(on: Boolean) {
+            touched = true
+            camera = on
+        }
+
+        /** A tap on the camera button: switches what it shows. */
+        fun tapCamera(): Boolean = (!camera).also { wantCamera(it) }
+
+        fun deafen(on: Boolean) {
+            touched = true
+            deafened = on
+        }
+
+        /** What the microphone should be: wished, not deafened, the media may start, and permission. */
+        fun microphoneTarget(mediaAllowed: Boolean, permission: Boolean) = microphoneShown && mediaAllowed && permission
+
+        /** What the camera should be. */
+        fun cameraTarget(mediaAllowed: Boolean, permission: Boolean) = camera && mediaAllowed && permission
+    }
 
     /** The voice may pass only when it is wanted and the track is really on. */
     fun voiceOpen(wanted: Boolean, trackOn: Boolean) = wanted && trackOn
