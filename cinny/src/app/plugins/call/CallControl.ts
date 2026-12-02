@@ -16,6 +16,12 @@ export enum CallControlEvent {
 /** How long a media change waits for Element Call's echo before it counts as done. */
 const MEDIA_STATE_ECHO_MS = 1500;
 
+type BackgroundBlur = {
+  supported: () => boolean;
+  get: () => boolean;
+  set: (enabled: boolean) => void;
+};
+
 export class CallControl extends EventEmitter implements CallControlState {
   private state: CallControlState;
 
@@ -645,6 +651,13 @@ export class CallControl extends EventEmitter implements CallControlState {
 
   public toggleSettings() {
     this.settingsButton?.click();
+  }
+
+  public get backgroundBlur(): BackgroundBlur | undefined {
+    const frame = this.iframe.contentWindow as (Window & {
+      __diddyBackgroundBlur?: BackgroundBlur;
+    }) | null;
+    return frame?.__diddyBackgroundBlur;
   }
 
   public dispose() {

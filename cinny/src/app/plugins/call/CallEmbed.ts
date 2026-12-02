@@ -225,7 +225,7 @@ export class CallEmbed {
   static getIframe(url: string): HTMLIFrameElement {
     const iframe = document.createElement('iframe');
 
-    iframe.title = 'Call Embed';
+    iframe.setAttribute('aria-label', 'Call');
     iframe.setAttribute(
       'sandbox',
       'allow-forms allow-scripts allow-same-origin allow-popups allow-modals allow-downloads'

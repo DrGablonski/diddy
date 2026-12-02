@@ -237,6 +237,10 @@ export function CameraDeviceList() {
 
 export function CameraDeviceMenu() {
   const { t } = useTranslation();
+  const callEmbed = useAtomValue(callEmbedAtom);
+  const blur = callEmbed?.control.backgroundBlur;
+  const blurSupported = blur?.supported() ?? false;
+  const [blurEnabled, setBlurEnabled] = useState(() => blur?.get() ?? false);
   return (
     <Menu className={css.PopoverMenu} style={MENU_STYLE}>
       <Box direction="Column" gap="200" style={SECTION_STYLE}>
@@ -245,6 +249,32 @@ export function CameraDeviceMenu() {
         </Text>
         <CameraDeviceList />
       </Box>
+      {blur && (
+        <>
+          <div className={css.PopoverSeparator} />
+          <Box direction="Column" gap="100" style={SECTION_STYLE}>
+            <MenuItem
+              size="300"
+              variant="Surface"
+              radii="400"
+              aria-pressed={blurEnabled}
+              disabled={!blurSupported}
+              after={blurEnabled ? <Icon size="100" src={Icons.Check} /> : undefined}
+              onClick={() => {
+                blur.set(!blurEnabled);
+                setBlurEnabled(blur.get());
+              }}
+            >
+              <Text size="T300">{t('call.devicePicker.blurBackground')}</Text>
+            </MenuItem>
+            {!blurSupported && (
+              <Text size="T200" priority="300">
+                {t('call.devicePicker.backgroundBlurUnavailable')}
+              </Text>
+            )}
+          </Box>
+        </>
+      )}
     </Menu>
   );
 }

@@ -69,7 +69,7 @@ test('a replacement attached element inherits the boost without doubling playbac
   assert.equal(t.track.gain, 0);
 });
 
-test('the pinned build patch changes only voice slider and adds the audio hook, idempotently', () => {
+test('the pinned build patch adds the audio hook and moves the video and audio settings', () => {
   const dir = path.join(__dirname, '../node_modules/@element-hq/element-call-embedded/dist/assets');
   const source = fs.readdirSync(dir).filter((f) => /^index-.*\.js$/.test(f))
     .map((f) => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n');
@@ -78,6 +78,9 @@ test('the pinned build patch changes only voice slider and adds the audio hook, 
   assert.ok(result.includes('max:2,step:.01'));
   assert.ok(result.includes('window.__diddyTrackVolume?.(this,e)'));
   assert.ok(result.includes('this.elementVolume!==void 0&&this.setVolume(this.elementVolume),e}detach(e)'));
+  assert.match(result, /window\.__diddyBackgroundBlur=\{supported:\w+,get:\w+\.getValue,set:\w+\.setValue\}/);
+  assert.match(result, /\w+=\[\];return \w+===null&&\w+\.push/);
+  assert.match(result, /tab:\w+\.some\(item=>item\.key===\w+\)\?\w+:"preferences"/);
   assert.throws(() => patch('upstream changed'), /hooks changed/);
   // Execute the shipped patched volume method, including its safe HTML-volume fallback.
   const method = result.match(/setVolume\(e\)\{if\(window\.__diddyTrackVolume[\s\S]*?(?=getVolume\(\))/)[0];
