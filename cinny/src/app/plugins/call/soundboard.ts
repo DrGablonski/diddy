@@ -844,11 +844,17 @@ export const soundboard = new Soundboard();
 
 /**
  * The microphone of a getUserMedia() answer failed while its mix was set up (MicSetupError). The
- * camera opened with it must not depend on that (Q3): its live video tracks go to the call alone,
- * and the call opens the microphone again by itself. Without video the start fails. Every track
- * that is not handed over is stopped, so no camera keeps running unseen.
+ * camera opened with it must not depend on that: its live video tracks go to the call alone.
+ * LiveKit publishes only what a combined request returned, and Element Call starts no capture of
+ * its own for the missing microphone, so `micLost` is told (setTimeout, after the hand-over): the
+ * call then shows the microphone as muted, honestly, and your next unmute opens it again (Q3).
+ * Without video the start fails. Every track that is not handed over is stopped.
  */
-export const withoutFailedMic = (stream: MediaStream, error: MicSetupError): MediaStream => {
+export const withoutFailedMic = (
+  stream: MediaStream,
+  error: MicSetupError,
+  micLost?: () => void
+): MediaStream => {
   stream.getAudioTracks().forEach((track) => track.stop());
   const video = stream.getVideoTracks().filter((track) => track.readyState !== 'ended');
   if (video.length === 0) {
@@ -856,6 +862,7 @@ export const withoutFailedMic = (stream: MediaStream, error: MicSetupError): Med
     throw error;
   }
   diag('getUserMedia: the microphone failed during setup; handing over the camera alone');
+  if (micLost) setTimeout(micLost, 0);
   return new MediaStream(video);
 };
 
@@ -888,8 +895,11 @@ export const switchLiveMicrophone = async (): Promise<boolean> => {
   }
 };
 
-/** Wraps getUserMedia() of the call iframe. Safe to call repeatedly. */
-export const installSoundboard = (win: Window | null | undefined) => {
+/**
+ * Wraps getUserMedia() of the call iframe. Safe to call repeatedly. `micLost`: a combined
+ * camera and microphone start got the camera only (withoutFailedMic).
+ */
+export const installSoundboard = (win: Window | null | undefined, micLost?: () => void) => {
   const devices = win?.navigator?.mediaDevices as
     | (MediaDevices & { __cinnySoundboard?: boolean })
     | undefined;
@@ -977,6 +987,13 @@ export const installSoundboard = (win: Window | null | undefined) => {
   liveSwitch = async () => {
     // bound to this switch's ticket: an older switch that fails never ends what a newer one runs
     let ticket: MicSwitchTicket<MicMix> | undefined;
+    // A newer switch (or the end of the call) took over: it decides, so this failure is handled
+    // and the device picker must not restart the microphone over it (Q4).
+    const superseded = (): boolean => {
+      if (!ticket || soundboard.isMicSwitchCurrent(ticket)) return false;
+      diag('live microphone switch failed late; a newer switch took over');
+      return true;
+    };
     try {
       if (
         await switchMic(undefined, (t) => {
@@ -985,9 +1002,11 @@ export const installSoundboard = (win: Window | null | undefined) => {
       )
         return true;
     } catch (e) {
+      if (superseded()) return true;
       soundboard.failEndedMixes(ticket);
       throw e;
     }
+    if (superseded()) return true;
     // a switch that found the microphone already ended must not leave a silent mix behind
     soundboard.failEndedMixes(ticket);
     return false;
@@ -1045,7 +1064,7 @@ export const installSoundboard = (win: Window | null | undefined) => {
           return await soundboard.mixInto(nativeStream, usedAudio);
         } catch (e) {
           // the plain microphone ended as well: the camera goes on alone, the call reopens the mic
-          if (e instanceof MicSetupError) return withoutFailedMic(nativeStream, e);
+          if (e instanceof MicSetupError) return withoutFailedMic(nativeStream, e, micLost);
           // eslint-disable-next-line no-console
           console.warn('[soundboard] using the plain microphone:', e);
           return nativeStream;
@@ -1092,7 +1111,7 @@ export const installSoundboard = (win: Window | null | undefined) => {
       return await soundboard.mixInto(stream, usedAudio);
     } catch (e) {
       // the plain microphone ended as well: the camera goes on alone, the call reopens the mic
-      if (e instanceof MicSetupError) return withoutFailedMic(stream, e);
+      if (e instanceof MicSetupError) return withoutFailedMic(stream, e, micLost);
       // Never break the call over the soundboard: fall back to the plain microphone.
       // eslint-disable-next-line no-console
       console.warn('[soundboard] using the plain microphone:', e);

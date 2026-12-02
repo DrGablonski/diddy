@@ -60,7 +60,6 @@ import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
 import {
   CALL_KEYS_EVENT_TYPE,
   callKeySlot,
-  createEndedKeyHold,
   createMembershipHistory,
   KeyMembership,
   createToDeviceRetry,
@@ -129,18 +128,13 @@ export class CallEmbed {
       (m) => callKeySlot(m.raw),
       undefined,
       undefined,
-      (m) => this.isOutdatedCallKey(m.raw)
+      (m) => this.classifyCallKey(m.raw) === 'replaced'
     );
 
   /** Which membership each device of the call has, and had before (R3, toDeviceRetry.ts). */
   private readonly membershipHistory = createMembershipHistory();
 
   private toDeviceRetryTimer?: number;
-
-  /** Keys of an ended membership, waiting for the device's next one (Q1, toDeviceRetry.ts). */
-  private readonly endedKeys = createEndedKeyHold<{ raw: IRoomEvent; encrypted: boolean }>();
-
-  private endedKeysTimer?: number;
 
   static getIntent(dm: boolean, ongoing: boolean, video?: boolean): ElementCallIntent {
     if (dm && ongoing) {
@@ -296,18 +290,12 @@ export class CallEmbed {
     this.disposables.push(this.listenEvent('ready', () => this.retryToDevice(true)));
     this.disposables.push(() => {
       window.clearTimeout(this.toDeviceRetryTimer);
-      window.clearTimeout(this.endedKeysTimer);
       this.toDeviceRetry.clear();
       this.membershipHistory.clear();
-      this.endedKeys.clear();
     });
     // Every membership change, so a membership that ended between two looks still counts as old.
     const rtcSession = mx.matrixRTC.getRoomSession(room);
-    const onMemberships = () => {
-      this.refreshMemberships();
-      // a rejoin's membership arrived: its key that came first goes to the page now (Q1)
-      this.releaseEndedKeys();
-    };
+    const onMemberships = () => this.refreshMemberships();
     rtcSession.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
     this.disposables.push(() =>
       rtcSession.off(MatrixRTCSessionEvent.MembershipsChanged, onMemberships)
@@ -343,7 +331,8 @@ export class CallEmbed {
       // the call view is its own document: without this it showed the web view menu again
       installContextMenuGuard(iframe.contentWindow?.document);
       installCallFrameMenu(iframe.contentWindow?.document, iframe);
-      installSoundboard(iframe.contentWindow);
+      // a camera start without its microphone: show the microphone as muted (Q3)
+      installSoundboard(iframe.contentWindow, () => this.control.micUnavailable());
       // after the soundboard: measures the microphone exactly as the call gets it (#76)
       installLocalSpeaking(iframe.contentWindow);
       // #201: the camera picked in Diddy, also switched while the call runs
@@ -655,54 +644,15 @@ export class CallEmbed {
       );
       return;
     }
-    // Its membership ended and none runs now: Android and iOS rejoin with the same member.id, so
-    // this may be the fresh key of a rejoin whose membership is still on its way. It waits for the
-    // next membership change or a short time, and is never dropped for that alone (Q1).
-    if (membership === 'ended') {
-      diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} waits for its membership`);
-      this.endedKeys.hold(message, Date.now());
-      this.scheduleEndedKeys();
-      return;
-    }
-    await this.forwardToDevice(message);
-  }
-
-  /** Hands a message on: held while the page may not receive it yet, else to the page. */
-  private async forwardToDevice(message: { raw: IRoomEvent; encrypted: boolean }): Promise<void> {
+    // Every other key goes on at once, in arrival order, like on main. That includes a key whose
+    // membership only ended: Android and iOS rejoin with the same member.id, so it may be the fresh
+    // key of a rejoin whose membership is still on its way (Q1). Narrower limit of R3: a late key
+    // of the old membership that arrives before the device's new membership is seen still goes on.
     if (this.heldToDevice.hold(message)) {
-      diag(`call to-device ${message.raw.type} held until the call page may receive it`);
+      diag(`call to-device ${ev.getType()} held until the call page may receive it`);
       return;
     }
     await this.handToPage(this.toDeviceRetry.track(message));
-  }
-
-  private releaseEndedKeys(): void {
-    if (this.disposed || this.endedKeys.size() === 0) return;
-    const { deliver, drop } = this.endedKeys.release(Date.now(), (m) =>
-      this.classifyCallKey(m.raw)
-    );
-    if (drop.length > 0) {
-      diag(`call to-device: ${drop.length} waiting key(s) of a replaced membership dropped`);
-    }
-    if (deliver.length > 0) {
-      diag(`call to-device: handing ${deliver.length} waiting key(s) to the call page`);
-      deliver.reduce(
-        (previous, message) => previous.then(() => this.forwardToDevice(message)),
-        Promise.resolve()
-      );
-    }
-    this.scheduleEndedKeys();
-  }
-
-  private scheduleEndedKeys(): void {
-    window.clearTimeout(this.endedKeysTimer);
-    this.endedKeysTimer = undefined;
-    const next = this.endedKeys.nextDueAt();
-    if (next === undefined || this.disposed) return;
-    this.endedKeysTimer = window.setTimeout(
-      () => this.releaseEndedKeys(),
-      Math.max(0, next - Date.now())
-    );
   }
 
   /**
@@ -775,11 +725,6 @@ export class CallEmbed {
     if (raw.type !== CALL_KEYS_EVENT_TYPE) return 'current';
     this.refreshMemberships();
     return this.membershipHistory.classifyKey(raw);
-  }
-
-  /** Only a key of a replaced membership is outdated; one of an ended membership is not (Q1). */
-  private isOutdatedCallKey(raw: IRoomEvent): boolean {
-    return this.classifyCallKey(raw) === 'replaced';
   }
 
   private scheduleToDeviceRetry(): void {

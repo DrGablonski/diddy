@@ -68,9 +68,6 @@ export class CallControl extends EventEmitter implements CallControlState {
    */
   private requestIsAutomatic = false;
 
-  /** The camera state Diddy last asked the call page for (undefined: never asked). */
-  private requestedVideo: boolean | undefined;
-
   /** Audio elements that re-mute themselves while deafened when the call unmutes them (#225). */
   private guardedAudio = new WeakSet<HTMLMediaElement>();
 
@@ -173,11 +170,6 @@ export class CallControl extends EventEmitter implements CallControlState {
     return this.state.video;
   }
 
-  /** The camera state asked for last, else the reported one (a request may still be on its way). */
-  private get wantedVideo(): boolean {
-    return this.requestedVideo ?? this.state.video;
-  }
-
   public get sound(): boolean {
     return this.state.sound;
   }
@@ -266,15 +258,15 @@ export class CallControl extends EventEmitter implements CallControlState {
    */
   private async setMediaState(
     state: ElementMediaStatePayload,
-    kind: 'user' | 'automatic' | 'camera' = 'user'
+    automatic = false
   ): Promise<boolean> {
-    this.requestedMicrophone = state.audio_enabled;
-    this.requestedVideo = state.video_enabled;
-    // A camera change only carries the microphone along as it is asked for now: it is neither
-    // your microphone wish nor a microphone switch that would stop a running restart (Q2).
-    if (kind !== 'camera') {
-      this.requestIsAutomatic = kind === 'automatic';
-      if (kind === 'user') this.userMicrophone = state.audio_enabled;
+    // Element Call applies only the fields a request names (its DeviceMute handler). Microphone
+    // and camera requests therefore name only their own device: a camera click never sends a
+    // microphone state again, and a microphone request never resets the camera (Q2).
+    if (state.audio_enabled !== undefined) {
+      this.requestedMicrophone = state.audio_enabled;
+      this.requestIsAutomatic = automatic;
+      if (!automatic) this.userMicrophone = state.audio_enabled;
       this.mediaRequests += 1;
     }
     try {
@@ -446,10 +438,7 @@ export class CallControl extends EventEmitter implements CallControlState {
       });
     const withTimeout = (promise: Promise<unknown>) => Promise.race([promise, wait(2000)]);
     try {
-      const off = this.setMediaState(
-        { audio_enabled: false, video_enabled: this.wantedVideo },
-        'automatic'
-      );
+      const off = this.setMediaState({ audio_enabled: false }, true);
       const ticket = this.mediaRequests;
       await withTimeout(off);
       await wait(250);
@@ -465,9 +454,7 @@ export class CallControl extends EventEmitter implements CallControlState {
         return;
       }
       // automatic: its echo must never count as your own unmute (it would lift a full mute)
-      await withTimeout(
-        this.setMediaState({ audio_enabled: true, video_enabled: this.wantedVideo }, 'automatic')
-      );
+      await withTimeout(this.setMediaState({ audio_enabled: true }, true));
     } finally {
       this.restarting = false;
     }
@@ -486,11 +473,21 @@ export class CallControl extends EventEmitter implements CallControlState {
         this.mediaStatePromiseResolver();
         this.mediaStatePromiseResolver = undefined;
       }
-      this.setMediaState(
-        { audio_enabled: false, video_enabled: data.video_enabled ?? this.video },
-        'automatic'
-      );
+      this.setMediaState({ audio_enabled: false }, true);
       return;
+    }
+
+    // You switched the microphone in the call page itself (its "m" key) while Diddy waited for
+    // nothing: that is your wish now, and what Diddy asks for next starts from it (Q2).
+    if (
+      typeof data.audio_enabled === 'boolean' &&
+      !this.restarting &&
+      !this.mediaStatePromiseResolver &&
+      data.audio_enabled !== this.requestedMicrophone
+    ) {
+      this.requestedMicrophone = data.audio_enabled;
+      this.userMicrophone = data.audio_enabled;
+      this.requestIsAutomatic = false;
     }
 
     const state = new CallControlState(
@@ -533,11 +530,19 @@ export class CallControl extends EventEmitter implements CallControlState {
 
   public toggleMicrophone(silent = false) {
     if (!silent) playCallSound(this.microphone ? 'mute' : 'unmute');
-    const payload: ElementMediaStatePayload = {
-      audio_enabled: !this.microphone,
-      video_enabled: this.wantedVideo,
-    };
-    return this.setMediaState(payload);
+    return this.setMediaState({ audio_enabled: !this.microphone });
+  }
+
+  /**
+   * The call got its camera but no microphone (the microphone failed while it was set up,
+   * soundboard.ts withoutFailedMic). Element Call would still show the microphone as on while
+   * nothing is sent: ask for it off, so the call shows it muted and your next unmute opens a new
+   * microphone. Automatic: your wish stays (Q3).
+   */
+  public micUnavailable(): void {
+    if (this.disposed) return;
+    diag('call: the camera started without its microphone; showing the microphone as muted');
+    this.setMediaState({ audio_enabled: false }, true);
   }
 
   /**
@@ -545,18 +550,12 @@ export class CallControl extends EventEmitter implements CallControlState {
    * still on its way cannot be undone by the next one (push-to-talk, PushToTalkSync.tsx).
    */
   public setMicrophone(enabled: boolean): Promise<boolean> {
-    return this.setMediaState({ audio_enabled: enabled, video_enabled: this.wantedVideo });
+    return this.setMediaState({ audio_enabled: enabled });
   }
 
   public toggleVideo() {
     playCallSound(this.video ? 'cameraOff' : 'cameraOn');
-    // The microphone as it is asked for now (a restart's temporary off included), not as the
-    // page last confirmed it, and not as a new wish of yours (Q2).
-    const payload: ElementMediaStatePayload = {
-      audio_enabled: this.requestedMicrophone ?? this.microphone,
-      video_enabled: !this.video,
-    };
-    return this.setMediaState(payload, 'camera');
+    return this.setMediaState({ video_enabled: !this.video });
   }
 
   public toggleSound(silent = false) {

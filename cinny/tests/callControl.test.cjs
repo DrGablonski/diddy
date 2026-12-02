@@ -204,7 +204,7 @@ test('fully muted: a microphone the call page switched on by itself is muted aga
   });
   assert.equal(control.sound, false, 'still fully muted');
   assert.equal(control.microphone, false, 'microphone still off');
-  assert.deepEqual(JSON.parse(JSON.stringify(sent[sent.length - 1])), { audio_enabled: false, video_enabled: false });
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[sent.length - 1])), { audio_enabled: false });
   assert.ok(diagnostics.some((d) => /turned the microphone on while fully muted/.test(d)));
 });
 
@@ -227,8 +227,8 @@ test('push-to-talk asks for an absolute microphone state, also twice in a row', 
     setTimeout(resolve, 10);
   });
   assert.deepEqual(sent, [
-    { audio_enabled: true, video_enabled: false },
-    { audio_enabled: false, video_enabled: false },
+    { audio_enabled: true },
+    { audio_enabled: false },
   ]);
 });
 
@@ -248,7 +248,7 @@ test('push-to-talk: full mute while an opening is on its way stays a full mute (
     setTimeout(resolve, 10);
   });
   assert.equal(control.sound, false, 'still fully muted');
-  assert.deepEqual(sent[sent.length - 1], { audio_enabled: false, video_enabled: false });
+  assert.deepEqual(sent[sent.length - 1], { audio_enabled: false });
 });
 
 test('push-to-talk: lifting the full mute does not bring back the microphone from before', async () => {
@@ -437,7 +437,7 @@ test('deafen always asks for the microphone off, also when it is reported off al
   const { control } = setup({ call: recordingCall(sent), state });
   control.toggleSound(true);
   await wait(5);
-  assert.deepEqual(sent, [{ audio_enabled: false, video_enabled: false }]);
+  assert.deepEqual(sent, [{ audio_enabled: false }]);
 });
 
 const sessionModule = (() => {
@@ -547,10 +547,55 @@ test('turning the camera on during a microphone restart neither mutes you nor st
   await until(() => sent.length === 1);
   echo(false, false); // the page confirms the restart's temporary off
   control.toggleVideo(); // camera on while the restart waits
-  assert.deepEqual(sent[1], { audio_enabled: false, video_enabled: true }, 'the mic as asked for now');
+  assert.deepEqual(sent[1], { video_enabled: true }, 'the camera request names only the camera');
   assert.equal(control.wantedMicrophone, true, 'the camera does not change your microphone wish');
   await restart;
   await wait(10);
-  // the restart switches the microphone on again and keeps the camera you asked for
-  assert.deepEqual(sent[sent.length - 1], { audio_enabled: true, video_enabled: true });
+  // the restart switches the microphone on again, without touching the camera
+  assert.deepEqual(sent[sent.length - 1], { audio_enabled: true });
+});
+
+test('a mute made in the call page itself is not undone by the next camera click (Q2)', async () => {
+  const sent = [];
+  const state = { microphone: false, video: false, sound: true, screenshare: false, spotlight: false };
+  const { control } = setup({ call: recordingCall(sent), state });
+  const echo = (audio, video) =>
+    control.onMediaState({ detail: { data: { audio_enabled: audio, video_enabled: video } } });
+  control.setMicrophone(true);
+  await wait(5);
+  echo(true, false); // confirmed: the microphone is on
+  await wait(5);
+  echo(false, false); // you press "m" in the focused call page: muted there
+  assert.equal(control.microphone, false);
+  assert.equal(control.wantedMicrophone, false, 'your mute in the page is your wish now');
+  control.toggleVideo();
+  await wait(5);
+  assert.deepEqual(sent[sent.length - 1], { video_enabled: true }, 'no microphone state is sent');
+  assert.ok(!sent.slice(1).some((s) => s.audio_enabled === true), 'the microphone is not reopened');
+});
+
+test('Element Call applies partial device mute requests (Q2)', () => {
+  const dir = path.join(__dirname, '../node_modules/@element-hq/element-call-embedded/dist/assets');
+  if (!fs.existsSync(dir)) return;
+  const bundle = fs
+    .readdirSync(dir)
+    .filter((f) => /^index-.*\.js$/.test(f))
+    .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+    .join('\n');
+  // each field is applied only when the request names it
+  assert.match(bundle, /e\.detail\.data\.audio_enabled!=null&&typeof e\.detail\.data\.audio_enabled==`boolean`/);
+  assert.match(bundle, /e\.detail\.data\.video_enabled!=null&&typeof e\.detail\.data\.video_enabled==`boolean`/);
+});
+
+test('a camera start without its microphone shows the microphone as muted, your wish stays (Q3)', async () => {
+  const sent = [];
+  const state = { microphone: true, video: true, sound: true, screenshare: false, spotlight: false };
+  const { control, diagnostics } = setup({ call: recordingCall(sent), state });
+  control.micUnavailable();
+  await wait(5);
+  assert.deepEqual(sent, [{ audio_enabled: false }]);
+  assert.equal(control.wantedMicrophone, true, 'not your mute: unmuting opens a new microphone');
+  assert.ok(diagnostics.some((d) => /without its microphone/.test(d)));
+  const embed = fs.readFileSync(path.join(__dirname, '../src/app/plugins/call/CallEmbed.ts'), 'utf8');
+  assert.match(embed, /installSoundboard\(iframe\.contentWindow, \(\) => this\.control\.micUnavailable\(\)\)/);
 });
