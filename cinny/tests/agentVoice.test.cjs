@@ -44,6 +44,18 @@ const key = (code, mods = {}) => ({
   ...mods,
 });
 
+test('records the Windows modifier chord in either order and ignores lone modifiers', () => {
+  const ctrlThenWin = hotkey.windowsAgentVoiceChord(key('MetaLeft', { ctrlKey: true }), false);
+  assert.equal(hotkey.isWindowsAgentVoiceChord(ctrlThenWin), true);
+  assert.deepEqual(
+    hotkey.windowsAgentVoiceChord(key('ControlLeft', { ctrlKey: true, metaKey: true }), true),
+    ctrlThenWin
+  );
+  assert.equal(hotkey.windowsAgentVoiceChord(key('ControlLeft', { ctrlKey: true }), false), undefined);
+  assert.equal(hotkey.windowsAgentVoiceChord(key('MetaLeft'), false), undefined);
+  assert.equal(hotkey.windowsAgentVoiceChord(key('MetaLeft', { ctrlKey: true, repeat: true }), true), undefined);
+});
+
 test('records single keys, combinations and lone modifiers', () => {
   assert.deepEqual(
     { ...hotkey.hotkeyFromEvent(key('F13')) },

@@ -61,6 +61,22 @@ export const hotkeyFromEvent = (evt: KeyLike): AgentHotkey | undefined => {
   return { code, ctrl: evt.ctrlKey, alt: evt.altKey, shift: evt.shiftKey, meta: evt.metaKey };
 };
 
+/** Windows dictation shortcut made of two modifier keys (issue #268). */
+export const isWindowsAgentVoiceChord = (hotkey: AgentHotkey | undefined): boolean =>
+  !!hotkey && hotkey.code === 'MetaLeft' && hotkey.ctrl && !hotkey.alt && !hotkey.shift && !hotkey.meta;
+
+export const windowsAgentVoiceChord = (
+  event: KeyLike,
+  leftWinDown: boolean
+): AgentHotkey | undefined => {
+  if (event.repeat || event.altKey || event.shiftKey) return undefined;
+  const ctrlPressed = event.code === 'ControlLeft' || event.code === 'ControlRight';
+  if (!event.ctrlKey || !(event.code === 'MetaLeft' || (ctrlPressed && leftWinDown))) {
+    return undefined;
+  }
+  return { code: 'MetaLeft', ctrl: true, alt: false, shift: false, meta: false };
+};
+
 /** True when the keydown starts the hotkey (key repeats are ignored). */
 export const matchesPress = (hotkey: AgentHotkey | undefined, evt: KeyLike): boolean => {
   if (!hotkey || evt.repeat || evt.code !== hotkey.code) return false;
@@ -237,7 +253,7 @@ export class HotkeyGate {
  * window = no global shortcut, only the focused window and `diddy --agent-voice`.
  */
 export type GlobalHotkeyInfo = {
-  path: 'portal' | 'x11' | 'window';
+  path: 'portal' | 'x11' | 'windows' | 'window';
   /** the shortcut as the desktop reports it */
   trigger?: string;
   /** why there is no global shortcut (path "window") */
@@ -247,7 +263,7 @@ export type GlobalHotkeyInfo = {
 export const parseGlobalHotkeyInfo = (value: unknown): GlobalHotkeyInfo | undefined => {
   if (!value || typeof value !== 'object') return undefined;
   const v = value as Record<string, unknown>;
-  if (v.path !== 'portal' && v.path !== 'x11' && v.path !== 'window') return undefined;
+  if (v.path !== 'portal' && v.path !== 'x11' && v.path !== 'windows' && v.path !== 'window') return undefined;
   return {
     path: v.path,
     trigger: typeof v.trigger === 'string' ? v.trigger.slice(0, 64) : undefined,
@@ -279,6 +295,9 @@ export const globalHotkeyReach = (info: GlobalHotkeyInfo | undefined): string =>
     return `Also while Diddy is in the background: global shortcut through the desktop${
       info.trigger ? ` (${info.trigger})` : ''
     }. Holding works. The key is reserved for Diddy.`;
+  }
+  if (info.path === 'windows') {
+    return 'Ctrl + Left Win also works in the background. Your dictation app still receives the shortcut.';
   }
   if (info.path === 'x11') {
     return 'Also while Diddy is in the background (global shortcut). Every press starts or stops; holding is not possible here. The key is reserved for Diddy.';

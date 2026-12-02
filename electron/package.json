@@ -121,6 +121,10 @@
         {
           "from": "native/bin/diddy-system-audio.exe",
           "to": "diddy-system-audio.exe"
+        },
+        {
+          "from": "native/bin/diddy-global-shortcut.exe",
+          "to": "diddy-global-shortcut.exe"
         }
       ]
     },

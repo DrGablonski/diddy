@@ -20,9 +20,11 @@ import {
 import {
   canReadNatively,
   HotkeyGate,
+  isWindowsAgentVoiceChord,
   matchesPress,
   matchesRelease,
   parseGlobalHotkeyInfo,
+  windowsAgentVoiceChord,
 } from '../plugins/agentVoice/hotkey';
 import { AgentMic, AgentVoiceSession } from '../plugins/agentVoice/session';
 import {
@@ -34,7 +36,7 @@ import {
 } from '../plugins/agentVoice/remote';
 import { canInvoke, invoke } from '../plugins/tauri';
 import { diag } from '../plugins/diagnostics';
-import { isMacOS } from '../utils/user-agent';
+import { isMacOS, isWindows } from '../utils/user-agent';
 
 const NATIVE_POLL_MS = 60;
 const PRUNE_MS = 15_000;
@@ -125,26 +127,37 @@ export function AgentVoiceSync() {
   useEffect(() => () => session.reset(), [session]);
 
   // --- own hotkey: in the page, and from the system through the desktop app --------------------
-  const { enabled, hotkey, mode } = prefs;
+  const { enabled, hotkey, mode, global } = prefs;
   useEffect(() => {
     if (!enabled) return undefined;
     const gate = new HotkeyGate(mode);
     const apply = () => session.set('hotkey', gate.active);
+    const windowsChord = isWindows() && isWindowsAgentVoiceChord(hotkey);
+    let lastKey: boolean | null = null;
+    let leftWinDown = false;
 
     const onKeyDown = (evt: KeyboardEvent) => {
-      if (matchesPress(hotkey, evt)) {
+      if (evt.code === 'MetaLeft') leftWinDown = true;
+      if (windowsChord && global && lastKey !== null) return;
+      const pressed = windowsChord
+        ? windowsAgentVoiceChord(evt, leftWinDown)
+        : matchesPress(hotkey, evt);
+      if (pressed) {
         gate.setPageKey(true);
         apply();
       }
     };
     const onKeyUp = (evt: KeyboardEvent) => {
-      if (matchesRelease(hotkey, evt)) {
+      if (evt.code === 'MetaLeft') leftWinDown = false;
+      const released = matchesRelease(hotkey, evt) || (windowsChord && !evt.ctrlKey);
+      if (released) {
         gate.setPageKey(false);
         apply();
       }
     };
     // a key-up while another window has focus never reaches the page
     const onBlur = () => {
+      leftWinDown = false;
       gate.releasePageKey();
       apply();
     };
@@ -154,7 +167,6 @@ export function AgentVoiceSync() {
 
     let stopped = false;
     let timer: number | undefined;
-    let lastKey: boolean | null = null;
     let lastTrigger = false;
     const nativeKey = canReadNatively(hotkey) ? hotkey?.code ?? '' : '';
     // The shell answers agent_voice_wait only when something changed (or after 25 s); an older shell
@@ -178,8 +190,9 @@ export function AgentVoiceSync() {
         if (!canWait) raw = await invoke('agent_voice_state', { key: nativeKey });
         const state = parseNativeState(raw);
         if (stopped || !state) return;
-        if (state.key !== null && state.key !== lastKey) {
-          gate.setNativeKey(state.key);
+        if (state.key !== lastKey) {
+          gate.setNativeKey(state.key ?? false);
+          if (windowsChord && state.key !== null) gate.releasePageKey();
           apply();
         }
         lastKey = state.key;
@@ -191,7 +204,9 @@ export function AgentVoiceSync() {
         diag(`agentVoice: native state unavailable: ${String(error)}`);
         return;
       }
-      if (!stopped) timer = window.setTimeout(poll, canWait ? 0 : NATIVE_POLL_MS);
+      if (stopped) return;
+      if (canWait) void poll();
+      else timer = window.setTimeout(poll, NATIVE_POLL_MS);
     };
     if (canInvoke()) poll();
 
@@ -203,7 +218,7 @@ export function AgentVoiceSync() {
       window.removeEventListener('blur', onBlur);
       session.reset();
     };
-  }, [enabled, hotkey, mode, session]);
+  }, [enabled, global, hotkey, mode, session]);
 
   // --- Linux desktop app: ask the shell to read the hotkey system-wide (#135) -------------------
   const globalWanted = enabled && prefs.global && !!hotkey;

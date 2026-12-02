@@ -13,11 +13,12 @@ import {
   formatHotkey,
   globalHotkeyReach,
   hotkeysClash,
+  isWindowsAgentVoiceChord,
 } from '../../../plugins/agentVoice/hotkey';
 import { HotkeyRecorder } from './HotkeyRecorder';
 import { usePushToTalkPrefs } from '../../../state/pushToTalk';
 import { AgentMuteMode } from '../../../plugins/agentVoice/session';
-import { isMacOS } from '../../../utils/user-agent';
+import { isMacOS, isWindows } from '../../../utils/user-agent';
 import { canInvoke } from '../../../plugins/tauri';
 import { useTranslation } from 'react-i18next';
 import { translate } from '../../../i18n';
@@ -76,6 +77,8 @@ export function AgentVoiceSettings() {
   const [recording, setRecording] = useState(false);
   const stopRecording = useCallback(() => setRecording(false), []);
   const mac = isMacOS();
+  const windows = isWindows();
+  const chord = windows && isWindowsAgentVoiceChord(prefs.hotkey);
   const desktop = canInvoke();
   const fnPossible = mac && desktop;
   const linuxDesktop = desktop && !mac;
@@ -180,11 +183,12 @@ export function AgentVoiceSettings() {
                     <Text size="B300">
                       {recording
                         ? t('settings.agentVoice.pressAKey')
-                        : formatHotkey(prefs.hotkey, mac)}
+                        : chord ? 'Ctrl + Left Win' : formatHotkey(prefs.hotkey, mac)}
                     </Text>
                   </Button>
                   {recording && (
                     <HotkeyRecorder
+                      allowWindowsChord={windows}
                       onRecord={(hotkey) => updateAgentVoicePrefs({ hotkey })}
                       onDone={stopRecording}
                     />
@@ -195,7 +199,9 @@ export function AgentVoiceSettings() {
             {linuxDesktop && (
               <InsetRow
                 title={t('settings.agentVoice.alsoInTheBackground')}
-                description={t('settings.agentVoice.reservesTheKeyFor')}
+                description={chord
+                  ? t('settings.agentVoice.sharedWindowsShortcut')
+                  : t('settings.agentVoice.reservesTheKeyFor')}
                 after={
                   <Switch
                     variant="Primary"

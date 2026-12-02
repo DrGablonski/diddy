@@ -11,15 +11,15 @@ const MAX_PENDING = 4096;
  * After that `onKey(true|false)` follows press / release and `onEnd(reason)` fires if the helper ends on
  * its own (session closed by the desktop, crash); stop() ends it silently.
  */
-const startPortalShortcut = ({
-  command, id, trigger, description, onKey, onEnd, log = () => {}, spawnProcess = spawn, timeoutMs = 130000,
+const startShortcutProcess = ({
+  command, args, onKey, onEnd, log = () => {}, spawnProcess = spawn, timeoutMs = 130000,
 }) =>
   new Promise((resolve) => {
     let child;
     try {
-      child = spawnProcess(command, [id, trigger, description], { stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawnProcess(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch (error) {
-      log(`agent voice: portal helper did not start: ${error.message}`);
+      log(`global shortcut helper did not start: ${error.message}`);
       resolve({ ok: false, reason: 'no-helper' });
       return;
     }
@@ -86,13 +86,16 @@ const startPortalShortcut = ({
       errors = (errors + data.toString()).slice(-400);
     });
     child.on('error', (error) => {
-      log(`agent voice: portal helper failed: ${error.message}`);
+      log(`global shortcut helper failed: ${error.message}`);
       finish(error.code === 'ENOENT' ? 'no-helper' : 'exited');
     });
     child.on('exit', (code, signal) => {
-      if (errors.trim()) log(`agent voice: portal helper: ${errors.trim().replace(/\s+/g, ' ')}`);
+      if (errors.trim()) log(`global shortcut helper: ${errors.trim().replace(/\s+/g, ' ')}`);
       finish(reason ?? (code === 0 && !signal ? 'closed' : 'exited'));
     });
   });
 
-module.exports = { startPortalShortcut };
+const startPortalShortcut = ({ id, trigger, description, ...options }) =>
+  startShortcutProcess({ ...options, args: [id, trigger, description] });
+
+module.exports = { startPortalShortcut, startShortcutProcess };

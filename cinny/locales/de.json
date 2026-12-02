@@ -571,6 +571,7 @@
       "view": "Ansehen"
     },
     "agentVoice": {
+      "sharedWindowsShortcut": "Diddy und deine Diktier-App können beide Strg + linke Windows-Taste verwenden.",
       "talkingToAnAgent": "Mit einem Agenten sprechen",
       "worksWithAnyDictation": "Klappt mit jedem Diktierwerkzeug (OpenWhispr, Wispr Flow, …): Stell hier dieselbe Taste ein. Dafür muss unten „Diktier-Tastenkürzel erkennen“ an sein, auch für die Befehle.",
       "otherSetupsCanTell": "Andere Aufbauten können es der Desktop-App direkt sagen, etwa aus einem Tool zum Umbelegen von Tasten:",

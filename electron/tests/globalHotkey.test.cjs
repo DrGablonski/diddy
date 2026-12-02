@@ -235,6 +235,37 @@ test('Wayland without a usable portal falls back to the window hotkey and CLI, a
   assert.equal(lone.started.length, 0);
 });
 
+test('Windows uses the native modifier chord and forwards a short press and release', async () => {
+  const trigger = createAgentVoiceTrigger();
+  let callbacks;
+  let stopped = false;
+  const hotkey = createAgentVoiceHotkey({
+    env: {},
+    trigger,
+    globalShortcut: { register: () => assert.fail('modifier-only chord must use the native helper') },
+    startWindowsChord: async (options) => {
+      callbacks = options;
+      return { ok: true, stop: () => { stopped = true; } };
+    },
+  });
+  assert.deepEqual(await hotkey.bind(key('MetaLeft', 'c')), {
+    path: 'windows',
+    trigger: 'Ctrl + Left Win',
+  });
+
+  callbacks.onKey(false);
+  const pressed = trigger.wait(trigger.state());
+  callbacks.onKey(true);
+  callbacks.onKey(false);
+  assert.deepEqual(await pressed, { key: true, trigger: false });
+  assert.deepEqual(await trigger.wait(await pressed), { key: false, trigger: false });
+
+  hotkey.close();
+  assert.equal(stopped, true);
+  callbacks.onKey(true);
+  assert.deepEqual(trigger.state(), { key: null, trigger: false });
+});
+
 test('X11: portal first, then Electron globalShortcut with toggle semantics', async () => {
   const noPortal = harness({ env: { XDG_SESSION_TYPE: 'x11' }, portal: async () => ({ ok: false, reason: 'no-portal' }) });
   const info = await noPortal.hotkey.bind(key('F13', 'c'));

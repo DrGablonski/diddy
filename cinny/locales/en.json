@@ -571,6 +571,7 @@
       "view": "View"
     },
     "agentVoice": {
+      "sharedWindowsShortcut": "Diddy shares Ctrl + Left Win with your dictation app.",
       "talkingToAnAgent": "Talking to an agent",
       "worksWithAnyDictation": "Works with any dictation tool (OpenWhispr, Wispr Flow, ...): set the same key here. Needs \"Detect dictation hotkey\" below to be on, also for the commands.",
       "otherSetupsCanTell": "Other setups can tell the desktop app directly, e.g. from a key-remapping tool:",
