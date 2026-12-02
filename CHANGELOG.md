@@ -1,6 +1,6 @@
 # Changelog
 
-## Unveröffentlicht
+## 1.14.0 (2026-12-02)
 
 - **Calls: Fehlersuche im ganzen Call-Code (macOS, Linux, Windows, iOS, Android):** Nach dem Review des Bildschirmton-Wegs haben zwei Code-Reviews den Call-Code aller Plattformen nach ähnlichen versteckten Fehlern durchsucht, danach haben zwei weitere Review-Runden die Fixes geprüft. Behoben ist alles, was dabei gefunden wurde:
   - **Auflegen und Wechseln (alle Plattformen):** Mikrofon, Kamera, Bildschirm und LiveKit enden zuerst, erst danach geht die leere Call-Mitgliedschaft an den Server. Vorher lief das Medium weiter, solange die Server-Anfrage hing. Schreibvorgänge der Mitgliedschaft laufen pro Raum nacheinander, damit ein altes Auflegen keinen neuen Beitritt löscht. Schnelle Call-Wechsel werden nacheinander abgearbeitet, späte Rückmeldungen beenden nur noch ihren eigenen Call. Android: „Auflegen“ in einer alten Benachrichtigung beendet nicht mehr den neuen Call.
