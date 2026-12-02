@@ -491,14 +491,17 @@ async def test_no_start_path_overlaps_a_run_that_is_still_ending():
     await settle()
     assert_drained_first()
 
-    # a restart while after_loop runs does not cut the hook short
+    # a restart while after_loop runs cancels the hook once (cleanup belongs in its finally,
+    # see the tests below); the new run still opens only after the old run has ended
     events.clear()
     job.cancel()
     await asyncio.sleep(0.01)
+    old = job._ending
     job.restart()
     job.restart()
     await settle()
-    assert_drained_first()
+    assert events[:2] == ["closing", "open"] and events.count("open") == 1, events
+    assert old.done()
     job.cancel()
     await settle()
 
@@ -544,44 +547,10 @@ async def test_cancel_ends_a_run_whose_body_swallows_the_cancel():
     assert not job.is_running()
 
 
-async def test_cancel_ends_an_after_loop_that_waits_forever():
-    events = []
 
-    @tasks.loop(seconds=0.01)
-    async def job():
-        events.append("run")
-
-    @job.after_loop
-    async def closed():
-        events.append("closing")
-        await asyncio.Event().wait()            # e.g. closing a connection that never answers
-
-    job.start()
-    await asyncio.sleep(0.03)
-    job.cancel()
-    await asyncio.sleep(0.02)
-    assert events[-1] == "closing"
-    # a restart waits for the hook ...
-    job.restart()
-    await asyncio.sleep(0.03)
-    assert job._old_run() is not None, "still waiting for after_loop"
-    # ... an explicit cancel ends it, and the next start begins
-    job.cancel()
-    await asyncio.sleep(0.01)
-    assert job._old_run() is None
-    events.clear()
-    job.start()
-    await asyncio.sleep(0.03)
-    assert "run" in events
-    job.cancel()
-    await asyncio.sleep(0.02)
-    job.cancel()
-    await asyncio.sleep(0.01)
-    assert not job.is_running()
-
-
-async def test_a_cancelled_after_loop_finishes_its_cleanup_before_the_next_run():
-    events = []
+def _closing_job(events):
+    """A loop whose after_loop waits for a close signal, then closes a shared resource in an
+    async finally (like a connection that has to be shut down)."""
 
     @tasks.loop(seconds=0.01)
     async def job():
@@ -595,24 +564,74 @@ async def test_a_cancelled_after_loop_finishes_its_cleanup_before_the_next_run()
     async def closed():
         events.append("closing")
         try:
-            await asyncio.Event().wait()        # waits for the connection to close
+            await asyncio.Event().wait()        # waits for a close signal that never comes
         finally:
             await asyncio.sleep(0.05)           # async cleanup of the shared resource
             events.append("closed")
 
+    return job
+
+
+async def _until(predicate, timeout=2.0):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(poll(), timeout)
+
+
+async def _shut(job):
+    """Ends the loop for good (cancel reaches the body, then the hook once), bounded in time."""
+    for _ in range(3):
+        job.cancel()
+        await asyncio.sleep(0.01)
+    if job._task is not None:
+        await asyncio.wait_for(asyncio.wait({job._task}), 2)
+
+
+async def test_restart_while_after_loop_waits_cancels_it_once_and_waits_for_its_cleanup():
+    events = []
+    job = _closing_job(events)
     job.start()
-    await asyncio.sleep(0.03)
+    await _until(lambda: "run" in events)
     job.cancel()
+    await _until(lambda: "closing" in events)   # the hook waits for its close signal
+    events.clear()
+    new = job.restart()                         # must not hang (no shield) ...
+    await _until(lambda: "open" in events)
+    # ... and the old cleanup ended before the new run opened
+    assert events[:2] == ["closed", "open"], events
+    assert job._task is new
+    await _shut(job)
+
+
+async def test_cancel_then_start_runs_the_old_cleanup_first():
+    events = []
+    job = _closing_job(events)
+    job.start()
+    await _until(lambda: "run" in events)
+    job.cancel()                                # reaches the body
+    await _until(lambda: "closing" in events)
+    events.clear()
+    job.cancel()                                # reaches the waiting hook, once
+    job.start()
+    await _until(lambda: "open" in events)
+    assert events[:2] == ["closed", "open"], events
+    await _shut(job)
+
+
+async def test_restart_during_the_finally_after_a_cancel_does_not_cut_the_cleanup():
+    events = []
+    job = _closing_job(events)
+    job.start()
+    await _until(lambda: "run" in events)
+    job.cancel()
+    await _until(lambda: "closing" in events)
+    job.cancel()                                # the hook is cancelled: its finally runs now
     await asyncio.sleep(0.01)
     events.clear()
-    job.cancel()                                # ends the hanging hook ...
-    job.start()                                 # ... and a new run follows
-    await asyncio.sleep(0.12)
-    seen = list(events)
-    # end the new run and its hanging hook before asserting, so a failure does not hang teardown
-    job.cancel()
-    await asyncio.sleep(0.01)
-    job.cancel()
-    await asyncio.sleep(0.08)
-    # the old cleanup ends before the new run opens the shared resource
-    assert seen[:2] == ["closed", "open"], seen
+    job.restart()                               # during that finally: no second cancellation
+    job.restart()                               # nor from a second restart
+    await _until(lambda: "open" in events)
+    assert events[:2] == ["closed", "open"], events
+    assert events.count("open") == 1, events
+    await _shut(job)

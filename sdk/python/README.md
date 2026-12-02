@@ -281,8 +281,10 @@ poll.start(); poll.stop(); poll.restart()
 `@refresh.before_loop`, `@refresh.after_loop`, `@refresh.error` und `change_interval(...)` gibt es auch. Ein
 fehlgeschlagener Lauf kommt ins Log, die Schleife läuft weiter. `@bot.every(sekunden)` bleibt als Kurzform.
 `restart()` und ein `start()` nach `stop()` oder `cancel()` warten, bis der alte Lauf samt `after_loop` fertig
-ist: ein Hook, der eine gemeinsame Verbindung schließt, trifft nie den neuen Lauf. Ein `cancel()`, während
-`after_loop` läuft, bricht den Hook ab (ein Hook, der ewig hängt, hält dann nichts mehr auf).
+ist: ein Hook, der eine gemeinsame Verbindung schließt, trifft nie den neuen Lauf. Läuft `after_loop` gerade, bricht
+`cancel()` oder `restart()` ihn genau einmal ab; sein `finally` läuft zu Ende, bevor der neue Lauf beginnt.
+Aufräumen gehört deshalb in ein `finally`. Ein Hook, der den Abbruch schluckt und ewig weiterläuft, hält den
+neuen Lauf auf.
 
 ## Knöpfe mit Python-Code (Views)
 
