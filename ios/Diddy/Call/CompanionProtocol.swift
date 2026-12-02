@@ -115,15 +115,28 @@ enum CompanionProtocol {
     }
 
     /// Whether a phone that joined for the computer may start its media (R4). A computer that
-    /// confirms joins must have said `confirmed` for this request; with an older computer the
-    /// request's deadline decides, as before.
-    static func joinGate(confirmsJoin: Bool, confirmed: Bool, cancelled: Bool, deadline: Double,
+    /// confirms joins must have said `confirmed` for this request within `confirmWaitSeconds` of
+    /// the join; with an older computer the request's deadline decides, as before.
+    /// - `joinedAt`, `now`, `confirmedAt`: `monotonicSeconds` (Q8). A confirmation that arrives
+    ///   late, e.g. while the app was suspended, counts by when it arrived, not by when the wait
+    ///   loop runs again; the wall clock cannot be set back past the limit either.
+    /// - `deadline`, `wallNow`: seconds since 1970, for older computers only.
+    static func joinGate(confirmsJoin: Bool, confirmedAt: Double?, cancelled: Bool, deadline: Double, wallNow: Double,
                          joinedAt: Double, now: Double) -> JoinGate {
         if cancelled { return .leave }
-        guard confirmsJoin else { return now < deadline ? .start : .leave }
-        if confirmed { return .start }
+        guard confirmsJoin else { return wallNow < deadline ? .start : .leave }
+        if let confirmedAt { return confirmedAt - joinedAt < confirmWaitSeconds ? .start : .leave }
         return now - joinedAt < confirmWaitSeconds ? .wait : .leave
     }
+
+    /// Seconds on a clock that only moves forward and keeps counting while the device sleeps
+    /// (`ContinuousClock`; `ProcessInfo.systemUptime` stops in sleep). Only differences count.
+    static var monotonicSeconds: Double {
+        let elapsed = monotonicOrigin.duration(to: ContinuousClock.now).components
+        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+    }
+
+    private static let monotonicOrigin = ContinuousClock.now
 
     /// Camera, microphone and screen of a companion call are held back: the computer confirms
     /// joins and has not done so yet. The phone's own controls may not start them either (Q3).

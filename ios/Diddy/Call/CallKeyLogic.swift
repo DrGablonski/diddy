@@ -318,6 +318,10 @@ struct ReceivedKeyStore {
         /// When the sender sent it (`sent_ts` of the key message, the sender's clock): the explicit
         /// generation of a key. Element Call and Diddy send it; nil for senders that do not.
         var sentTs: UInt64? = nil
+        /// How many membership changes of its device had been seen when it arrived. `sent_ts`
+        /// orders keys only within one such generation: a device clock set back between two
+        /// memberships must not make the new membership's key lose to the old one (Q6).
+        var epoch = 0
         /// Sent for an earlier membership of its device (it left, or left and joined again): it
         /// no longer counts as "their key arrived", or a lost new key would never be noticed.
         var stale = false
@@ -339,7 +343,7 @@ struct ReceivedKeyStore {
     private var nextSeq = 1
     /// Per legacy member device seen in the call: the `created_ts` of its membership (nil: not in
     /// the call), and the newest key that had arrived when that membership was first seen (`seq`).
-    private var generations: [CallDevice: (createdTs: UInt64?, firstSeq: Int)] = [:]
+    private var generations: [CallDevice: (createdTs: UInt64?, firstSeq: Int, epoch: Int)] = [:]
 
     init(limit: Int = ReceivedKeyStore.defaultLimit) { self.limit = limit }
 
@@ -347,7 +351,7 @@ struct ReceivedKeyStore {
     mutating func add(userId: String, deviceId: String, memberId: String?, index: Int32, key: Data, sentTs: UInt64? = nil) {
         let device = CallDevice(userId: userId, deviceId: deviceId)
         var entry = Entry(userId: userId, deviceId: deviceId, memberId: memberId, index: index, key: key,
-                          seq: nextSeq, sentTs: sentTs)
+                          seq: nextSeq, sentTs: sentTs, epoch: generations[device]?.epoch ?? 0)
         // The device's membership is known: a key with its own time is placed at once (one sent
         // before that membership was created is an earlier one's). Without a membership (yet),
         // or without a time, it waits for the next look.
@@ -368,11 +372,13 @@ struct ReceivedKeyStore {
 
     /// Whether `incoming` takes the slot of `existing` (same device and slot):
     /// - a key of an earlier membership never replaces one of the current membership;
-    /// - with both times known, a key sent earlier never replaces one sent later;
-    /// - otherwise the newest arrival wins (Element Call does the same).
+    /// - within one membership generation (no change of the device's membership seen between the
+    ///   two arrivals) and with both times known, a key sent earlier never replaces one sent later;
+    /// - otherwise the newest arrival wins, as on main and in Element Call: across an observed
+    ///   leave and rejoin the newer generation's key wins, whatever the sender's clock said (Q6).
     static func replaces(_ incoming: Entry, _ existing: Entry) -> Bool {
         if incoming.stale, !existing.stale { return false }
-        if let new = incoming.sentTs, let old = existing.sentTs, new < old { return false }
+        if incoming.epoch == existing.epoch, let new = incoming.sentTs, let old = existing.sentTs, new < old { return false }
         return true
     }
 
@@ -406,7 +412,7 @@ struct ReceivedKeyStore {
                 where entries[position].userId == device.userId && entries[position].deviceId == device.deviceId {
                 entries[position].stale = Self.isStale(entries[position], createdTs: now, firstSeq: seen?.firstSeq)
             }
-            generations[device] = (now, newest)
+            generations[device] = (now, newest, (seen?.epoch ?? 0) + 1)
         }
     }
 

@@ -264,8 +264,6 @@ final class ScheduledMessageStore: ObservableObject {
     private func deliver(_ batch: [Scheduled], dueAt: Date?) async {
         let ids = Set(batch.map(\.id))
         sendingIds.formUnion(ids)
-        // Saved as being sent by a run that ended before it knew the outcome (Q7).
-        let uncertain = Set(items.filter { ids.contains($0.id) && SendLaterLogic.uncertain($0) }.map(\.id))
         items = SendLaterLogic.markSending(items, ids: ids, now: Date())
         save()
         for planned in batch {
@@ -274,7 +272,7 @@ final class ScheduledMessageStore: ObservableObject {
                 sendingIds.remove(planned.id)
                 continue
             }
-            let attempt = await sendLocal(item, uncertain: uncertain.contains(item.id))
+            let attempt = await sendLocal(item)
             items = SendLaterLogic.afterAttempt(items, id: item.id, attempt: attempt, now: Date())
             save()
             sendingIds.remove(item.id)
@@ -285,7 +283,7 @@ final class ScheduledMessageStore: ObservableObject {
         }
     }
 
-    private func sendLocal(_ item: Scheduled, uncertain: Bool = false) async -> SendLaterLogic.Attempt {
+    private func sendLocal(_ item: Scheduled) async -> SendLaterLogic.Attempt {
         guard let account, let room = account.room(item.roomId), room.membership() == .joined else {
             lateNotices[item.roomId] = "A scheduled message could not be sent: you are no longer in this chat."
             return .impossible
@@ -293,27 +291,20 @@ final class ScheduledMessageStore: ObservableObject {
         do {
             // only a room known to be unencrypted goes the plain way; unknown counts as encrypted
             if (try? await room.latestEncryptionState()) != .notEncrypted {
-                // Only the SDK can encrypt, and it picks its own transaction id (the pinned SDK has
-                // no send that takes ours). The content carries a marker instead; a send an ended
-                // app may have finished is looked up by it before it goes out again (Q7).
-                guard let content = SendLaterLogic.markedContent(item) else {
-                    lateNotices[item.roomId] = "A scheduled message could not be sent: its content is damaged."
-                    return .impossible
+                // Only the SDK can encrypt, and it picks its own transaction id (the pinned SDK
+                // 26.10.27 has no send that takes ours), so a retry could post it twice. As on main:
+                // off the list (saved) before it goes out, so at most once. Limit: an app that ends
+                // after this and before the server took it loses the message. A failed send is
+                // not tried again by itself: it stays as "not sent" for Send Now or Cancel (Q7).
+                remove([item.id])
+                do {
+                    _ = try await room.sendRaw(eventType: "m.room.message", content: item.contentJSON, requestConfigOverride: nil)
+                } catch {
+                    items.append(SendLaterLogic.heldAfterFailure(item))
+                    save()
+                    lateNotices[item.roomId] = "A scheduled message could not be sent (\(error.friendlyMessage)). It may have arrived anyway; check the chat, then send it again or cancel it under Scheduled."
+                    return .held
                 }
-                if uncertain {
-                    switch await SentMarkerSearch.find(item, in: room, ownUserId: account.userId) {
-                    case .found:
-                        DiagLog.shared.write("send later: an earlier run had sent it already, not sending again")
-                        return .sent
-                    case .unknown:
-                        // Not sent twice: looked at again in a minute.
-                        lateNotices[item.roomId] = "A scheduled message is being checked before it goes out again. Diddy tries again in a minute."
-                        return .failed
-                    case .notFound:
-                        break
-                    }
-                }
-                _ = try await room.sendRaw(eventType: "m.room.message", content: content, requestConfigOverride: nil)
             } else {
                 // the same transaction id on every attempt: the server posts it only once
                 guard let data = item.contentJSON.data(using: .utf8),
@@ -349,61 +340,3 @@ final class ScheduledMessageStore: ObservableObject {
     }
 }
 
-/// Looks through the newest events of a room for one this account sent with a send-later marker
-/// (SendLaterLogic.markerKey). The server has only ciphertext; the SDK's timeline decrypts, and
-/// each item's decrypted JSON carries the marker (as DiddyOptionsFeed reads it).
-@MainActor
-enum SentMarkerSearch {
-    enum Result { case found, notFound, unknown }
-
-    private static let pageSize: UInt16 = 50
-    private static let maxPages = 4
-
-    static func find(_ item: SendLaterLogic.Scheduled, in room: Room, ownUserId: String) async -> Result {
-        let configuration = TimelineConfiguration(
-            focus: .live(hideThreadedEvents: false), filter: .all, internalIdPrefix: "diddy-sendlater",
-            dateDividerMode: .daily, trackReadReceipts: .disabled, reportUtds: false
-        )
-        guard let timeline = try? await room.timelineWithConfiguration(configuration: configuration) else { return .unknown }
-        final class Box: @unchecked Sendable { var items: [TimelineItem] = [] }
-        let box = Box()
-        let listener = await timeline.addListener(listener: TimelineUpdates { diffs in
-            Task { @MainActor in for diff in diffs { ListDiff<TimelineItem>(diff).apply(to: &box.items) } }
-        })
-        defer { listener.cancel() }
-        var complete = false
-        for _ in 0..<maxPages {
-            do {
-                if try await timeline.paginateBackwards(numEvents: pageSize) { complete = true; break }
-            } catch {
-                return .unknown
-            }
-            // the listener delivers on its own thread
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if contains(box.items, item, ownUserId: ownUserId) { return .found }
-            // older than the first attempt: it is not further back
-            if let oldest = box.items.compactMap({ $0.asEvent()?.timestamp }).min(),
-               let since = item.sendingSince, Double(oldest) / 1000 < since.timeIntervalSince1970 - 60 {
-                complete = true
-                break
-            }
-        }
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        if contains(box.items, item, ownUserId: ownUserId) { return .found }
-        // An own event that cannot be decrypted might be it: do not send twice on a guess.
-        let ownUndecryptable = box.items.contains { timelineItem in
-            guard let event = timelineItem.asEvent(), event.sender == ownUserId,
-                  case .msgLike(let content) = event.content, case .unableToDecrypt = content.kind else { return false }
-            return true
-        }
-        return complete && !ownUndecryptable ? .notFound : .unknown
-    }
-
-    private static func contains(_ items: [TimelineItem], _ item: SendLaterLogic.Scheduled, ownUserId: String) -> Bool {
-        items.contains { timelineItem in
-            guard let event = timelineItem.asEvent(), event.isRemote, event.sender == ownUserId,
-                  let json = event.lazyProvider.debugInfo().originalJson else { return false }
-            return SendLaterLogic.isSent(item, eventJson: json, ownUserId: ownUserId)
-        }
-    }
-}

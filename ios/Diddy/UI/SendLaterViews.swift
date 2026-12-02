@@ -229,6 +229,8 @@ struct ScheduledMessagesSheet: View {
                      row.route == .server ? "Sent by the server" : "Only while Diddy runs"]
         if row.local == nil { parts.append("scheduled on another device") }
         if let local = row.local, !store.canChange(local) { parts.append("being sent") }
+        // a failed encrypted send: not tried again by itself (it may have arrived)
+        if row.local?.notSent == true { parts.append("not sent: check the chat, then Send Now or Cancel") }
         return parts.joined(separator: " · ")
     }
 

@@ -448,6 +448,36 @@ do {
           "no times, same membership: the newest arrival wins")
 }
 
+// MARK: A device clock set back between two memberships (round 5, Q6)
+
+do {
+    let desk = CallDevice(userId: "@alice:hs", deviceId: "DESK")
+    let kOld = Data([0xC1]), kNew = Data([0xD2])
+    // The desk's clock ran 10 min ahead while its first key was sent, then it was corrected; it
+    // left and joined again. Its new slot-0 key has the smaller sent_ts but belongs to the new
+    // membership and must take the slot.
+    let ahead: UInt64 = 1_700_000_600_000, t1: UInt64 = 1_700_000_000_000, t2 = t1 + 60_000
+    var keys = ReceivedKeyStore()
+    keys.observe(members: [desk: t1])
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: ahead)
+    _ = keys.installs(legacyMembers: [desk], liveKit: [desk.identity])
+    keys.observe(members: [:])
+    keys.observe(members: [desk: t2])
+    keys.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    check(keys.entries.filter { $0.index == 0 }.map(\.key) == [kNew], "after an observed rejoin the new key takes the slot, despite its smaller sent_ts")
+    check(keys.installs(legacyMembers: [desk], liveKit: [desk.identity]) == [ReceivedKeyStore.Install(identity: desk.identity, index: 0, key: kNew)],
+          "and it is set")
+    check(keys.keysFrom == [desk.identity], "their key counts")
+
+    // a rejoin seen only as a new created_ts (no leave in between) counts the same
+    var direct = ReceivedKeyStore()
+    direct.observe(members: [desk: t1])
+    direct.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kOld, sentTs: ahead)
+    direct.observe(members: [desk: t2])
+    direct.add(userId: "@alice:hs", deviceId: "DESK", memberId: nil, index: 0, key: kNew, sentTs: t2 + 100)
+    check(direct.entries.map(\.key) == [kNew], "a new generation's key wins")
+}
+
 // MARK: A recipient leaves during the rotation (Q5)
 
 do {

@@ -35,10 +35,11 @@ final class CompanionService: ObservableObject {
     private var cancelled: [String] = []
 
     func isCancelled(_ requestId: String) -> Bool { cancelled.contains(requestId) }
-    /// Requests the computer confirmed after this phone joined (`confirmed`, CompanionProtocol.joinGate).
-    private var confirmed: [String] = []
+    /// Requests the computer confirmed after this phone joined (`confirmed`, CompanionProtocol.joinGate),
+    /// with when the confirmation arrived (`CompanionProtocol.monotonicSeconds`, Q8).
+    private var confirmed: [(requestId: String, at: Double)] = []
 
-    func isConfirmed(_ requestId: String) -> Bool { confirmed.contains(requestId) }
+    func confirmedAt(_ requestId: String) -> Double? { confirmed.first { $0.requestId == requestId }?.at }
 
     private init() {}
 
@@ -103,8 +104,8 @@ final class CompanionService: ObservableObject {
                     removeNotification(for: offer)
                 }
             }
-            if control.confirmed, !control.end {
-                confirmed.append(control.requestId)
+            if control.confirmed, !control.end, confirmedAt(control.requestId) == nil {
+                confirmed.append((control.requestId, CompanionProtocol.monotonicSeconds))
                 if confirmed.count > 32 { confirmed.removeFirst(confirmed.count - 32) }
             }
             guard let session = calls?.current, session.companion?.requestId == control.requestId else { return }
