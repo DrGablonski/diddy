@@ -906,8 +906,10 @@ export const RoomInput = forwardRef<HTMLDivElement, RoomInputProps>(
                 className={css.ComposerIconButton}
                 aria-label="Add attachment or poll"
                 aria-expanded={!!addMenuAnchor}
-                onClick={(event) =>
-                  setAddMenuAnchor(addMenuAnchor ? undefined : event.currentTarget.getBoundingClientRect())
+                onClick={(event: React.MouseEvent<HTMLButtonElement>) =>
+                  setAddMenuAnchor(
+                    addMenuAnchor ? undefined : event.currentTarget.getBoundingClientRect()
+                  )
                 }
               >
                 <Icon src={Icons.PlusCircle} />
