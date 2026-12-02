@@ -140,6 +140,13 @@ enum CompanionProtocol {
 
     /// Camera, microphone and screen of a companion call are held back: the computer confirms
     /// joins and has not done so yet. The phone's own controls may not start them either (Q3).
+    /// Whether the microphone opens at the confirmed start: the computer asked for it (with its
+    /// later switches) and this phone was not deafened meanwhile. A local deafen during the wait
+    /// wins over the confirmation (Q9); a local mute cannot happen then, the microphone is held.
+    static func microphoneAtStart(requested: Bool, deafened: Bool) -> Bool {
+        requested && !deafened
+    }
+
     static func mediaHeld(confirmsJoin: Bool, started: Bool) -> Bool {
         confirmsJoin && !started
     }

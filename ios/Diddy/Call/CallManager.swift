@@ -1654,7 +1654,11 @@ final class CallSession: NSObject, ObservableObject {
         // The camera's target is set before the first await (Q3): a switch of the computer that
         // arrives during the start below is newer and wins.
         cameraWanted = media.camera
-        if companion.confirmsJoin, microphone {
+        if companion.confirmsJoin, microphone, deafened {
+            // Deafened on this phone during the wait: the microphone stays closed (Q9); undeafen
+            // opens it, as the computer asked for it.
+            mutedBeforeDeafen = false
+        } else if companion.confirmsJoin, CompanionProtocol.microphoneAtStart(requested: microphone, deafened: deafened) {
             micWish.set(true)
             await startMicrophone(allowed: await AVCaptureDevice.requestAccess(for: .audio))
         } else if !companion.confirmsJoin, let wanted = wish.microphone, wanted != micWish.wanted {

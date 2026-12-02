@@ -149,5 +149,19 @@ do {
           == C.Media(camera: false, microphone: true, screen: true), "a switch on is kept too; the screen stays as asked")
 }
 
+// Q9: deafened on the phone during the wait, the confirmation comes late (but in time):
+// the microphone does not open, whatever the computer asked for.
+do {
+    let confirmedLate = C.joinGate(confirmsJoin: true, confirmedAt: 100 + C.confirmWaitSeconds - 1, cancelled: false, deadline: 200,
+                                   wallNow: 101, joinedAt: 100, now: 100 + C.confirmWaitSeconds - 0.5)
+    check(confirmedLate == .start, "a late confirmation within the wait starts the media")
+    var wish = C.ControlWish()
+    wish.take(C.Control(requestId: "r", microphone: true, camera: nil, end: false))
+    let media = wish.applied(to: C.Media(camera: false, microphone: true, screen: false))
+    check(!C.microphoneAtStart(requested: media.microphone, deafened: true), "deafened during the wait: the microphone stays closed")
+    check(C.microphoneAtStart(requested: media.microphone, deafened: false), "not deafened: it opens as asked")
+    check(!C.microphoneAtStart(requested: false, deafened: false), "not asked for: closed")
+}
+
 if failures > 0 { print("\(failures) companion check(s) failed"); exit(1) }
 print("companion checks passed")
