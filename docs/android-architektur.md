@@ -52,7 +52,7 @@ FCM ist bewusst nicht drin (Entscheidung unten): Es bräuchte ein Firebase-Proje
 
 - Nach **„Beenden erzwingen“** kommt kein Push an, bis Diddy wieder geöffnet wird (Android-Regel).
 - Energiesparmodi mancher Hersteller verzögern Push und Hintergrundverbindung.
-- **App-Ton beim Teilen** gibt es nur ab Android 10 und nur für Apps, die Aufnahme erlauben; DRM-Inhalte bleiben stumm. Er läuft über das Mikrofon-Signal, ist also bei stummem Mikro ebenfalls stumm.
+- **App-Ton beim Teilen** gibt es nur ab Android 10 und nur für Apps, die Aufnahme erlauben; DRM-Inhalte bleiben stumm. LiveKit Android 2.30 hat nur eine Audioquelle für alle eigenen Spuren, deshalb läuft er im Mikrofon-Signal mit und nicht als eigene Bildschirm-Tonspur. Folgen: Bei stummem Mikro bleibt die Spur an und nur die Stimme wird stumm geschaltet, andere sehen das Mikro dann als an. Empfänger regeln ihn als Stimme, nicht als Stream-Ton, und Watch schaltet ihn nicht stumm. Während er läuft, sind Rauschunterdrückung und automatische Verstärkung aus; die Echounterdrückung läuft weiter über die ganze Mischung.
 - **Bildschirmteilen** endet, wenn Android es beendet (z. B. Sperren auf neueren Versionen); der Audio-Call läuft weiter.
 - **Telefonie-Integration:** Diddy nutzt Anrufbenachrichtigungen (CallStyle) und einen Foreground-Service vom Typ `phoneCall`, aber noch nicht Core-Telecom. Was bei einem normalen Telefonanruf mitten im Diddy-Call passiert, muss auf Geräten geprüft werden.
 - Noch nicht auf Android: Agent Voice, App-Icon wechseln und die Neuerungen aus 1.12.0 (Push-to-Talk, Umfragen, gespeicherte Nachrichten, später senden).

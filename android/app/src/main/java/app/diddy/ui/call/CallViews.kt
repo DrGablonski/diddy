@@ -119,6 +119,12 @@ suspend fun startCall(account: MatrixAccount, roomId: String, title: String, nav
 // MARK: - Over everything
 
 /**
+ * The call that asked for the microphone: the answer belongs to it, not to whatever call runs
+ * when it comes. Outside the composition, so it survives the activity being recreated meanwhile.
+ */
+private var microphoneAskedFor: java.lang.ref.WeakReference<CallSession>? = null
+
+/**
  * The call parts that sit over the whole app: the full call screen, an incoming call, "leave your
  * current call?", errors, and the microphone permission when a call starts.
  */
@@ -126,18 +132,22 @@ suspend fun startCall(account: MatrixAccount, roomId: String, title: String, nav
 fun CallOverlay(account: MatrixAccount, navigator: Navigator) {
     val scope = rememberCoroutineScope()
     val session = CallManager.current
-    val context = LocalContext.current
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) CallManager.current?.let { s ->
+        val asker = microphoneAskedFor?.get()
+        microphoneAskedFor = null
+        if (granted && asker != null && CallManager.current === asker) {
             // The call service may now keep the microphone running in the background.
-            app.diddy.call.CallService.start(context, s.roomName)
-            scope.launch { if (!s.microphoneOn) s.toggleMicrophone(true) }
+            CallManager.permissionsChanged(asker)
+            // Only if that call was waiting for it: not as the computer's camera only, not when
+            // deafened or muted on purpose meanwhile.
+            scope.launch { asker.microphonePermissionGranted() }
         }
     }
     var asked by remember { mutableStateOf(false) }
     LaunchedEffect(session) {
         if (session != null && !CallManager.microphoneAllowed && !asked) {
             asked = true
+            microphoneAskedFor = java.lang.ref.WeakReference(session)
             mic.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -312,6 +322,12 @@ private fun ConnectedCall(session: CallSession, title: String, navigator: Naviga
             onWatch = if (watchOffered) ({ watchLink = true }) else null,
         ) { navigator.show(Sheet.Members(session.roomId)) }
         Text(session.encryptionStatus, color = Theme.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        if (session.sharingAppAudio) {
+            Text(
+                "App sound goes out with your microphone: everyone hears it, also with your screen closed.",
+                color = Theme.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+        }
         session.companion?.let { role ->
             Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).clip(RoundedCornerShape(10.dp)).background(Theme.accent.copy(alpha = 0.15f)).padding(10.dp)) {
                 Text("This phone is your computer's ${listOfNotNull("camera".takeIf { role.media.camera }, "microphone".takeIf { role.media.microphone }, "screen".takeIf { role.media.screen }).joinToString(" and ")}. The call plays on your computer.", color = Theme.text, fontSize = 13.sp)
@@ -323,6 +339,13 @@ private fun ConnectedCall(session: CallSession, title: String, navigator: Naviga
                         if (result.resultCode == Activity.RESULT_OK && data != null) scope.launch { session.startScreenShare(data) }
                     }
                     TextButton(onClick = {
+                        // Too late (the computer stopped waiting or called it off) or before its
+                        // go-ahead (confirms_join): no dialog;
+                        // startScreenShare checks again when the dialog returns.
+                        if (!session.mediaMayStartNow()) {
+                            session.lastError = session.blockedStartMessage()
+                            return@TextButton
+                        }
                         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                         projection.launch(manager.createScreenCaptureIntent())
                     }) { Text("Share This Screen") }
@@ -464,12 +487,12 @@ private fun ControlBar(session: CallSession) {
     // A new permission: the call service needs the matching type to keep it in the background.
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            app.diddy.call.CallService.start(context, session.roomName)
+            CallManager.permissionsChanged(session)
             scope.launch { session.toggleCamera(true) }
         }
     }
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) app.diddy.call.CallService.start(context, session.roomName)
+        if (granted) CallManager.permissionsChanged(session)
         scope.launch { session.toggleMicrophone(granted) }
     }
     val projection = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -482,15 +505,15 @@ private fun ControlBar(session: CallSession) {
         BarButton(if (session.speakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.Filled.VolumeDown, "Speaker", highlight = session.speakerOn) { session.toggleSpeaker() }
         Box {
             BarButton(
-                if (session.cameraOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff, "Camera", highlight = session.cameraOn,
+                if (session.cameraButtonOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff, "Camera", highlight = session.cameraButtonOn,
                 onLongClick = { if (session.cameraOn) session.flipCamera() },
             ) {
-                if (!session.cameraOn && !CallManager.cameraAllowed) camera.launch(Manifest.permission.CAMERA)
+                if (!session.cameraButtonOn && !CallManager.cameraAllowed) camera.launch(Manifest.permission.CAMERA)
                 else scope.launch { session.toggleCamera(true) }
             }
         }
-        BarButton(if (session.microphoneOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", warn = !session.microphoneOn) {
-            if (!session.microphoneOn && !CallManager.microphoneAllowed) mic.launch(Manifest.permission.RECORD_AUDIO)
+        BarButton(if (session.microphoneButtonOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", warn = !session.microphoneButtonOn) {
+            if (!session.microphoneButtonOn && !CallManager.microphoneAllowed) mic.launch(Manifest.permission.RECORD_AUDIO)
             else scope.launch { session.toggleMicrophone(true) }
         }
         BarButton(if (session.screenSharing) Icons.Filled.StopScreenShare else Icons.Filled.ScreenShare, "Share Screen", highlight = session.screenSharing) {
@@ -603,7 +626,7 @@ fun VoiceStatusBar(account: MatrixAccount, navigator: Navigator, rounded: Boolea
             Text("${session.roomName} · ${session.members.size} in voice", color = Theme.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Box(Modifier.size(40.dp).clip(CircleShape).clickable { scope.launch { session.toggleMicrophone(CallManager.microphoneAllowed) } }, contentAlignment = Alignment.Center) {
-            Icon(if (session.microphoneOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", tint = if (session.microphoneOn) Theme.text else Theme.danger)
+            Icon(if (session.microphoneButtonOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", tint = if (session.microphoneButtonOn) Theme.text else Theme.danger)
         }
         Box(Modifier.size(40.dp).clip(CircleShape).clickable { scope.launch { CallManager.leave() } }, contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.CallEnd, "Leave call", tint = Theme.danger)
@@ -696,7 +719,9 @@ fun CallSettingsPage() {
         }
         if (android.os.Build.VERSION.SDK_INT >= 29) FormSection(
             "Screen Sharing",
-            "Sends the sound of videos and games along with your screen, mixed into your microphone (so it stops while you are muted). " +
+            "Sends the sound of videos and games along with your screen. On Android it goes out inside your microphone track, " +
+                "not as its own screen sound: everyone in the call hears it, also those who keep your screen closed, at the volume " +
+                "they set for you, and it keeps going while you are muted. " +
                 "Apps that do not allow recording and protected videos stay silent. Diddy's own sound is never sent back.",
         ) {
             FormToggle("Share App Sound", appAudio, onChange = setAppAudio)

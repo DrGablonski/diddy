@@ -82,5 +82,26 @@ var badRate = audioHeader
 badRate.sampleRate = 0
 check(W.AudioHeader.decode(badRate.encoded() + samples) == nil, "no sample rate refused")
 
+// interleaved: one buffer with all frames
+check(!audioHeader.isNonInterleaved, "0xE is interleaved")
+check(audioHeader.bufferRanges(sampleBytes: 12) == [0..<12], "interleaved: one range")
+check(audioHeader.bufferRanges(sampleBytes: 11) == nil, "interleaved: too short")
+
+// non-interleaved (flag 1 << 5): one plane per channel, bytesPerFrame per channel
+let planar = W.AudioHeader(sampleRate: 48_000, formatID: 0x6C70636D, formatFlags: 0x9 | W.AudioHeader.nonInterleavedFlag,
+                           bytesPerPacket: 4, framesPerPacket: 1, bytesPerFrame: 4, channelsPerFrame: 2,
+                           bitsPerChannel: 32, frameCount: 3)
+check(planar.isNonInterleaved, "flag read")
+check(planar.bufferRanges(sampleBytes: 24) == [0..<12, 12..<24], "planes back to back")
+check(planar.bufferRanges(sampleBytes: 32) == [0..<12, 16..<28], "padded planes: equal parts")
+check(planar.bufferRanges(sampleBytes: 25) == [0..<12, 12..<24], "odd extra bytes: tight planes")
+check(planar.bufferRanges(sampleBytes: 23) == nil, "second plane short")
+let planarSamples = Data((0..<24).map { UInt8($0) })
+check(W.AudioHeader.decode(planar.encoded() + planarSamples)?.0 == planar, "planar sound decoded")
+check(W.AudioHeader.decode(planar.encoded() + planarSamples.prefix(20)) == nil, "planar: both planes must be there")
+var mono = planar
+mono.channelsPerFrame = 1
+check(mono.bufferRanges(sampleBytes: 12) == [0..<12], "planar mono: one range")
+
 if failures > 0 { print("\(failures) broadcast wire check(s) failed"); exit(1) }
 print("broadcast wire checks passed")

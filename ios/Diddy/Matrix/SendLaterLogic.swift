@@ -170,6 +170,12 @@ enum SendLaterLogic {
         /// The composer text, put back when editing.
         var draftText: String
         var replyEventId: String?
+        /// Local ones: being handed to the server since then. Stays saved until the server took
+        /// it, so a message is not lost when the app ends in between (nil in older saves).
+        var sendingSince: Date? = nil
+        /// Local ones in encrypted rooms: the send failed, it is not tried again by itself (nil in
+        /// older saves).
+        var notSent: Bool? = nil
 
         var body: String {
             guard let data = contentJSON.data(using: .utf8),
@@ -180,13 +186,110 @@ enum SendLaterLogic {
 
     /// Local messages whose time has come, oldest first.
     static func due(_ items: [Scheduled], now: Date) -> [Scheduled] {
-        items.filter { $0.route == .local && $0.sendAt <= now }.sorted { $0.sendAt < $1.sendAt }
+        items.filter { $0.route == .local && $0.sendAt <= now && $0.notSent != true }.sorted { $0.sendAt < $1.sendAt }
     }
 
     /// Seconds until the next local message is due, nil without one.
     static func nextDueIn(_ items: [Scheduled], now: Date) -> TimeInterval? {
-        guard let next = items.filter({ $0.route == .local }).map(\.sendAt).min() else { return nil }
+        guard let next = items.filter({ $0.route == .local && $0.notSent != true }).map(\.sendAt).min() else { return nil }
         return max(0, next.timeIntervalSince(now))
+    }
+
+    /// The transaction id of a message this iPhone sends itself: the same for every attempt, so
+    /// a server that got it before the app ended does not post it twice (Matrix deduplicates a
+    /// device's transaction ids). Used where the app sends the event itself (unencrypted rooms).
+    static func transactionId(_ item: Scheduled) -> String { "diddy-later-\(item.id)" }
+
+    /// An encrypted send failed after the entry was taken off the list: it comes back as "not
+    /// sent", is not tried again by itself (the server may have it already) and waits for Send
+    /// Now or Cancel (Q7).
+    static func heldAfterFailure(_ item: Scheduled) -> Scheduled {
+        var held = item
+        held.sendingSince = nil
+        held.notSent = true
+        return held
+    }
+
+    /// The due ones are marked as being sent and stay in the list until the server took them.
+    static func markSending(_ items: [Scheduled], ids: Set<String>, now: Date) -> [Scheduled] {
+        items.map { item in
+            guard ids.contains(item.id), item.route == .local else { return item }
+            var sending = item
+            if sending.sendingSince == nil { sending.sendingSince = now }
+            return sending
+        }
+    }
+
+    /// The entry to hand to the server now, from a batch taken earlier: the saved one, only if it
+    /// still exists and has not been changed since (cancelled or edited meanwhile: nothing goes
+    /// out, not even the old text).
+    static func handOver(_ planned: Scheduled, in items: [Scheduled]) -> Scheduled? {
+        guard let saved = items.first(where: { $0.id == planned.id }), saved.route == .local,
+              saved.roomId == planned.roomId, saved.contentJSON == planned.contentJSON,
+              saved.replyEventId == planned.replyEventId
+        else { return nil }
+        return saved
+    }
+
+    /// Cancel and Edit wait while a local message is being handed to the server (`sending`): it may
+    /// already be on its way, and removing it would only hide it.
+    static func canChange(_ item: Scheduled, sending: Set<String>) -> Bool {
+        item.route == .server || !sending.contains(item.id)
+    }
+
+    enum CancelCheck: Equatable {
+        /// Still saved as it was shown: it can be removed (and its text edited).
+        case remove
+        /// Gone or replaced since the row was drawn (sent, cancelled, edited elsewhere): nothing
+        /// to remove, and its old text must not come back into the composer.
+        case gone
+        /// Being handed to the server right now.
+        case beingSent
+    }
+
+    /// Cancel or Edit of a row drawn earlier: only the entry as it was shown (same id and
+    /// content, i.e. the same generation) is removed. A late tap after the message went out finds
+    /// nothing and must not load the sent text for editing.
+    static func cancelCheck(_ shown: Scheduled, in items: [Scheduled], sending: Set<String>) -> CancelCheck {
+        guard let saved = items.first(where: { $0.id == shown.id }),
+              saved.route == shown.route, saved.roomId == shown.roomId, saved.delayId == shown.delayId,
+              saved.contentJSON == shown.contentJSON, saved.replyEventId == shown.replyEventId,
+              saved.sendAt == shown.sendAt
+        else { return .gone }
+        return canChange(saved, sending: sending) ? .remove : .beingSent
+    }
+
+    enum Attempt: Equatable {
+        /// The server took it.
+        case sent
+        /// No network, sync not ready: try again later.
+        case failed
+        /// Can never go out (you left the chat).
+        case impossible
+        /// An encrypted send failed: kept as "not sent" (heldAfterFailure), not tried again.
+        case held
+    }
+
+    /// How long a failed hand-off waits before the next try.
+    static let retryAfter: TimeInterval = 60
+
+    /// After a hand-off: gone when sent or impossible; otherwise due again in a minute. An entry
+    /// cancelled meanwhile is not brought back.
+    static func afterAttempt(_ items: [Scheduled], id: String, attempt: Attempt, now: Date) -> [Scheduled] {
+        switch attempt {
+        case .sent, .impossible:
+            return items.filter { $0.id != id }
+        case .held:
+            return items
+        case .failed:
+            return items.map { item in
+                guard item.id == id else { return item }
+                var retry = item
+                retry.sendingSince = nil
+                retry.sendAt = now.addingTimeInterval(retryAfter)
+                return retry
+            }
+        }
     }
 
     static func wasSentLate(sendAt: Date, sentAt: Date) -> Bool {

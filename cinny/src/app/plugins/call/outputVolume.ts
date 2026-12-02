@@ -8,7 +8,8 @@
  * back at the output volume.
  *
  * The output volume is now a factor on top of the person's level, and is not written at all while
- * it is 100 % (the default) and nothing changed.
+ * it is 100 % (the default) and nothing changed. A level the call sets later (the person's slider)
+ * is scaled by the output volume as well.
  */
 
 export type OutputVolumeRecord = {
@@ -47,11 +48,87 @@ export const nextElementVolume = (
     return { record: { output, user: current, written: target }, write: target };
   }
   // the call (the person's slider) changed the volume since we wrote it: that is the new level
-  const user = current !== record.written ? current : record.user;
-  if (output === record.output) {
-    // nothing of ours changed; keep the call's value and remember it
+  const changedByCall = current !== record.written;
+  const user = changedByCall ? current : record.user;
+  if (output === record.output && !changedByCall) {
+    // nothing changed on either side
+    return { record, write: undefined };
+  }
+  // The output volume or the person's level changed: the element plays level x output. Before,
+  // a level the call set (for example 0.8) stood unscaled while the output volume was lower.
+  const target = clamp(user * output);
+  if (output === record.output && target === current) {
     return { record: { output, user, written: current }, write: undefined };
   }
-  const target = clamp(user * output);
   return { record: { output, user, written: target }, write: target };
+};
+
+/*
+ * Taking the person's level at its source (S17). Reading element.volume cannot tell a new level
+ * apart from the value Diddy wrote: at 50 % output and 80 % for a person the element plays 0.4,
+ * and setting the person to 40 % makes the call write 0.4 again. So every call media element gets
+ * its own `volume` property: what the call writes is the person's level, the element plays level
+ * x output, and reading gives the call its own level back.
+ */
+
+type VolumeAccessor = { get: () => number; set: (value: number) => void };
+
+const volumeAccessor = (el: object): VolumeAccessor | undefined => {
+  for (let proto = Object.getPrototypeOf(el); proto; proto = Object.getPrototypeOf(proto)) {
+    const desc = Object.getOwnPropertyDescriptor(proto, 'volume');
+    if (desc) {
+      const { get, set } = desc;
+      if (!get || !set) return undefined;
+      return { get: () => get.call(el) as number, set: (value) => set.call(el, value) };
+    }
+  }
+  return undefined;
+};
+
+type HookedVolume = { person: number; native: VolumeAccessor };
+
+const hookedVolumes = new WeakMap<object, HookedVolume>();
+
+/**
+ * Installs the volume property on `el` (once). `output` is read at every write of the call.
+ * False when the element has no native volume accessor to wrap (then the read-back path in
+ * nextElementVolume is used).
+ */
+export const hookElementVolume = (el: object, output: () => number): boolean => {
+  if (hookedVolumes.has(el)) return true;
+  const native = volumeAccessor(el);
+  if (!native) return false;
+  const state: HookedVolume = { person: clamp(native.get()), native };
+  try {
+    Object.defineProperty(el, 'volume', {
+      configurable: true,
+      enumerable: true,
+      get: () => state.person,
+      set: (value: number) => {
+        // let the element reject what it always rejected (NaN, not a number)
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          native.set(value);
+          return;
+        }
+        state.person = clamp(value);
+        native.set(clamp(state.person * clamp(output())));
+      },
+    });
+  } catch {
+    return false;
+  }
+  hookedVolumes.set(el, state);
+  return true;
+};
+
+/** The person's level of a hooked element, undefined when it is not hooked. */
+export const personVolume = (el: object): number | undefined => hookedVolumes.get(el)?.person;
+
+/** Plays level x output on a hooked element. False when the element is not hooked. */
+export const applyHookedVolume = (el: object, outputVolume: number): boolean => {
+  const state = hookedVolumes.get(el);
+  if (!state) return false;
+  const target = clamp(state.person * clamp(outputVolume));
+  if (state.native.get() !== target) state.native.set(target);
+  return true;
 };

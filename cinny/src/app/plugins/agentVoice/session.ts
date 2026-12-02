@@ -2,11 +2,22 @@
 
 /** The microphone and the sound of the call the user is in. */
 export type AgentMic = {
+  /** The microphone state last asked for (not only once the call confirmed it). */
   isLive(): boolean;
+  /**
+   * Whether the call reports the microphone open. Can differ from isLive(): a mute request that
+   * failed leaves the wish at "off" while the microphone still sends.
+   */
+  isOpen(): boolean;
   setLive(live: boolean): void;
   isDeafened(): boolean;
   /** Deafening also mutes the microphone; undeafening restores it (see CallControl.toggleSound). */
   setDeafened(deafened: boolean): void;
+  /**
+   * Holds the microphone while you talk to the agent: an automatic re-enable still on its way (a
+   * microphone restart) must not open it in the middle of the dictation (R1).
+   */
+  hold?(held: boolean): void;
 };
 
 /** What happens to the call while talking to the agent: nothing, mic off, or mic and sound off. */
@@ -54,7 +65,13 @@ export class AgentVoiceSession {
 
   private mutedMic?: AgentMic;
 
+  /** Whether you wanted the microphone on when the session muted it (what stop restores). */
+  private restoreLive = false;
+
   private deafenedCall?: AgentMic;
+
+  /** The microphone this session holds (released at the end, also after a call change). */
+  private heldMic?: AgentMic;
 
   private readonly deps: AgentSessionDeps;
 
@@ -98,10 +115,17 @@ export class AgentVoiceSession {
     }, MAX_ACTIVE_MS);
     const mode = this.deps.muteMode();
     const mic = this.deps.getMic();
+    if (mode !== 'off' && mic) {
+      mic.hold?.(true);
+      this.heldMic = mic;
+    }
     if (mode === 'full' && mic && !mic.isDeafened()) {
       mic.setDeafened(true);
       this.deafenedCall = mic;
-    } else if (mode === 'mute' && mic?.isLive()) {
+    } else if (mode === 'mute' && mic && (mic.isLive() || mic.isOpen())) {
+      // Also when only the call still reports it open (an earlier mute request failed): mute
+      // absolutely, so nothing you say to the agent goes into the call. Restore only your wish.
+      this.restoreLive = mic.isLive();
       mic.setLive(false);
       this.mutedMic = mic;
     }
@@ -112,12 +136,19 @@ export class AgentVoiceSession {
     this.active = false;
     if (this.maxTimer !== undefined) this.deps.timers.clear(this.maxTimer);
     this.maxTimer = undefined;
-    const muted = this.mutedMic;
+    const muted = this.restoreLive ? this.mutedMic : undefined;
     const deafened = this.deafenedCall;
+    const held = this.heldMic;
+    this.heldMic = undefined;
     this.mutedMic = undefined;
+    this.restoreLive = false;
     this.deafenedCall = undefined;
     const mic = this.deps.getMic();
-    if (muted && mic === muted && !mic.isLive()) mic.setLive(true);
+    // Release before the restore below: switching it on again is this session's own wish.
+    held?.hold?.(false);
+    // Absolute: switch on what this session switched off. Not while deafened, where an on-request
+    // would lift the full mute (deafenGuard.ts); undeafening restores the microphone itself.
+    if (muted && mic === muted && !mic.isLive() && !mic.isDeafened()) mic.setLive(true);
     if (deafened && mic === deafened && mic.isDeafened()) mic.setDeafened(false);
     this.deps.onActiveChange(false);
   }

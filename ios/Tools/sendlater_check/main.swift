@@ -113,6 +113,72 @@ do {
     check(L.nextDueIn([item("s", .server, 5, delayId: "x")], now: Date(timeIntervalSince1970: 0)) == nil, "server ones are not timed here")
     check(items[0].body == "hi", "body from the content")
 }
+
+// MARK: Hand-off without losing a message
+
+do {
+    let now = Date(timeIntervalSince1970: 500)
+    let items = [item("a", .local, 100), item("b", .local, 900), item("s", .server, 100, delayId: "d")]
+    let marked = L.markSending(items, ids: ["a", "s"], now: now)
+    check(marked.count == 3, "nothing removed before the server took it")
+    check(marked[0].sendingSince == now, "due one marked as being sent")
+    check(marked[1].sendingSince == nil && marked[2].sendingSince == nil, "others untouched, server ones never")
+    let again = L.markSending(marked, ids: ["a"], now: Date(timeIntervalSince1970: 600))
+    check(again[0].sendingSince == now, "the first attempt's time is kept")
+    check(L.due(marked, now: now).map(\.id) == ["a"], "still due after a restart: tried again")
+    check(L.transactionId(marked[0]) == L.transactionId(items[0]) && L.transactionId(items[0]) == "diddy-later-a",
+          "every attempt has the same transaction id")
+
+    check(L.afterAttempt(marked, id: "a", attempt: .sent, now: now).map(\.id) == ["b", "s"], "sent: gone")
+    check(L.afterAttempt(marked, id: "a", attempt: .impossible, now: now).map(\.id) == ["b", "s"], "impossible: gone")
+    let failed = L.afterAttempt(marked, id: "a", attempt: .failed, now: now)
+    check(failed.map(\.id) == ["a", "b", "s"], "failed: kept in place")
+    check(failed[0].sendingSince == nil && failed[0].sendAt == now.addingTimeInterval(L.retryAfter), "failed: due again in a minute")
+    check(L.afterAttempt([items[1]], id: "a", attempt: .failed, now: now).map(\.id) == ["b"], "cancelled meanwhile: not brought back")
+
+    // S5: the timer took a and b; while a is with the server, b is cancelled or edited
+    let batch = [item("a", .local, 100), item("b", .local, 100)]
+    let sending: Set<String> = ["a", "b"]
+    check(!L.canChange(batch[1], sending: sending), "a message being sent cannot be cancelled or edited")
+    check(L.canChange(item("c", .local, 100), sending: sending), "one that waits can")
+    check(L.canChange(item("s", .server, 100, delayId: "d"), sending: ["s"]), "the server's own ones go through the server")
+    check(L.handOver(batch[1], in: batch) == batch[1], "unchanged: handed over")
+    check(L.handOver(batch[1], in: [batch[0]]) == nil, "cancelled meanwhile: not sent")
+    var edited = batch[1]
+    edited.contentJSON = "{\"body\":\"changed\"}"
+    check(L.handOver(batch[1], in: [batch[0], edited]) == nil, "changed meanwhile: the old text is not sent")
+    check(L.handOver(batch[1], in: L.markSending(batch, ids: sending, now: now))?.sendingSince == now,
+          "being marked as sent is no change")
+
+    // R10: the row was drawn, the message went out, the lock was released; a late Edit/Cancel tap
+    // of the old row finds nothing to remove and must not load the sent text for editing.
+    let shown = item("e", .local, 100)
+    check(L.cancelCheck(shown, in: [shown], sending: []) == .remove, "still saved as shown: removed")
+    let afterSend = L.afterAttempt(L.markSending([shown], ids: ["e"], now: now), id: "e", attempt: .sent, now: now)
+    check(L.cancelCheck(shown, in: afterSend, sending: []) == .gone, "sent meanwhile: nothing to remove, no edit")
+    check(L.cancelCheck(shown, in: [shown], sending: ["e"]) == .beingSent, "being sent: wait")
+    var replaced = shown
+    replaced.contentJSON = "{\"body\":\"new\"}"
+    check(L.cancelCheck(shown, in: [replaced], sending: []) == .gone, "changed since the row was drawn: not this one")
+    let retried = L.afterAttempt(L.markSending([shown], ids: ["e"], now: now), id: "e", attempt: .failed, now: now)
+    check(L.cancelCheck(shown, in: retried, sending: []) == .gone, "a failed send moved its time: the old row is stale")
+    check(L.cancelCheck(retried[0], in: retried, sending: []) == .remove, "the redrawn row can be cancelled")
+
+    // Q7: a failed encrypted send is held as "not sent", never tried again by itself
+    let encryptedItem = item("m", .local, 100)
+    let held = L.heldAfterFailure(L.markSending([encryptedItem], ids: ["m"], now: now)[0])
+    check(held.notSent == true && held.sendingSince == nil, "held as not sent")
+    check(L.due([held], now: Date(timeIntervalSince1970: 10_000)).isEmpty, "never due again by itself (the server may have it)")
+    check(L.nextDueIn([held], now: now) == nil, "no timer for it")
+    check(L.afterAttempt([held], id: "m", attempt: .held, now: now) == [held], "kept as it is for Send Now or Cancel")
+    check(L.cancelCheck(held, in: [held], sending: []) == .remove, "it can be cancelled or edited")
+    check(L.due([encryptedItem], now: now).map(\.id) == ["m"], "a waiting one is still due")
+
+    // older saves without the field still load
+    let old = #"[{"id":"x","accountId":"a","roomId":"!r","sendAt":0,"createdAt":0,"route":"local","reason":"chosen-local","contentJSON":"{}","draftText":""}]"#
+    let loaded = try? JSONDecoder().decode([L.Scheduled].self, from: Data(old.utf8))
+    check(loaded?.first?.sendingSince == nil && loaded?.first?.id == "x" && loaded?.first?.notSent == nil, "older save loads")
+}
 check(!L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 120)), "two minutes is on time")
 check(L.wasSentLate(sendAt: Date(timeIntervalSince1970: 0), sentAt: Date(timeIntervalSince1970: 121)), "later is late")
 do {

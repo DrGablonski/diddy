@@ -106,6 +106,8 @@ android {
         }
         release {
             isMinifyEnabled = false
+            // Only read when minifying; keeps the field SenderKeyIndex reaches by reflection.
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // F-Droid rebuilds the release from the tag and must get the same bytes (reproducible build,
             // android/fdroid/README.md). The git revision file is not needed for that.
             vcsInfo.include = false

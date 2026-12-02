@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-soundboard-hotkeys-editing"
+description = "Enables the soundboard_hotkeys_editing command without any pre-configured scope."
+commands.allow = ["soundboard_hotkeys_editing"]
+
+[[permission]]
+identifier = "deny-soundboard-hotkeys-editing"
+description = "Denies the soundboard_hotkeys_editing command without any pre-configured scope."
+commands.deny = ["soundboard_hotkeys_editing"]

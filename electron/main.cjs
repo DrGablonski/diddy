@@ -18,6 +18,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  MessageChannelMain,
   nativeImage,
   screen,
   session,
@@ -444,8 +445,13 @@ const commands = {
   agent_voice_bind: ({ hotkey }) => agentVoiceHotkey.bind(sanitizeHotkey(hotkey)),
   agent_voice_hotkey_info: () => agentVoiceHotkey.info(),
   // Soundboard shortcuts while Diddy is in the background (same contract as the Tauri commands).
-  soundboard_hotkeys_bind: ({ hotkeys }) => soundboardHotkeys.bind(hotkeys),
-  soundboard_hotkeys_wait: (args) => soundboardHotkeys.wait({ after: Number(args?.after) || 0, timeoutMs: args?.timeoutMs }),
+  // Keyed by the calling window, so two connection windows in calls keep their own shortcuts.
+  soundboard_hotkeys_bind: ({ hotkeys }, sender) => soundboardHotkeys.bind(hotkeys, soundboardHotkeys.ownerFor(sender)),
+  soundboard_hotkeys_wait: (args, sender) =>
+    soundboardHotkeys.wait({ after: Number(args?.after) || 0, timeoutMs: args?.timeoutMs }, soundboardHotkeys.ownerFor(sender)),
+  // Typing guard of the macOS shell (R6). globalShortcut takes the key from every window here, so a
+  // text field never types it: nothing to decide (see lib/soundboardHotkeys.cjs).
+  soundboard_hotkeys_editing: () => null,
   // Other hotkeys of the page by slot (push-to-talk): bind system-wide (null: unbind), then wait for the key.
   // `key` (the key code) is for the macOS shell, which reads the key itself; here the bound slot answers.
   hotkey_bind: ({ slot, hotkey }) => hotkeySlots.bind(slot, sanitizeHotkey(hotkey)),
@@ -478,22 +484,31 @@ ipcMain.on('diddy:audio-support', (event) => {
 const audioFor = (contents) => {
   if (!audioCaptures.has(contents.id)) {
     const helper = audioHelper();
-    const audio = createSystemAudio({ helper, log: (line) => diag.writeLine(line), send: (message) => { if (!contents.isDestroyed()) contents.send('diddy:audio-data', message); } });
+    const audio = createSystemAudio({
+      helper,
+      log: (line) => diag.writeLine(line),
+      // Errors only; the PCM goes over the port, straight to the page's AudioWorklet.
+      send: (message) => { if (!contents.isDestroyed()) contents.send('diddy:audio-data', message); },
+      createChannel: () => new MessageChannelMain(),
+      // To the top frame only (the preload of the trusted page forwards it to the page).
+      deliverPort: (id, port) => {
+        if (contents.isDestroyed()) port.close();
+        else contents.postMessage('diddy:audio-port', { id }, [port]);
+      },
+    });
     audioCaptures.set(contents.id, audio);
     bindSystemAudioLifecycle(contents, audio, () => audioCaptures.delete(contents.id));
   }
   return audioCaptures.get(contents.id);
 };
-ipcMain.handle('diddy:audio-start', (event) => {
+ipcMain.handle('diddy:audio-start', (event, id) => {
   if (!trusted(event)) throw new Error('not allowed');
   if (!audioSupportInfo().available) throw new Error(audioSupportInfo().reason ?? 'System audio is not available');
-  return audioFor(event.sender).start();
+  // The page's id (validated in lib/systemAudio.cjs) or a fresh one.
+  return audioFor(event.sender).start(id);
 });
 ipcMain.handle('diddy:audio-stop', (event, id) => {
   if (trusted(event)) audioCaptures.get(event.sender.id)?.stop(id);
-});
-ipcMain.on('diddy:audio-ack', (event, id) => {
-  if (trusted(event)) audioCaptures.get(event.sender.id)?.ack(id);
 });
 app.on('before-quit', () => audioCaptures.forEach((audio) => audio.close()));
 app.on('will-quit', () => {

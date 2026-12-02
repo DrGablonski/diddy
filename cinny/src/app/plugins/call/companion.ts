@@ -10,6 +10,7 @@ import { useSyncExternalStore } from 'react';
 import { diag } from '../diagnostics';
 import {
   ANY_COMPANION_DEVICE,
+  COMPANION_ANSWER_MS,
   applyCompanionState,
   COMPANION_CONTROL,
   COMPANION_REQUEST,
@@ -19,15 +20,15 @@ import {
   CompanionDevice,
   CompanionMedia,
   CompanionSnapshot,
+  companionAnswerNeedsEnd,
+  companionJoinNeedsConfirm,
   companionLost,
+  companionRequestNeedsEnd,
   IDLE,
   makeCompanionControl,
   makeCompanionRequest,
   parseCompanionState,
 } from './companionProtocol';
-
-/** How long the computer waits for the phone to answer. */
-const ANSWER_TIMEOUT_MS = 2 * 60 * 1000;
 
 /** How long the notice "your iPhone left" stays before it clears itself. */
 const ENDED_NOTICE_MS = 20 * 1000;
@@ -73,16 +74,42 @@ export const useCompanion = (): CompanionSnapshot => useSyncExternalStore(subscr
 
 type Recipient = { userId: string; deviceId: string };
 
+/**
+ * Encrypts and queues a to-device message. `stillWanted` is asked again after the encryption
+ * (which can take a while): a request called off meanwhile is not sent after its `end` (Q10).
+ */
 const sendEncrypted = async (
   mx: MatrixClient,
   eventType: string,
   recipients: Recipient[],
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  stillWanted?: () => boolean
 ): Promise<void> => {
   const crypto = mx.getCrypto();
   if (!crypto) throw new Error('Encryption is not available in this session.');
   const batch = await crypto.encryptToDeviceMessages(eventType, recipients, payload);
+  if (stillWanted && !stillWanted()) return;
   await mx.queueToDevice(batch);
+};
+
+/** the devices the current request went to, told `end` when it is called off or times out */
+let asked: { requestId: string; recipients: Recipient[] } | undefined;
+
+/**
+ * Tells every device the request went to that this computer no longer waits for it (`end`):
+ * an open question closes, a phone that is joining starts nothing (it waits for `confirmed`).
+ */
+const endRequest = (mx: MatrixClient, requestId: string): void => {
+  if (!asked || asked.requestId !== requestId) return;
+  const { recipients } = asked;
+  asked = undefined;
+  diag(`companion: request called off, telling ${recipients.length} device(s)`);
+  sendEncrypted(
+    mx,
+    COMPANION_CONTROL,
+    recipients,
+    makeCompanionControl(requestId, { end: true })
+  ).catch((e) => diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`));
 };
 
 const newRequestId = (): string =>
@@ -155,22 +182,27 @@ export const requestCompanion = async (
   }
   const requestId = newRequestId();
   set({ phase: 'waiting', requestId, roomId, wanted: media });
+  asked = { requestId, recipients };
   window.clearTimeout(timeout);
   timeout = window.setTimeout(() => {
     if (snapshot.requestId === requestId && snapshot.phase === 'waiting') {
       set({ ...snapshot, phase: 'timeout' });
+      // the phone may still have the question open, or be joining: it must start nothing
+      endRequest(mx, requestId);
     }
-  }, ANSWER_TIMEOUT_MS);
+  }, COMPANION_ANSWER_MS);
   diag(`companion: asking ${recipients.length} own device(s) for room ${roomId}`);
   try {
     await sendEncrypted(
       mx,
       COMPANION_REQUEST,
       recipients,
-      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media)
+      makeCompanionRequest(requestId, roomId, roomName, ownDevice, media, Date.now()),
+      // cancelled while it was being encrypted: it never goes out (its `end` may already have)
+      () => snapshot.requestId === requestId && snapshot.phase === 'waiting'
     );
   } catch (e) {
-    set(IDLE);
+    if (snapshot.requestId === requestId) set(IDLE);
     throw e;
   }
 };
@@ -205,10 +237,29 @@ export const controlCompanion = async (
   }
 };
 
-/** Ends it: the phone leaves the call. Also clears a request nobody answered. */
+/**
+ * Ends it: the phone leaves the call. Also calls off a request nobody answered yet. The request
+ * ends here at once, before anything is sent: a phone's "joined, waiting" that arrives while the
+ * `end` is still being encrypted and queued gets `end` too, never another `confirmed` (Q2).
+ */
 export const endCompanion = async (mx: MatrixClient): Promise<void> => {
-  if (snapshot.phase === 'connected') await controlCompanion(mx, { end: true });
+  const before = snapshot;
   set(IDLE);
+  const { requestId, phoneDeviceId } = before;
+  if (requestId && companionRequestNeedsEnd(before.phase, IDLE.phase)) {
+    endRequest(mx, requestId);
+  }
+  if (before.phase !== 'connected' || !requestId || !phoneDeviceId) return;
+  try {
+    await sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: phoneDeviceId }],
+      makeCompanionControl(requestId, { end: true })
+    );
+  } catch (e) {
+    diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`);
+  }
 };
 
 /** Forgets a declined or unanswered request, or the notice that the phone left. */
@@ -228,8 +279,19 @@ const watchPhone = (mx: MatrixClient) => {
   watch = window.setInterval(() => {
     if (!companionLost(snapshot, lastHeard, Date.now())) return;
     diag('companion: no word from the iPhone, taking microphone and camera back');
-    controlCompanion(mx, { end: true });
+    const { requestId, phoneDeviceId } = snapshot;
+    // ended here first (Q2), then told
     set({ ...snapshot, phase: 'ended', endReason: 'lost' });
+    if (requestId && phoneDeviceId) {
+      sendEncrypted(
+        mx,
+        COMPANION_CONTROL,
+        [{ userId: mx.getSafeUserId(), deviceId: phoneDeviceId }],
+        makeCompanionControl(requestId, { end: true })
+      ).catch((e) =>
+        diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`)
+      );
+    }
   }, WATCH_MS);
 };
 
@@ -247,6 +309,17 @@ export const receiveCompanionMessage = (
   if (!state) return;
   const before = snapshot;
   set(applyCompanionState(snapshot, state));
+  if (companionAnswerNeedsEnd(snapshot, state)) {
+    // A late or unknown "joined": this computer no longer waits for that phone. Tell it to leave
+    // (phones that do not know this answer still leave on their own when this computer is not there).
+    diag('companion: a phone joined for a request this computer no longer waits for, ending it');
+    sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: state.deviceId }],
+      makeCompanionControl(state.requestId, { end: true })
+    ).catch((e) => diag(`companion: end not sent: ${e instanceof Error ? e.message : String(e)}`));
+  }
   if (
     snapshot.phase === 'connected' &&
     snapshot.requestId === state.requestId &&
@@ -254,6 +327,17 @@ export const receiveCompanionMessage = (
   ) {
     lastHeard = Date.now();
     watchPhone(mx);
+  }
+  if (companionJoinNeedsConfirm(snapshot, state)) {
+    // This computer still waits for this phone: it may start camera, microphone and screen.
+    sendEncrypted(
+      mx,
+      COMPANION_CONTROL,
+      [{ userId: mx.getSafeUserId(), deviceId: state.deviceId }],
+      makeCompanionControl(state.requestId, { confirmed: true })
+    ).catch((e) =>
+      diag(`companion: confirmation not sent: ${e instanceof Error ? e.message : String(e)}`)
+    );
   }
   if (snapshot.phase !== before.phase) diag(`companion: ${before.phase} -> ${snapshot.phase}`);
 };

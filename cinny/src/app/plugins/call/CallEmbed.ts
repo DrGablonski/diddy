@@ -8,6 +8,7 @@ import {
   Room,
   RoomStateEvent,
 } from 'matrix-js-sdk';
+import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/MatrixRTCSession';
 import {
   ClientWidgetApi,
   IRoomEvent,
@@ -50,13 +51,22 @@ import {
   createJoinTimer,
   isLivekitTokenRequest,
   JoinTimer,
-  TO_DEVICE_RETRY_MS,
   watchLivekitSignal,
   watchMediaConnected,
 } from './joinTiming';
 import { createThemeSync, ThemeSync } from './callThemeSync';
 import { diag } from '../diagnostics';
 import { createToDeviceBuffer, ToDeviceBuffer } from './toDeviceBuffer';
+import {
+  CALL_KEYS_EVENT_TYPE,
+  callKeySlot,
+  createMembershipHistory,
+  KeyMembership,
+  createToDeviceRetry,
+  isCallKeyForOtherRoom,
+  ToDeviceRetry,
+  ToDeviceRetryEntry,
+} from './toDeviceRetry';
 
 /** How long a hung-up call page may take to send its leave event before it is removed. */
 const LEAVE_GRACE_MS = 5000;
@@ -111,6 +121,20 @@ export class CallEmbed {
 
   /** To-device messages (call keys) that came before the page may receive them (#161). */
   private readonly heldToDevice: ToDeviceBuffer<{ raw: IRoomEvent; encrypted: boolean }>;
+
+  /** To-device messages (call keys) the page did not acknowledge, handed over again (toDeviceRetry). */
+  private readonly toDeviceRetry: ToDeviceRetry<{ raw: IRoomEvent; encrypted: boolean }> =
+    createToDeviceRetry(
+      (m) => callKeySlot(m.raw),
+      undefined,
+      undefined,
+      (m) => this.classifyCallKey(m.raw) === 'replaced'
+    );
+
+  /** Which membership each device of the call has, and had before (R3, toDeviceRetry.ts). */
+  private readonly membershipHistory = createMembershipHistory();
+
+  private toDeviceRetryTimer?: number;
 
   static getIntent(dm: boolean, ongoing: boolean, video?: boolean): ElementCallIntent {
     if (dm && ongoing) {
@@ -257,8 +281,26 @@ export class CallEmbed {
     this.heldToDevice = createToDeviceBuffer((m) => call.canReceiveToDeviceEvent(m.raw.type));
     // Capabilities approved: hand over the call keys that arrived while the page was starting.
     this.disposables.push(
-      this.listenEvent('capabilitiesNotified', () => this.releaseHeldToDevice())
+      this.listenEvent('capabilitiesNotified', () => {
+        this.releaseHeldToDevice();
+        this.retryToDevice(true);
+      })
     );
+    // The page answers again: what it missed goes over now instead of after the delay.
+    this.disposables.push(this.listenEvent('ready', () => this.retryToDevice(true)));
+    this.disposables.push(() => {
+      window.clearTimeout(this.toDeviceRetryTimer);
+      this.toDeviceRetry.clear();
+      this.membershipHistory.clear();
+    });
+    // Every membership change, so a membership that ended between two looks still counts as old.
+    const rtcSession = mx.matrixRTC.getRoomSession(room);
+    const onMemberships = () => this.refreshMemberships();
+    rtcSession.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
+    this.disposables.push(() =>
+      rtcSession.off(MatrixRTCSessionEvent.MembershipsChanged, onMemberships)
+    );
+    this.refreshMemberships();
 
     const controlState = initialControlState ?? new CallControlState(true, false, true);
     this.control = new CallControl(controlState, call, iframe);
@@ -289,7 +331,8 @@ export class CallEmbed {
       // the call view is its own document: without this it showed the web view menu again
       installContextMenuGuard(iframe.contentWindow?.document);
       installCallFrameMenu(iframe.contentWindow?.document, iframe);
-      installSoundboard(iframe.contentWindow);
+      // a camera start without its microphone: show the microphone as muted (Q3)
+      installSoundboard(iframe.contentWindow, () => this.control.micUnavailable());
       // after the soundboard: measures the microphone exactly as the call gets it (#76)
       installLocalSpeaking(iframe.contentWindow);
       // #201: the camera picked in Diddy, also switched while the call runs
@@ -585,40 +628,135 @@ export class CallEmbed {
       return;
     }
     const raw = ev.getEffectiveEvent() as IRoomEvent;
-    if (this.heldToDevice.hold({ raw, encrypted: ev.isEncrypted() })) {
+    // A late key of the previous call: the page drops it anyway, and queued it would take the
+    // place of a valid key waiting for another try.
+    if (isCallKeyForOtherRoom(raw, this.roomId)) {
+      diag(`call to-device ${raw.type} from ${raw.sender ?? '?'} is for another room, ignored`);
+      return;
+    }
+    const message = { raw, encrypted: ev.isEncrypted() };
+    const membership = this.classifyCallKey(raw);
+    // A late key of a membership the device has replaced (fast rejoin): the page would set it for
+    // the new membership and push out the right key (R3).
+    if (membership === 'replaced') {
+      diag(
+        `call to-device ${raw.type} from ${raw.sender ?? '?'} is for an old membership, ignored`
+      );
+      return;
+    }
+    // Every other key goes on at once, in arrival order, like on main. That includes a key whose
+    // membership only ended: Android and iOS rejoin with the same member.id, so it may be the fresh
+    // key of a rejoin whose membership is still on its way (Q1). Narrower limit of R3: a late key
+    // of the old membership that arrives before the device's new membership is seen still goes on.
+    if (this.heldToDevice.hold(message)) {
       diag(`call to-device ${ev.getType()} held until the call page may receive it`);
       return;
     }
+    await this.handToPage(this.toDeviceRetry.track(message));
+  }
+
+  /**
+   * Hands a to-device message to the call page. Not acknowledged (the page is still starting, or
+   * busy), a call key may not have arrived: it waits in toDeviceRetry and goes over again later
+   * (2 s, growing up to 60 s, six tries) or as soon as the page signals ready. A key that did
+   * arrive is simply set again. A startup "Request timed out" was reproduced with a theme message
+   * sent before the page listened (see callThemeSync), independently of this.
+   *
+   * The page keeps the key that reached it last per slot, so an older key must never follow a
+   * newer one of its slot: `begin` refuses it once a newer one arrived (also for a retry batch
+   * taken out of the queue earlier), and nothing is awaited between that check and the hand-over
+   * (feedToDevice posts the message synchronously).
+   */
+  private async handToPage(
+    entry: ToDeviceRetryEntry<{ raw: IRoomEvent; encrypted: boolean }>
+  ): Promise<void> {
+    if (this.disposed) return;
+    const { raw, encrypted } = entry.message;
+    if (!this.toDeviceRetry.begin(entry)) {
+      diag(`call to-device ${raw.type} not handed over: a newer key or membership replaced it`);
+      return;
+    }
     try {
-      await this.call?.feedToDevice(raw, ev.isEncrypted());
+      await this.call.feedToDevice(raw, encrypted);
+      this.toDeviceRetry.delivered(entry);
+      if (entry.attempts > 0) {
+        diag(`call to-device ${raw.type} arrived on try ${entry.attempts + 1}`);
+      }
     } catch (e) {
-      // The call page did not answer in time (it is still starting, or busy), so a call key may not
-      // have arrived. Say so in the log (unhandled before) and hand the message over once more; a
-      // key that did arrive is simply set again. A startup "Request timed out" was reproduced with a
-      // theme message sent before the page listened (see callThemeSync), independently of this.
-      diag(
-        `call to-device ${ev.getType()} not acknowledged by the call page (${String(e)}), retrying`
-      );
-      await new Promise((resolve) => {
-        window.setTimeout(resolve, TO_DEVICE_RETRY_MS);
-      });
       if (this.disposed) return;
-      try {
-        await this.call?.feedToDevice(raw, ev.isEncrypted());
-      } catch (retry) {
-        diag(`call to-device ${ev.getType()} retry failed: ${String(retry)}`);
+      const outcome = this.toDeviceRetry.failed(entry, Date.now());
+      if (outcome === 'retry') {
+        diag(
+          `call to-device ${raw.type} not acknowledged by the call page (${String(
+            e
+          )}), retrying (try ${entry.attempts + 1})`
+        );
+        this.scheduleToDeviceRetry();
+      } else {
+        const why =
+          outcome === 'replaced'
+            ? 'a newer key replaced it'
+            : outcome === 'outdated'
+            ? 'its membership was replaced'
+            : 'tried enough';
+        diag(`call to-device ${raw.type} not acknowledged, given up (${why}): ${String(e)}`);
       }
     }
+  }
+
+  private refreshMemberships(): void {
+    try {
+      const { memberships } = this.mx.matrixRTC.getRoomSession(this.room);
+      this.membershipHistory.update(
+        memberships.flatMap((m) => {
+          try {
+            return [{ userId: m.sender, deviceId: m.deviceId, memberId: m.memberId }];
+          } catch {
+            return []; // a membership kind without a member id
+          }
+        })
+      );
+    } catch (e) {
+      diag(`call: memberships not readable (${String(e)})`);
+    }
+  }
+
+  private classifyCallKey(raw: IRoomEvent): KeyMembership {
+    if (raw.type !== CALL_KEYS_EVENT_TYPE) return 'current';
+    this.refreshMemberships();
+    return this.membershipHistory.classifyKey(raw);
+  }
+
+  private scheduleToDeviceRetry(): void {
+    window.clearTimeout(this.toDeviceRetryTimer);
+    this.toDeviceRetryTimer = undefined;
+    const next = this.toDeviceRetry.nextDueAt();
+    if (next === undefined || this.disposed) return;
+    this.toDeviceRetryTimer = window.setTimeout(
+      () => this.retryToDevice(false),
+      Math.max(0, next - Date.now())
+    );
+  }
+
+  /** Hands the waiting messages over again: the due ones, or all when the page is ready. */
+  private retryToDevice(all: boolean): void {
+    if (this.disposed) return;
+    const entries = all ? this.toDeviceRetry.takeAll() : this.toDeviceRetry.takeDue(Date.now());
+    this.scheduleToDeviceRetry();
+    if (entries.length === 0) return;
+    diag(`call to-device: handing ${entries.length} unacknowledged message(s) over again`);
+    // in order: an older key of a slot must not overtake a newer one
+    entries
+      .reduce((previous, entry) => previous.then(() => this.handToPage(entry)), Promise.resolve())
+      .finally(() => this.scheduleToDeviceRetry());
   }
 
   private releaseHeldToDevice(): void {
     const held = this.heldToDevice.take();
     if (held.length === 0 || this.disposed) return;
     diag(`call to-device: handing ${held.length} held message(s) to the call page`);
-    held.forEach(({ raw, encrypted }) => {
-      this.call.feedToDevice(raw, encrypted).catch((e) => {
-        diag(`call to-device ${raw.type} (held) not acknowledged: ${String(e)}`);
-      });
+    held.forEach((message) => {
+      this.handToPage(this.toDeviceRetry.track(message));
     });
   }
 

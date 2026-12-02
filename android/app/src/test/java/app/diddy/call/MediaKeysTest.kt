@@ -34,17 +34,30 @@ class MediaKeysTest {
     }
 
     @Test fun leavingMatrixRotatesEvenWhenTheSfuStillListsTheDevice() {
-        val before = setOf("@a:x:D", "@b:x:E")
-        val plan = CallLogic.keyPlan(before, before, setOf("@a:x:D"), before)
+        val before = mapOf("@a:x:D" to 1L, "@b:x:E" to 2L)
+        val plan = CallLogic.keyPlan(before, mapOf("@a:x:D" to 1L), emptySet())
         assertTrue(plan.rotate)
         assertEquals(setOf("@a:x:D"), plan.recipients)
     }
 
     @Test fun joiningSfuWithoutAMatrixMembershipNeverReceivesKeys() {
-        val allowed = setOf("@a:x:D")
-        val plan = CallLogic.keyPlan(allowed, allowed, allowed, allowed + "@evil:x:E")
+        // LiveKit identities are no input at all: only memberships get our key.
+        val allowed = mapOf("@a:x:D" to 1L)
+        val plan = CallLogic.keyPlan(allowed, allowed, emptySet())
         assertFalse(plan.rotate)
-        assertEquals(allowed, plan.recipients)
-        assertTrue(CallLogic.keyPlan(allowed, allowed, allowed, emptySet()).rotate)
+        assertTrue(plan.recipients.isEmpty())
+        val leftSfu = CallLogic.keyPlan(allowed, allowed, setOf("@a:x:D"))
+        assertTrue("left the media server: new key", leftSfu.rotate)
+        assertTrue(leftSfu.recipients.isEmpty())
+    }
+
+    @Test fun elementCallKeysWithRandomMemberIdsAreKept() {
+        // Element Call 0.20 (legacy mode) sends a random member.id; its membership says "@a:x:D".
+        val content = CallLogic.keysContent("!r:x", "@a:x", "D", ByteArray(16), 3, 1) +
+            ("member" to mapOf("claimed_device_id" to "D", "id" to "6f7c2d1e-uuid"))
+        val received = CallLogic.parseKeys(Json.encode(content), "@a:x", "!r:x")!!
+        val store = CallLogic.ReceivedKeyStore()
+        store.add(received)
+        assertEquals(listOf("@a:x:D"), store.apply(setOf("@a:x:D"), emptySet()) { true }.map { it.identity })
     }
 }

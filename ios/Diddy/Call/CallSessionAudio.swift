@@ -12,7 +12,9 @@ extension CallSession {
 
     /// Plays everybody at the level you gave them: the volume of a person (0-200 %, 0 when muted
     /// for me) for their voice, the share volume for their screen-share sound, both times the
-    /// output volume of the devices menu. Deafened means silence.
+    /// output volume of the devices menu. Deafened means silence. A share's sound stays at 0 until
+    /// you watch that share (#206): switching its track off on the server takes a moment, and a
+    /// new track would play meanwhile.
     func applyPlaybackVolumes() {
         // As the computer's camera/microphone the phone stays silent: the call plays on the computer
         // (two devices playing it in one room would echo).
@@ -25,9 +27,12 @@ extension CallSession {
             let ownDevice = userId == ownUserIdForUI
             let voice = deafened || ownDevice ? 0 : extras.voices.playbackLevel(userId) * master
             let stream = deafened || ownDevice ? 0 : extras.streams.playbackLevel(userId) * master
+            let watched = participant.identity.map { watchedShares.contains($0.stringValue) } ?? false
             for publication in participant.audioTracks {
                 guard let track = publication.track as? LiveKit.RemoteAudioTrack else { continue }
-                track.volume = publication.source == .screenShareAudio ? stream : voice
+                track.volume = CallSharePlayback.volume(
+                    isShareAudio: publication.source == .screenShareAudio, watched: watched, voice: voice, stream: stream
+                )
             }
         }
     }

@@ -8,11 +8,21 @@
 //! call participants never hear themselves), a private aggregate device that contains the tap, and
 //! an IOProc on that device that hands the interleaved f32 frames to a channel. Permission: the
 //! "System Audio Recording" privacy setting (NSAudioCaptureUsageDescription in Info.plist).
+//!
+//! Both captures watch Core Audio with property listeners: the tap notices new processes of ours
+//! (they get excluded live) and output device changes (the helper rebuilds tap and aggregate), the
+//! microphone ends its session when its device disappears, the default input moves or the rate
+//! changes, so the page reopens it.
 
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     ptr,
-    sync::mpsc::SyncSender,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc::SyncSender,
+        Arc, Mutex, Once, PoisonError,
+    },
 };
 
 use objc2::{
@@ -70,6 +80,13 @@ type AudioDeviceIOProc = extern "C" fn(
     client: *mut c_void,
 ) -> OSStatus;
 
+type AudioObjectPropertyListenerProc = extern "C" fn(
+    object: AudioObjectID,
+    count: u32,
+    addresses: *const AudioObjectPropertyAddress,
+    client: *mut c_void,
+) -> OSStatus;
+
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
     fn AudioObjectGetPropertyDataSize(
@@ -86,6 +103,26 @@ extern "C" {
         qualifier: *const c_void,
         size: *mut u32,
         data: *mut c_void,
+    ) -> OSStatus;
+    fn AudioObjectSetPropertyData(
+        id: AudioObjectID,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: u32,
+        data: *const c_void,
+    ) -> OSStatus;
+    fn AudioObjectAddPropertyListener(
+        id: AudioObjectID,
+        address: *const AudioObjectPropertyAddress,
+        listener: AudioObjectPropertyListenerProc,
+        client: *mut c_void,
+    ) -> OSStatus;
+    fn AudioObjectRemovePropertyListener(
+        id: AudioObjectID,
+        address: *const AudioObjectPropertyAddress,
+        listener: AudioObjectPropertyListenerProc,
+        client: *mut c_void,
     ) -> OSStatus;
     fn AudioHardwareCreateProcessTap(description: *mut AnyObject, tap: *mut AudioObjectID) -> OSStatus;
     fn AudioHardwareDestroyProcessTap(tap: AudioObjectID) -> OSStatus;
@@ -125,6 +162,10 @@ const OBJECT_NAME: u32 = fourcc(b"lnam");
 const DEVICE_STREAMS: u32 = fourcc(b"stm#");
 const DEVICE_STREAM_FORMAT: u32 = fourcc(b"sfmt");
 const SCOPE_INPUT: u32 = fourcc(b"inpt");
+const DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
+const NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
+const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
+const HARDWARE_RUN_LOOP: u32 = fourcc(b"rnlp");
 const FORMAT_FLAG_IS_FLOAT: u32 = 1;
 const FORMAT_FLAG_NON_INTERLEAVED: u32 = 1 << 5;
 
@@ -148,6 +189,118 @@ fn get_pod<T: Copy + Default>(id: AudioObjectID, selector: u32, what: &str) -> R
     };
     check(status, what)?;
     Ok(value)
+}
+
+// --- property listeners ----------------------------------------------------------------------
+//
+// Core Audio gets a plain number as client data; the callback looks the handler up in a registry.
+// Removing a watch takes its handler out of the registry, so a notification that races with the
+// removal finds nothing (or still holds its own Arc) and never touches freed memory.
+
+type Handler = Arc<dyn Fn(AudioObjectID, u32) + Send + Sync>;
+
+static WATCH_HANDLERS: Mutex<BTreeMap<usize, Handler>> = Mutex::new(BTreeMap::new());
+static NEXT_WATCH: AtomicUsize = AtomicUsize::new(1);
+
+extern "C" fn property_listener(
+    object: AudioObjectID,
+    count: u32,
+    addresses: *const AudioObjectPropertyAddress,
+    client: *mut c_void,
+) -> OSStatus {
+    if addresses.is_null() {
+        return 0;
+    }
+    let handler = WATCH_HANDLERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(client as usize))
+        .cloned();
+    let Some(handler) = handler else { return 0 };
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, count as usize) };
+    for changed in addresses {
+        handler(object, changed.selector);
+    }
+    0
+}
+
+/// By default the HAL delivers notifications on the main run loop. The helper process never runs
+/// one, and the app's main thread should not wait for Core Audio, so let the HAL use its own thread.
+fn use_hal_notification_thread() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let run_loop: *const c_void = ptr::null();
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                SYSTEM_OBJECT,
+                &address(HARDWARE_RUN_LOOP),
+                0,
+                ptr::null(),
+                std::mem::size_of::<*const c_void>() as u32,
+                &run_loop as *const _ as *const c_void,
+            )
+        };
+        if status != 0 {
+            crate::system_audio::log(&format!("notification thread setup failed ({status})"));
+        }
+    });
+}
+
+/// The property listeners of one capture. Dropping it removes them.
+struct PropertyWatch {
+    id: usize,
+    registered: Vec<(AudioObjectID, u32)>,
+}
+
+impl PropertyWatch {
+    fn new(handler: Handler) -> PropertyWatch {
+        use_hal_notification_thread();
+        let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst);
+        WATCH_HANDLERS.lock().unwrap_or_else(PoisonError::into_inner).insert(id, handler);
+        PropertyWatch { id, registered: Vec::new() }
+    }
+
+    /// Listens to `selector` (global scope) of `object`. A failure is logged, the capture runs on.
+    fn add(&mut self, object: AudioObjectID, selector: u32, what: &str) {
+        let status = unsafe {
+            AudioObjectAddPropertyListener(object, &address(selector), property_listener, self.id as *mut c_void)
+        };
+        match check(status, what) {
+            Ok(()) => self.registered.push((object, selector)),
+            Err(e) => crate::system_audio::log(&format!("listener: {e}")),
+        }
+    }
+}
+
+impl Drop for PropertyWatch {
+    fn drop(&mut self) {
+        for (object, selector) in self.registered.drain(..) {
+            unsafe {
+                AudioObjectRemovePropertyListener(object, &address(selector), property_listener, self.id as *mut c_void);
+            }
+        }
+        WATCH_HANDLERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+    }
+}
+
+/// Why a capture ended on its own (device gone, ...). The first reason wins.
+#[derive(Clone, Default)]
+pub struct EndSignal(Arc<Mutex<Option<String>>>);
+
+impl EndSignal {
+    /// Records `reason` unless an earlier one is there. True when this call recorded it.
+    pub fn set(&self, reason: &str) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(reason.to_string());
+        true
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 /// Process objects of all processes that currently use audio.
@@ -182,9 +335,70 @@ pub fn probe_default_output() -> Result<AudioObjectID, String> {
     get_pod(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output device")
 }
 
-/// The UID of the default output device (the aggregate device is clocked by it).
-fn default_output_uid() -> Result<Retained<NSString>, String> {
-    let device: AudioObjectID = get_pod(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output device")?;
+/// Whether a process belongs to Diddy: the app, this helper, or anything the app is responsible
+/// for (WebKit's GPU and WebContent processes).
+fn is_ours(pid: i32, responsible: i32, app_pid: i32, own_pid: i32) -> bool {
+    pid == app_pid || pid == own_pid || responsible == app_pid
+}
+
+/// Process objects of Diddy's processes that currently use audio, sorted.
+fn our_process_objects(app_pid: i32) -> Result<Vec<AudioObjectID>, String> {
+    let own_pid = std::process::id() as i32;
+    let mut ours: Vec<AudioObjectID> = process_objects()?
+        .into_iter()
+        .filter(|&object| {
+            let Ok(pid) = get_pod::<i32>(object, PROCESS_PID, "process pid") else { return false };
+            let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+            is_ours(pid, responsible, app_pid, own_pid)
+        })
+        .collect();
+    ours.sort_unstable();
+    Ok(ours)
+}
+
+/// The device clocking the aggregate and the rates the capture was built for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputState {
+    device: AudioObjectID,
+    device_rate: f64,
+    tap_rate: f64,
+}
+
+/// The tap must be rebuilt when the default output moved or a rate changed (or cannot be read).
+fn output_moved(built_for: OutputState, now: Option<OutputState>) -> bool {
+    match now {
+        None => true,
+        Some(now) => {
+            now.device != built_for.device
+                || (now.device_rate - built_for.device_rate).abs() > 0.5
+                || (now.tap_rate - built_for.tap_rate).abs() > 0.5
+        }
+    }
+}
+
+/// What changed while a tap was being built: compared once its listeners are registered.
+/// Unreadable values count as changed, so the helper looks again.
+fn start_drift(
+    built_for: OutputState,
+    output_now: Option<OutputState>,
+    excluded: &[AudioObjectID],
+    ours_now: Option<&[AudioObjectID]>,
+) -> TapChangeSet {
+    TapChangeSet {
+        processes: ours_now != Some(excluded),
+        output: output_moved(built_for, output_now),
+    }
+}
+
+fn current_output(tap: AudioObjectID) -> Option<OutputState> {
+    let device: AudioObjectID = get_pod(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output device").ok()?;
+    let device_rate: f64 = get_pod(device, NOMINAL_SAMPLE_RATE, "output rate").ok()?;
+    let format: AudioStreamBasicDescription = get_pod(tap, TAP_FORMAT, "tap format").ok()?;
+    Some(OutputState { device, device_rate, tap_rate: format.sample_rate })
+}
+
+/// The UID of an output device (the aggregate device is clocked by it).
+fn device_uid(device: AudioObjectID) -> Result<Retained<NSString>, String> {
     let mut uid: *const NSString = ptr::null();
     let mut size = std::mem::size_of::<*const NSString>() as u32;
     check(
@@ -203,10 +417,33 @@ pub struct TapCapture {
     proc_id: AudioDeviceIOProcID,
     state: *mut CallbackState,
     pub sample_rate: f64,
+    /// kept to change the excluded processes of the live tap
+    description: Retained<AnyObject>,
+    excluded: Vec<AudioObjectID>,
+    output: OutputState,
+    changes: Arc<TapChanges>,
+    watch: Option<PropertyWatch>,
 }
 
-// The raw pointers are only touched again in stop(), after the IOProc has been stopped.
+// The raw pointers are only touched again in stop(), after the IOProc has been stopped; the
+// description is only used by the thread that owns the capture.
 unsafe impl Send for TapCapture {}
+
+/// Set by the listeners, taken by the helper's loop.
+#[derive(Default)]
+struct TapChanges {
+    processes: AtomicBool,
+    output: AtomicBool,
+}
+
+/// What changed since the last look (see [`TapCapture::take_changes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TapChangeSet {
+    /// the list of audio processes changed: a new or restarted process of ours may need excluding
+    pub processes: bool,
+    /// default output device, its rate or the tap format changed
+    pub output: bool,
+}
 
 struct CallbackState {
     tx: SyncSender<Vec<u8>>,
@@ -265,21 +502,13 @@ impl TapCapture {
     pub fn start(tx: SyncSender<Vec<u8>>, app_pid: i32) -> Result<TapCapture, String> {
         let class = AnyClass::get(c"CATapDescription")
             .ok_or("system audio needs macOS 14.2 or newer")?;
-        let own_pid = std::process::id() as i32;
-        let mut excluded: Vec<Retained<NSNumber>> = Vec::new();
-        for object in process_objects()? {
-            let Ok(pid) = get_pod::<i32>(object, PROCESS_PID, "process pid") else { continue };
-            let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
-            if pid == app_pid || pid == own_pid || responsible == app_pid {
-                excluded.push(NSNumber::new_u32(object));
-            }
-        }
+        let excluded = our_process_objects(app_pid)?;
         crate::system_audio::log(&format!("tap excludes {} of our processes", excluded.len()));
-        let excluded = NSArray::from_retained_slice(&excluded);
+        let excluded_list = process_array(&excluded);
 
         let description: Retained<AnyObject> = unsafe {
             let allocated: Allocated<AnyObject> = msg_send![class, alloc];
-            msg_send![allocated, initStereoGlobalTapButExcludeProcesses: &*excluded]
+            msg_send![allocated, initStereoGlobalTapButExcludeProcesses: &*excluded_list]
         };
         // An unknown selector raises an Objective-C exception, which aborts this process (that
         // happened with a wrong setter name). So every optional setter is checked first.
@@ -326,12 +555,24 @@ impl TapCapture {
             format.format_flags & FORMAT_FLAG_NON_INTERLEAVED != 0
         ));
 
-        let output_uid = match default_output_uid() {
+        let output_device: AudioObjectID = match get_pod(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output device") {
+            Ok(device) => device,
+            Err(e) => {
+                cleanup_tap(tap);
+                return Err(e);
+            }
+        };
+        let output_uid = match device_uid(output_device) {
             Ok(uid) => uid,
             Err(e) => {
                 cleanup_tap(tap);
                 return Err(e);
             }
+        };
+        let output = OutputState {
+            device: output_device,
+            device_rate: get_pod(output_device, NOMINAL_SAMPLE_RATE, "output rate").unwrap_or(0.0),
+            tap_rate: format.sample_rate,
         };
         let device = match create_aggregate(&tap_uid, &output_uid) {
             Ok(device) => device,
@@ -352,7 +593,38 @@ impl TapCapture {
             cleanup_tap(tap);
             return Err(format!("create io proc failed ({status})"));
         }
-        let capture = TapCapture { tap, device, proc_id, state, sample_rate: format.sample_rate };
+        let changes = Arc::new(TapChanges::default());
+        let watch = watch_tap(&changes, tap, output_device);
+        // A change between the snapshots above and the listeners would otherwise go unnoticed
+        // until the next one: compare again now that the listeners run, and hand any difference
+        // to the helper's loop like a notification.
+        let drift = start_drift(
+            output,
+            current_output(tap),
+            &excluded,
+            our_process_objects(app_pid).ok().as_deref(),
+        );
+        if drift.output {
+            changes.output.store(true, Ordering::SeqCst);
+        }
+        if drift.processes {
+            changes.processes.store(true, Ordering::SeqCst);
+        }
+        if drift != TapChangeSet::default() {
+            crate::system_audio::log(&format!("tap: changed while starting {drift:?}"));
+        }
+        let capture = TapCapture {
+            tap,
+            device,
+            proc_id,
+            state,
+            sample_rate: format.sample_rate,
+            description,
+            excluded,
+            output,
+            changes,
+            watch: Some(watch),
+        };
         let status = unsafe { AudioDeviceStart(device, proc_id) };
         if status != 0 {
             capture.stop();
@@ -361,15 +633,90 @@ impl TapCapture {
         Ok(capture)
     }
 
-    pub fn stop(self) {
-        unsafe {
-            AudioDeviceStop(self.device, self.proc_id);
-            AudioDeviceDestroyIOProcID(self.device, self.proc_id);
-            AudioHardwareDestroyAggregateDevice(self.device);
-            AudioHardwareDestroyProcessTap(self.tap);
-            drop(Box::from_raw(self.state));
+    /// What the listeners saw since the last call.
+    pub fn take_changes(&self) -> TapChangeSet {
+        TapChangeSet {
+            processes: self.changes.processes.swap(false, Ordering::SeqCst),
+            output: self.changes.output.swap(false, Ordering::SeqCst),
         }
     }
+
+    /// True when the default output device or a rate is no longer what tap and aggregate were
+    /// built for. The aggregate is clocked by the old device, so it has to be rebuilt.
+    pub fn output_moved(&self) -> bool {
+        output_moved(self.output, current_output(self.tap))
+    }
+
+    /// Excludes Diddy's processes that started audio (or restarted) after the tap was made.
+    /// Returns whether the list changed. An error means the live tap could not be updated; the
+    /// caller then rebuilds the tap, which takes a fresh snapshot.
+    pub fn update_exclusions(&mut self, app_pid: i32) -> Result<bool, String> {
+        let now = our_process_objects(app_pid)?;
+        if now == self.excluded {
+            return Ok(false);
+        }
+        if !self.description.class().responds_to(sel!(setProcesses:)) {
+            return Err("tap description cannot change its processes".into());
+        }
+        let list = process_array(&now);
+        unsafe {
+            let _: () = msg_send![&*self.description, setProcesses: &*list];
+        }
+        let description = Retained::as_ptr(&self.description);
+        check(
+            unsafe {
+                AudioObjectSetPropertyData(
+                    self.tap,
+                    &address(TAP_DESCRIPTION),
+                    0,
+                    ptr::null(),
+                    std::mem::size_of::<*const AnyObject>() as u32,
+                    &description as *const _ as *const c_void,
+                )
+            },
+            "update tap description",
+        )?;
+        crate::system_audio::log(&format!("tap now excludes {} of our processes", now.len()));
+        self.excluded = now;
+        Ok(true)
+    }
+
+    pub fn stop(self) {
+        let TapCapture { tap, device, proc_id, state, watch, .. } = self;
+        // no notification may arrive for a capture that is being torn down
+        drop(watch);
+        unsafe {
+            AudioDeviceStop(device, proc_id);
+            AudioDeviceDestroyIOProcID(device, proc_id);
+            AudioHardwareDestroyAggregateDevice(device);
+            AudioHardwareDestroyProcessTap(tap);
+            drop(Box::from_raw(state));
+        }
+    }
+}
+
+fn process_array(objects: &[AudioObjectID]) -> Retained<NSArray<NSNumber>> {
+    let numbers: Vec<Retained<NSNumber>> = objects.iter().map(|&o| NSNumber::new_u32(o)).collect();
+    NSArray::from_retained_slice(&numbers)
+}
+
+/// Listens for new audio processes, default output changes, and rate changes of the output
+/// device and the tap. The callbacks only set flags; the helper's loop does the work.
+fn watch_tap(changes: &Arc<TapChanges>, tap: AudioObjectID, output_device: AudioObjectID) -> PropertyWatch {
+    let flags = changes.clone();
+    let mut watch = PropertyWatch::new(Arc::new(move |_object, selector| {
+        if selector == PROCESS_OBJECT_LIST {
+            flags.processes.store(true, Ordering::SeqCst);
+        } else {
+            flags.output.store(true, Ordering::SeqCst);
+        }
+    }));
+    watch.add(SYSTEM_OBJECT, PROCESS_OBJECT_LIST, "process list listener");
+    watch.add(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, "default output listener");
+    watch.add(output_device, NOMINAL_SAMPLE_RATE, "output rate listener");
+    watch.add(output_device, DEVICE_IS_ALIVE, "output alive listener");
+    watch.add(tap, TAP_FORMAT, "tap format listener");
+    watch
 }
 
 fn create_aggregate(tap_uid: &NSString, output_uid: &NSString) -> Result<AudioObjectID, String> {
@@ -387,7 +734,14 @@ fn create_aggregate(tap_uid: &NSString, output_uid: &NSString) -> Result<AudioOb
         NSDictionary::from_retained_objects(&[&*s("uid")], &[any(output_uid)]);
     let taps = NSArray::from_retained_slice(&[tap_entry]);
     let subs = NSArray::from_retained_slice(&[sub_device]);
-    let aggregate_uid = s(&format!("app.diddy.desktop.tap.{}", std::process::id()));
+    // unique per helper process and per rebuild, so an aggregate that is still being torn down
+    // never collides with its successor
+    static AGGREGATES: AtomicU32 = AtomicU32::new(0);
+    let aggregate_uid = s(&format!(
+        "app.diddy.desktop.tap.{}.{}",
+        std::process::id(),
+        AGGREGATES.fetch_add(1, Ordering::SeqCst)
+    ));
 
     let description: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_retained_objects(
         &[
@@ -451,8 +805,8 @@ fn has_input(id: AudioObjectID) -> bool {
 }
 
 /// The input device whose name equals `wanted` (WebKit's device labels are the Core Audio names),
-/// otherwise the system default input.
-fn find_input_device(wanted: Option<&str>) -> Result<AudioObjectID, String> {
+/// otherwise the system default input. The flag says whether the default was taken.
+fn find_input_device(wanted: Option<&str>) -> Result<(AudioObjectID, bool), String> {
     if let Some(wanted) = wanted.map(str::trim).filter(|w| !w.is_empty()) {
         let mut size = 0u32;
         if unsafe { AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address(HARDWARE_DEVICES), 0, ptr::null(), &mut size) } == 0 {
@@ -463,13 +817,13 @@ fn find_input_device(wanted: Option<&str>) -> Result<AudioObjectID, String> {
             if status == 0 {
                 ids.truncate(size as usize / std::mem::size_of::<AudioObjectID>());
                 if let Some(id) = ids.into_iter().find(|&id| has_input(id) && object_name(id).as_deref() == Some(wanted)) {
-                    return Ok(id);
+                    return Ok((id, false));
                 }
             }
         }
         crate::system_audio::log("microphone not found by name, using the default input");
     }
-    get_pod(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input device")
+    Ok((get_pod(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input device")?, true))
 }
 
 /// Names of all input devices (the native microphone list for the device menu).
@@ -540,9 +894,100 @@ pub struct MicCapture {
     state: *mut MicState,
     pub sample_rate: f64,
     pub name: String,
+    end: EndSignal,
+    watch: Option<PropertyWatch>,
+}
+
+/// What a microphone session is bound to.
+#[derive(Clone, Copy, Debug)]
+struct MicBinding {
+    device: AudioObjectID,
+    /// the default input was asked for (or the named device was missing)
+    follows_default: bool,
+    rate: f64,
+}
+
+/// A change Core Audio reported, with the value read afterwards (None: could not be read).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MicEvent {
+    Alive(Option<bool>),
+    DefaultInput(Option<AudioObjectID>),
+    Rate(Option<f64>),
+}
+
+/// Whether a change ends the session. Ending closes the WebSocket; the page then reports the
+/// track as ended and the call opens the microphone again (on the device that is there now).
+fn mic_end_reason(binding: &MicBinding, event: MicEvent) -> Option<&'static str> {
+    match event {
+        // a device that cannot even be asked is gone
+        MicEvent::Alive(Some(false) | None) => Some("microphone disconnected"),
+        MicEvent::DefaultInput(Some(id)) if binding.follows_default && id != binding.device => {
+            Some("default microphone changed")
+        }
+        MicEvent::Rate(Some(rate)) if (rate - binding.rate).abs() > 0.5 => Some("microphone sample rate changed"),
+        _ => None,
+    }
+}
+
+/// What changed while the microphone was being opened, read once its listeners run. The values
+/// are what Core Audio says now (None: could not be read).
+fn mic_start_drift(
+    binding: &MicBinding,
+    alive: Option<bool>,
+    default_input: Option<AudioObjectID>,
+    stream_rate: Option<f64>,
+) -> Option<&'static str> {
+    [MicEvent::Alive(alive), MicEvent::DefaultInput(default_input), MicEvent::Rate(stream_rate)]
+        .into_iter()
+        .find_map(|event| mic_end_reason(binding, event))
+}
+
+fn watch_mic(binding: MicBinding, end: EndSignal) -> PropertyWatch {
+    let device = binding.device;
+    let mut watch = PropertyWatch::new(Arc::new(move |_object, selector| {
+        let event = match selector {
+            DEVICE_IS_ALIVE => MicEvent::Alive(get_pod::<u32>(device, DEVICE_IS_ALIVE, "alive").ok().map(|v| v != 0)),
+            DEFAULT_INPUT_DEVICE => MicEvent::DefaultInput(get_pod(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input").ok()),
+            NOMINAL_SAMPLE_RATE => MicEvent::Rate(get_pod(device, NOMINAL_SAMPLE_RATE, "rate").ok()),
+            _ => return,
+        };
+        if let Some(reason) = mic_end_reason(&binding, event) {
+            if end.set(reason) {
+                crate::system_audio::log(&format!("microphone session ends: {reason}"));
+            }
+        }
+    }));
+    watch.add(device, DEVICE_IS_ALIVE, "microphone alive listener");
+    watch.add(device, NOMINAL_SAMPLE_RATE, "microphone rate listener");
+    if binding.follows_default {
+        watch.add(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input listener");
+    }
+    watch
 }
 
 unsafe impl Send for MicCapture {}
+
+/// The device's input stream format (the rate the IOProc delivers at).
+fn input_format(device: AudioObjectID) -> Result<AudioStreamBasicDescription, String> {
+    let mut value = AudioStreamBasicDescription::default();
+    let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+    check(
+        unsafe {
+            AudioObjectGetPropertyData(device, &input_address(DEVICE_STREAM_FORMAT), 0, ptr::null(), &mut size, &mut value as *mut _ as *mut c_void)
+        },
+        "microphone format",
+    )?;
+    Ok(value)
+}
+
+/// How often a microphone start is retried when the device changed while it was being opened.
+const MIC_START_ATTEMPTS: usize = 3;
+
+enum MicOpen {
+    Ready(MicCapture),
+    /// device, default input or rate changed between reading them and listening for changes
+    Moved(&'static str),
+}
 
 impl MicCapture {
     pub fn start(tx: SyncSender<Vec<u8>>, wanted: Option<&str>) -> Result<MicCapture, String> {
@@ -556,23 +1001,42 @@ impl MicCapture {
                 return Err(format!("microphone permission not granted (status {status})"));
             }
         }
-        let device = find_input_device(wanted)?;
-        let format: AudioStreamBasicDescription = {
-            let mut value = AudioStreamBasicDescription::default();
-            let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-            check(
-                unsafe {
-                    AudioObjectGetPropertyData(device, &input_address(DEVICE_STREAM_FORMAT), 0, ptr::null(), &mut size, &mut value as *mut _ as *mut c_void)
-                },
-                "microphone format",
-            )?;
-            value
-        };
+        let mut last = "";
+        for _ in 0..MIC_START_ATTEMPTS {
+            match Self::open(tx.clone(), wanted)? {
+                MicOpen::Ready(capture) => return Ok(capture),
+                MicOpen::Moved(reason) => {
+                    crate::system_audio::log(&format!("microphone changed while opening ({reason}), trying again"));
+                    last = reason;
+                }
+            }
+        }
+        Err(format!("microphone kept changing while opening ({last})"))
+    }
+
+    fn open(tx: SyncSender<Vec<u8>>, wanted: Option<&str>) -> Result<MicOpen, String> {
+        let (device, follows_default) = find_input_device(wanted)?;
+        let format = input_format(device)?;
         if format.format_flags & FORMAT_FLAG_IS_FLOAT == 0 || format.bits_per_channel != 32 {
             return Err(format!("unsupported microphone format flags={} bits={}", format.format_flags, format.bits_per_channel));
         }
         // non-interleaved devices deliver channel 0 in the first buffer: mic_proc handles both
         let name = object_name(device).unwrap_or_default();
+        // Listen before starting, then compare again: a change between the reads above and the
+        // listeners would otherwise keep the old device or rate until the next notification.
+        let end = EndSignal::default();
+        let binding = MicBinding { device, follows_default, rate: format.sample_rate };
+        let watch = watch_mic(binding, end.clone());
+        let drift = mic_start_drift(
+            &binding,
+            get_pod::<u32>(device, DEVICE_IS_ALIVE, "microphone alive").ok().map(|v| v != 0),
+            get_pod(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, "default input").ok(),
+            input_format(device).ok().map(|f| f.sample_rate),
+        );
+        if let Some(reason) = drift {
+            drop(watch);
+            return Ok(MicOpen::Moved(reason));
+        }
         let state = Box::into_raw(Box::new(MicState { tx }));
         let mut proc_id: AudioDeviceIOProcID = ptr::null_mut();
         let status = unsafe { AudioDeviceCreateIOProcID(device, mic_proc, state as *mut c_void, &mut proc_id) };
@@ -580,20 +1044,35 @@ impl MicCapture {
             unsafe { drop(Box::from_raw(state)) };
             return Err(format!("microphone io proc failed ({status})"));
         }
-        let capture = MicCapture { device, proc_id, state, sample_rate: format.sample_rate, name };
+        let capture = MicCapture {
+            device,
+            proc_id,
+            state,
+            sample_rate: format.sample_rate,
+            name,
+            end,
+            watch: Some(watch),
+        };
         let status = unsafe { AudioDeviceStart(device, proc_id) };
         if status != 0 {
             capture.stop();
             return Err(format!("microphone start failed ({status})"));
         }
-        Ok(capture)
+        Ok(MicOpen::Ready(capture))
+    }
+
+    /// Set when the device disappeared, the followed default input moved or the rate changed.
+    pub fn end_reason(&self) -> Option<String> {
+        self.end.reason()
     }
 
     pub fn stop(self) {
+        let MicCapture { device, proc_id, state, watch, .. } = self;
+        drop(watch);
         unsafe {
-            AudioDeviceStop(self.device, self.proc_id);
-            AudioDeviceDestroyIOProcID(self.device, self.proc_id);
-            drop(Box::from_raw(self.state));
+            AudioDeviceStop(device, proc_id);
+            AudioDeviceDestroyIOProcID(device, proc_id);
+            drop(Box::from_raw(state));
         }
     }
 }
@@ -643,7 +1122,7 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
-    use super::Resampler;
+    use super::*;
 
     fn stereo(frames: usize) -> Vec<u8> {
         (0..frames)
@@ -680,5 +1159,105 @@ mod tests {
             let v = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
             assert!((0.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn a_microphone_session_ends_when_its_device_goes_away() {
+        let named = MicBinding { device: 70, follows_default: false, rate: 48_000.0 };
+        let default = MicBinding { device: 70, follows_default: true, rate: 48_000.0 };
+        for binding in [named, default] {
+            assert_eq!(mic_end_reason(&binding, MicEvent::Alive(Some(true))), None);
+            assert_eq!(mic_end_reason(&binding, MicEvent::Alive(Some(false))), Some("microphone disconnected"));
+            // a device that cannot be asked any more is gone as well
+            assert_eq!(mic_end_reason(&binding, MicEvent::Alive(None)), Some("microphone disconnected"));
+        }
+    }
+
+    #[test]
+    fn only_a_session_on_the_default_input_follows_default_changes() {
+        let named = MicBinding { device: 70, follows_default: false, rate: 48_000.0 };
+        let default = MicBinding { device: 70, follows_default: true, rate: 48_000.0 };
+        // AirPods become the default input
+        assert_eq!(mic_end_reason(&named, MicEvent::DefaultInput(Some(91))), None);
+        assert_eq!(mic_end_reason(&default, MicEvent::DefaultInput(Some(91))), Some("default microphone changed"));
+        // a notification without a real change, or one that cannot be read, keeps the session
+        assert_eq!(mic_end_reason(&default, MicEvent::DefaultInput(Some(70))), None);
+        assert_eq!(mic_end_reason(&default, MicEvent::DefaultInput(None)), None);
+    }
+
+    #[test]
+    fn a_rate_change_ends_the_microphone_session() {
+        let binding = MicBinding { device: 70, follows_default: false, rate: 48_000.0 };
+        assert_eq!(mic_end_reason(&binding, MicEvent::Rate(Some(48_000.0))), None);
+        assert_eq!(mic_end_reason(&binding, MicEvent::Rate(None)), None);
+        assert_eq!(mic_end_reason(&binding, MicEvent::Rate(Some(44_100.0))), Some("microphone sample rate changed"));
+    }
+
+    #[test]
+    fn the_tap_is_rebuilt_only_when_the_output_really_moved() {
+        let built = OutputState { device: 50, device_rate: 48_000.0, tap_rate: 48_000.0 };
+        assert!(!output_moved(built, Some(built)));
+        // AirPods connected: another device, often another rate
+        assert!(output_moved(built, Some(OutputState { device: 60, ..built })));
+        assert!(output_moved(built, Some(OutputState { device_rate: 44_100.0, ..built })));
+        assert!(output_moved(built, Some(OutputState { tap_rate: 24_000.0, ..built })));
+        // unreadable state: rebuild (and report an error if that fails)
+        assert!(output_moved(built, None));
+    }
+
+    #[test]
+    fn diddy_processes_are_recognised_by_pid_or_responsibility() {
+        let (app, helper) = (100, 200);
+        assert!(is_ours(100, 1, app, helper));
+        assert!(is_ours(200, 1, app, helper));
+        // a WebKit GPU or WebContent process, also after a restart with a new pid
+        assert!(is_ours(4711, 100, app, helper));
+        assert!(!is_ours(300, 300, app, helper));
+    }
+
+    #[test]
+    fn the_first_end_reason_wins() {
+        let end = EndSignal::default();
+        assert_eq!(end.reason(), None);
+        let seen_by_listener = end.clone();
+        assert!(seen_by_listener.set("microphone disconnected"));
+        assert!(!end.set("microphone sample rate changed"));
+        assert_eq!(end.reason().as_deref(), Some("microphone disconnected"));
+    }
+
+    #[test]
+    fn a_microphone_that_changed_while_opening_is_opened_again() {
+        let named = MicBinding { device: 70, follows_default: false, rate: 48_000.0 };
+        let default = MicBinding { device: 70, follows_default: true, rate: 48_000.0 };
+        // nothing changed
+        assert_eq!(mic_start_drift(&default, Some(true), Some(70), Some(48_000.0)), None);
+        // AirPods became the default input before the listener ran
+        assert_eq!(mic_start_drift(&default, Some(true), Some(91), Some(48_000.0)), Some("default microphone changed"));
+        assert_eq!(mic_start_drift(&named, Some(true), Some(91), Some(48_000.0)), None);
+        // the rate moved, or the device vanished
+        assert_eq!(mic_start_drift(&named, Some(true), Some(70), Some(44_100.0)), Some("microphone sample rate changed"));
+        assert_eq!(mic_start_drift(&named, Some(false), Some(70), Some(48_000.0)), Some("microphone disconnected"));
+        assert_eq!(mic_start_drift(&named, None, None, None), Some("microphone disconnected"));
+        // an unreadable default or rate alone is no reason to reopen
+        assert_eq!(mic_start_drift(&default, Some(true), None, None), None);
+    }
+
+    #[test]
+    fn a_tap_that_changed_while_starting_is_flagged_for_the_helper() {
+        let built = OutputState { device: 50, device_rate: 48_000.0, tap_rate: 48_000.0 };
+        let ours = [3, 9];
+        assert_eq!(start_drift(built, Some(built), &ours, Some(&ours)), TapChangeSet::default());
+        // a WebKit process started audio in the window
+        assert_eq!(
+            start_drift(built, Some(built), &ours, Some(&[3, 9, 12])),
+            TapChangeSet { processes: true, output: false }
+        );
+        // the output moved in the window
+        assert_eq!(
+            start_drift(built, Some(OutputState { device: 60, ..built }), &ours, Some(&ours)),
+            TapChangeSet { processes: false, output: true }
+        );
+        // nothing readable: look again
+        assert_eq!(start_drift(built, None, &ours, None), TapChangeSet { processes: true, output: true });
     }
 }

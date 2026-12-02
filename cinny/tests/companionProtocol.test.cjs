@@ -23,15 +23,21 @@ const waiting = {
 test('the request carries room, computer and what to send', () => {
   assert.deepEqual(
     plain(mod.makeCompanionRequest('r1', '!a:hs', 'Gaming', 'DESK', { camera: true, microphone: false, screen: true })),
-    { v: 1, request_id: 'r1', room_id: '!a:hs', room_name: 'Gaming', device_id: 'DESK', camera: true, microphone: false, screen: true }
+    { v: 1, request_id: 'r1', room_id: '!a:hs', room_name: 'Gaming', device_id: 'DESK', camera: true, microphone: false, screen: true, confirms_join: true }
   );
+  assert.equal(
+    plain(mod.makeCompanionRequest('r1', '!a:hs', 'Gaming', 'DESK', { camera: true, microphone: false, screen: false }, 1700000000000.4)).sent_at,
+    1700000000000,
+    'the phone can tell how old the request is'
+  );
+  assert.equal(mod.COMPANION_ANSWER_MS, 120000, 'iOS CompanionProtocol.answerSeconds matches');
   assert.deepEqual(plain(mod.makeCompanionControl('r1', { microphone: false })), { v: 1, request_id: 'r1', microphone: false });
 });
 
 test('the phone answer is read strictly', () => {
   assert.deepEqual(
     plain(mod.parseCompanionState({ v: 1, request_id: 'r1', device_id: 'PHONE', joined: true, camera: true, microphone: 'yes' })),
-    { requestId: 'r1', deviceId: 'PHONE', joined: true, background: false, beats: false, media: { camera: true, microphone: false, screen: false } }
+    { requestId: 'r1', deviceId: 'PHONE', joined: true, background: false, beats: false, awaitingConfirm: false, media: { camera: true, microphone: false, screen: false } }
   );
   assert.equal(mod.parseCompanionState({ v: 2, request_id: 'r1', device_id: 'P' }), undefined);
   assert.equal(mod.parseCompanionState({ v: 1, device_id: 'P' }), undefined);
@@ -104,4 +110,88 @@ test('the phones to pick from: own other devices with keys, newest first', () =>
   assert.deepEqual(plain(mod.companionRecipients(found, '')), ['IPHONE', 'PIXEL', 'NONAME']);
   // a phone that is gone: ask all again
   assert.deepEqual(plain(mod.companionRecipients(found, 'GONE')), ['IPHONE', 'PIXEL', 'NONAME']);
+});
+
+test('a phone that joins too late, for an unknown request or as a second phone is told to leave', () => {
+  const joinedState = (requestId, deviceId) => ({
+    requestId, deviceId, joined: true, background: false, beats: true, media: { camera: true, microphone: true, screen: false },
+  });
+  // in time: connected, nothing to end
+  const answer = joinedState('r1', 'PHONE');
+  const connected = mod.applyCompanionState(waiting, answer);
+  assert.equal(mod.companionAnswerNeedsEnd(connected, answer), false);
+  // its heartbeat later: still fine
+  assert.equal(mod.companionAnswerNeedsEnd(mod.applyCompanionState(connected, answer), answer), false);
+  // the computer stopped waiting (timeout): the late "joined" gets an end
+  const timedOut = { ...waiting, phase: 'timeout' };
+  assert.equal(mod.applyCompanionState(timedOut, answer), timedOut, 'the late answer changes nothing');
+  assert.equal(mod.companionAnswerNeedsEnd(mod.applyCompanionState(timedOut, answer), answer), true);
+  // a request this computer does not know (another one runs, or none after a restart)
+  assert.equal(mod.companionAnswerNeedsEnd(connected, joinedState('old', 'PHONE')), true);
+  assert.equal(mod.companionAnswerNeedsEnd(mod.IDLE, answer), true);
+  // a second phone that joined after the first one took it
+  assert.equal(mod.companionAnswerNeedsEnd(connected, joinedState('r1', 'PHONE2')), true);
+  // the computer ended it, the phone still says it is there
+  assert.equal(mod.companionAnswerNeedsEnd({ ...connected, phase: 'ended', endReason: 'lost' }, answer), true);
+  // "not joined" never needs an answer
+  assert.equal(mod.companionAnswerNeedsEnd(timedOut, { ...answer, joined: false }), false);
+});
+
+// R4: the phone starts media only after this computer confirmed that it still waits.
+test('a phone that joined and waits for the go-ahead is confirmed, only for the live request', () => {
+  const state = (over = {}) =>
+    mod.parseCompanionState({
+      v: 1,
+      request_id: 'r1',
+      device_id: 'PHONE',
+      joined: true,
+      background: false,
+      awaiting_confirm: true,
+      ...over,
+    });
+  assert.equal(state().awaitingConfirm, true);
+  assert.equal(
+    state({ awaiting_confirm: undefined }).awaitingConfirm,
+    false,
+    'older phones do not ask'
+  );
+  const joined = state();
+  const after = mod.applyCompanionState(waiting, joined);
+  assert.equal(after.phase, 'connected');
+  assert.equal(mod.companionJoinNeedsConfirm(after, joined), true, 'still waiting here: confirmed');
+  assert.equal(mod.companionAnswerNeedsEnd(after, joined), false);
+  // cancelled or timed out here first: no confirmation, the phone is told to leave instead
+  for (const gone of [mod.IDLE, { ...waiting, phase: 'timeout' }]) {
+    const next = mod.applyCompanionState(gone, joined);
+    assert.equal(mod.companionJoinNeedsConfirm(next, joined), false);
+    assert.equal(mod.companionAnswerNeedsEnd(next, joined), true);
+  }
+  // a second phone for the same request: not confirmed
+  const second = state({ device_id: 'PAD' });
+  const withSecond = mod.applyCompanionState(after, second);
+  assert.equal(mod.companionJoinNeedsConfirm(withSecond, second), false);
+  // a heartbeat without the question is not answered
+  const beat = state({ awaiting_confirm: false });
+  assert.equal(mod.companionJoinNeedsConfirm(mod.applyCompanionState(after, beat), beat), false);
+  assert.deepEqual(plain(mod.makeCompanionControl('r1', { confirmed: true })), {
+    v: 1,
+    request_id: 'r1',
+    confirmed: true,
+  });
+});
+
+test('a request called off or timed out while waiting tells every asked device to end', () => {
+  assert.equal(mod.companionRequestNeedsEnd('waiting', 'idle'), true, 'cancelled');
+  assert.equal(mod.companionRequestNeedsEnd('waiting', 'timeout'), true, 'timed out');
+  assert.equal(
+    mod.companionRequestNeedsEnd('connected', 'idle'),
+    false,
+    'connected: the phone itself is told'
+  );
+  assert.equal(mod.companionRequestNeedsEnd('declined', 'idle'), false);
+  assert.deepEqual(plain(mod.makeCompanionControl('r1', { end: true })), {
+    v: 1,
+    request_id: 'r1',
+    end: true,
+  });
 });

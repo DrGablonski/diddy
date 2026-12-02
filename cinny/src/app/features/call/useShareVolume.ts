@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   commitAndRemember,
   findShareVolumeVm,
+  followShareVolumeVm,
   readShareVolume,
   restoreStreamVolume,
   ShareVolumeState,
+  ShareVolumeVm,
   toggleAndRemember,
   watchShareVolume,
 } from '../../plugins/call/shareVolume';
@@ -31,16 +33,27 @@ export type ShareVolume = ShareVolumeState & {
  * state of that share. A new share gets the volume remembered for that person; changes are
  * remembered. Undefined when Element Call offers no volume for it (your own share, an unknown
  * share, or an Element Call that no longer has the hooks, see shareVolume.ts).
+ *
+ * The model is looked up again when the call's tiles change and before every use, so a model
+ * Element Call re-created for the same share is followed (followShareVolumeVm).
  */
 export function useShareVolume(
   doc: Document | null | undefined,
   shareId: string | undefined,
   userId: string | undefined
 ): ShareVolume | undefined {
-  const vm = useMemo(() => findShareVolumeVm(doc, shareId), [doc, shareId]);
+  const [vm, setVm] = useState<ShareVolumeVm | undefined>(() => findShareVolumeVm(doc, shareId));
   const [state, setState] = useState<ShareVolumeState | undefined>(() =>
     vm ? readShareVolume(vm) : undefined
   );
+
+  useEffect(() => {
+    const first = findShareVolumeVm(doc, shareId);
+    setVm(first);
+    const Observer = (doc?.defaultView as (Window & typeof globalThis) | null | undefined)
+      ?.MutationObserver;
+    return followShareVolumeVm(doc, shareId, first, setVm, Observer);
+  }, [doc, shareId]);
 
   useEffect(() => {
     if (!vm) {
@@ -53,17 +66,26 @@ export function useShareVolume(
     return watchShareVolume(vm, update);
   }, [vm, userId]);
 
-  const setVolume = useCallback((volume: number) => vm?.adjustPlaybackVolume(volume), [vm]);
+  /** The live model right now; switches over when Element Call made a new one. */
+  const live = useCallback((): ShareVolumeVm | undefined => {
+    const fresh = findShareVolumeVm(doc, shareId);
+    if (fresh !== vm) setVm(fresh);
+    return fresh;
+  }, [doc, shareId, vm]);
+
+  const setVolume = useCallback((volume: number) => live()?.adjustPlaybackVolume(volume), [live]);
   const commit = useCallback(() => {
-    if (!vm) return;
-    if (userId) commitAndRemember(vm, userId, storage());
-    else vm.commitPlaybackVolume();
-  }, [vm, userId]);
+    const model = live();
+    if (!model) return;
+    if (userId) commitAndRemember(model, userId, storage());
+    else model.commitPlaybackVolume();
+  }, [live, userId]);
   const toggleMuted = useCallback(() => {
-    if (!vm) return;
-    if (userId) toggleAndRemember(vm, userId, storage());
-    else vm.togglePlaybackMuted();
-  }, [vm, userId]);
+    const model = live();
+    if (!model) return;
+    if (userId) toggleAndRemember(model, userId, storage());
+    else model.togglePlaybackMuted();
+  }, [live, userId]);
 
   if (!vm || !state) return undefined;
   return { ...state, setVolume, commit, toggleMuted };

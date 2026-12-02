@@ -72,6 +72,13 @@ class Loop:
         self._error: Optional[Coro] = None
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
+        # A stopped or cancelled run that is still ending (its after_loop included): the next run
+        # begins only after it. The run in after_loop now, and whether that hook was cancelled.
+        self._ending: Optional[asyncio.Task] = None
+        self._hooking: Optional[asyncio.Task] = None
+        self._hook_cancelled = False
+        # the run whose body was cancelled already (a second cancel would hit its after_loop)
+        self._body_cancelled: Optional[asyncio.Task] = None
         self._owner: Any = None
         self._cache: dict[int, "Loop"] = {}
         self._set_interval(seconds, minutes, hours, time)
@@ -117,6 +124,8 @@ class Loop:
                 fn = getattr(self, hook)
                 setattr(bound, hook, types.MethodType(fn, obj) if fn else None)
             bound._task, bound._stopping, bound.current_loop = None, False, 0
+            bound._ending, bound._hooking, bound._hook_cancelled = None, None, False
+            bound._body_cancelled = None
             bound._owner = obj
             cache[id(self)] = bound
         return cache[id(self)]
@@ -126,8 +135,10 @@ class Loop:
         return self._task is not None and not self._task.done()
 
     def start(self, *args: Any, **kwargs: Any) -> asyncio.Task:
-        """Start the loop in the running event loop. Calling it again does nothing."""
-        if self.is_running():
+        """Start the loop in the running event loop. Calling it again does nothing. After a stop,
+        cancel or restart, the new run begins only once the old run and its ``after_loop`` (with
+        its ``finally``) have ended, so a hook that closes a shared resource never hits it."""
+        if self.is_running() and self._task is not self._ending:
             assert self._task is not None
             return self._task
         try:
@@ -135,23 +146,59 @@ class Loop:
         except RuntimeError:
             raise RuntimeError("start a loop while the bot runs (@bot.loop, on_start or cog_load)") \
                 from None
-        self._stopping = False
-        self.current_loop = 0
-        self._task = asyncio.ensure_future(self._run(args or self.start_args, kwargs))
+        old = self._ending if self._ending is not None and not self._ending.done() else None
+        if old is None:
+            self._stopping = False
+            self.current_loop = 0
+        self._task = asyncio.ensure_future(self._run(args or self.start_args, kwargs, old))
         return self._task
 
     def stop(self) -> None:
         """Let the current run finish, then end."""
         self._stopping = True
-        if self._task and self._sleeping:
-            self._task.cancel()
+        task = self._task
+        if task is None or task.done():
+            return
+        if task is not self._ending and self._ending is not None and not self._ending.done():
+            task.cancel()  # a start that still waits for the old run: nothing of it runs yet
+            return
+        self._ending = task
+        if self._sleeping:
+            self._cancel_once(task)
 
     def cancel(self) -> None:
-        """End now, also in the middle of a run."""
-        if self._task:
-            self._task.cancel()
+        """End now, also in the middle of a run. A running ``after_loop`` is cancelled once; its
+        ``finally`` still runs to its end before a next run begins. A hook that swallows the
+        cancellation and never returns keeps that next run waiting (as before)."""
+        # Also ends a run whose body catches the CancelledError and returns (it would loop on).
+        self._stopping = True
+        task = self._task
+        old = self._ending if self._ending is not None and not self._ending.done() else None
+        if task is not None and not task.done() and task is not old and old is not None:
+            task.cancel()  # a start that still waits for the old run: drop it
+            self._task = None
+            task = old
+        if task is None or task.done():
+            return
+        self._ending = task
+        self._cancel_once(task)
+
+    def _cancel_once(self, task: asyncio.Task) -> None:
+        """Cancels a run at most once in its body and at most once in its after_loop: a second
+        cancellation would cut the hook (or its finally) short."""
+        if task is self._hooking:
+            if self._hook_cancelled:
+                return
+            self._hook_cancelled = True
+        else:
+            if self._body_cancelled is task:
+                return
+            self._body_cancelled = task
+        task.cancel()
 
     def restart(self, *args: Any, **kwargs: Any) -> asyncio.Task:
+        """Cancel the loop and start it again once the old run has ended, ``after_loop``
+        included (see ``cancel``)."""
         self.cancel()
         self._task = None
         return self.start(*args, **kwargs)
@@ -175,7 +222,15 @@ class Loop:
         finally:
             self._sleeping = False
 
-    async def _run(self, args: tuple, kwargs: dict) -> None:
+    async def _run(self, args: tuple, kwargs: dict, after: Optional[asyncio.Task] = None) -> None:
+        if after is not None:
+            # asyncio.wait neither raises the old run's outcome nor cancels it with us; a start
+            # that is dropped meanwhile ends here, before any hook
+            await asyncio.wait({after})
+            if self._ending is after:
+                self._ending = None
+            self._stopping = False
+            self.current_loop = 0
         try:
             if self._before:
                 await self._before()
@@ -207,10 +262,15 @@ class Loop:
             pass
         finally:
             if self._after:
+                me = asyncio.current_task()
+                self._hooking, self._hook_cancelled = me, False
                 try:
                     await self._after()
                 except Exception:  # noqa: BLE001
                     log.exception("after_loop failed")
+                finally:
+                    if self._hooking is me:
+                        self._hooking = None
 
 
 def loop(*, seconds: float = 0, minutes: float = 0, hours: float = 0, time: TimeArg = None,

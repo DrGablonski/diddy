@@ -194,12 +194,25 @@ export const openNativeMic = async ({
   }
 
   ws.onerror = null;
+  // the app side says why it ends the session (device unplugged, default input or rate changed)
+  let endReason: string | undefined;
   ws.onmessage = (evt) => {
-    if (typeof evt.data !== 'string') node.port.postMessage(evt.data, [evt.data]);
+    if (typeof evt.data !== 'string') {
+      node.port.postMessage(evt.data, [evt.data]);
+      return;
+    }
+    try {
+      const msg = JSON.parse(evt.data) as { type?: string; message?: string };
+      if (msg.type === 'error') endReason = msg.message;
+    } catch {
+      // not ours to handle
+    }
   };
-  // device unplugged or the app side ended: behave like an ended microphone
+  // Behave like an ended microphone: the call then opens the microphone again, on the device
+  // that is there now.
   ws.onclose = () => {
     if (stopped) return;
+    diag(`native microphone ended: ${endReason ?? 'audio bridge closed'}`);
     cleanup();
     track.dispatchEvent(new Event('ended'));
   };

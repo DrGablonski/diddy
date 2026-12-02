@@ -172,8 +172,12 @@ function sessionSetup({ muteMode = 'mute', live = true, deafened = false } = {})
     deafened,
     sets: [],
     deafens: [],
+    open: undefined,
     isLive() {
       return this.live;
+    },
+    isOpen() {
+      return this.open ?? this.live;
     },
     setLive(value) {
       this.sets.push(value);
@@ -437,4 +441,66 @@ test('global hotkey info from the Linux shell (#135) is validated and explained'
     hotkey.globalHotkeyReach({ path: 'window', reason: 'whatever' }),
     'Only while the Diddy window is focused'
   );
+});
+
+test('mute mode: a session that ends before the mute echo still switches the microphone on', () => {
+  // isLive() is what Diddy asked for (CallControl.wantedMicrophone), so it is off at once
+  const t = sessionSetup();
+  t.s.set('hotkey', true);
+  assert.equal(t.mic.isLive(), false);
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false, true]);
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/AgentVoiceSync.tsx'), 'utf8');
+  assert.match(sync, /isLive: \(\) => embed\.control\.wantedMicrophone/);
+  assert.match(sync, /embed\.control\.setMicrophone\(live\)/);
+});
+
+test('mute mode: deafened in between, the end of the session does not lift the full mute', () => {
+  const t = sessionSetup();
+  t.s.set('hotkey', true);
+  t.mic.deafened = true;
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false]);
+});
+
+test('mute mode: a microphone the call still reports open is muted even if the wish says off (S2)', () => {
+  // an earlier mute request failed: the wish is off, the call still sends
+  const t = sessionSetup({ live: false });
+  t.mic.open = true;
+  t.s.set('hotkey', true);
+  assert.deepEqual(t.mic.sets, [false], 'muted absolutely for the agent');
+  t.s.reset();
+  assert.deepEqual(t.mic.sets, [false], 'and left off afterwards: you wanted it off');
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/AgentVoiceSync.tsx'), 'utf8');
+  assert.match(sync, /isOpen: \(\) => embed\.control\.microphone/);
+});
+
+test('a session holds the microphone while it runs and releases it at the end (R1)', () => {
+  for (const muteMode of ['mute', 'full']) {
+    const t = sessionSetup({ muteMode });
+    const holds = [];
+    t.mic.hold = (held) => holds.push(held);
+    t.s.set('hotkey', true);
+    assert.deepEqual(holds, [true], muteMode);
+    t.s.set('hotkey', false);
+    t.advance(session.RELEASE_DELAY_MS);
+    assert.deepEqual(holds, [true, false], muteMode);
+  }
+  // mode "off" leaves the microphone alone, holds included
+  const off = sessionSetup({ muteMode: 'off' });
+  const holds = [];
+  off.mic.hold = (held) => holds.push(held);
+  off.s.set('hotkey', true);
+  off.s.reset();
+  assert.deepEqual(holds, []);
+  // the hold is released on the microphone it was set on, also after a call change
+  const t = sessionSetup();
+  const released = [];
+  t.mic.hold = (held) => released.push(held);
+  t.s.set('hotkey', true);
+  t.ctx.mic = { isLive: () => false, isOpen: () => false, setLive() {}, isDeafened: () => false, setDeafened() {} };
+  t.s.reset();
+  assert.deepEqual(released, [true, false]);
+  const sync = fs.readFileSync(path.join(__dirname, '../src/app/components/AgentVoiceSync.tsx'), 'utf8');
+  assert.match(sync, /hold: \(held\) => embed\.control\.holdMicrophone\(held\)/);
 });

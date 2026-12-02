@@ -512,11 +512,23 @@ export type SoundboardBindInfo = {
   path: 'x11' | 'poll' | 'window';
   /** the shell takes the key from the focused window as well (the page never sees it) */
   consumes: boolean;
+  /** this window gets the presses of the key (another window in a call may own a shared key) */
   bound: boolean[];
+  /**
+   * the shell watches or grabs the key for some window: its presses are handled only through the
+   * shell, which also decides which window owns a key two calls share
+   */
+  native: boolean[];
   reason?: string;
 };
 
-export type SoundboardWaitAnswer = { generation: number; seq: number; presses: number[] };
+export type SoundboardWaitAnswer = {
+  generation: number;
+  seq: number;
+  presses: number[];
+  /** the keys this window owns now (macOS shell; older shells and Electron do not send it) */
+  bound?: boolean[];
+};
 
 const num = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
@@ -528,12 +540,15 @@ export const parseBindInfo = (raw: unknown): SoundboardBindInfo | undefined => {
   const seq = num(v.seq);
   if (generation === undefined || seq === undefined) return undefined;
   const path = v.path === 'x11' || v.path === 'poll' ? v.path : 'window';
+  const bound = Array.isArray(v.bound) ? v.bound.map((b) => b === true) : [];
   return {
     generation,
     seq,
     path,
     consumes: v.consumes === true,
-    bound: Array.isArray(v.bound) ? v.bound.map((b) => b === true) : [],
+    bound,
+    // older shells do not report it: the keys bound for this window
+    native: Array.isArray(v.native) ? v.native.map((b) => b === true) : bound,
     reason: typeof v.reason === 'string' ? v.reason : undefined,
   };
 };
@@ -547,12 +562,57 @@ export const parseWaitAnswer = (raw: unknown): SoundboardWaitAnswer | undefined 
   const presses = Array.isArray(v.presses)
     ? v.presses.filter((i): i is number => Number.isInteger(i) && (i as number) >= 0)
     : [];
-  return { generation, seq, presses };
+  const bound = Array.isArray(v.bound) ? v.bound.map((b) => b === true) : undefined;
+  return { generation, seq, presses, bound };
 };
 
 /**
- * Whether a press the shell reported should play a clip. When the shell does not take the key
- * from the window (macOS reads the key state only), a focused Diddy already got the keydown.
+ * The clips whose keys the window's own keydown leaves to the shell, so exactly one window plays a
+ * key two windows in calls share (S10):
+ * - a shell that takes the key (Linux / Windows globalShortcut): every key it handles, the page
+ *   never sees them anyway;
+ * - the macOS shell, which only reads the key state: the keys another window owns. The keys this
+ *   window owns play from keydown while it is focused, as before the sweep: the shell's 30 ms poll
+ *   can miss a press shorter than that (Q12). `owned` is the newest ownership (wait answers).
  */
-export const acceptNativePress = (info: SoundboardBindInfo, windowFocused: boolean): boolean =>
-  info.consumes || !windowFocused;
+export const nativeHandledClips = (
+  bindings: { id: string }[],
+  info: SoundboardBindInfo,
+  owned: boolean[] = info.bound
+): Set<string> => {
+  const ids = new Set<string>();
+  if (info.path === 'window') return ids;
+  bindings.forEach((binding, index) => {
+    if (info.native[index] && (info.consumes || !owned[index])) ids.add(binding.id);
+  });
+  return ids;
+};
+
+/**
+ * Whether a press the shell reported should play a clip. The shell reports only keys this window
+ * owns. The macOS shell does not take the key, so while this window is focused its keydown has
+ * played the press already (nativeHandledClips) and the shell's report is skipped (Q12).
+ */
+export const acceptNativePress = (info: SoundboardBindInfo, focused = false): boolean =>
+  info.path !== 'window' && (info.consumes || !focused);
+
+/**
+ * Per binding: whether its key types text in a focused text field (`isTypingHotkey`). Sent to the
+ * macOS shell with the bindings: it reads the key state and does not take the key, so while a text
+ * field of any Diddy window has the focus it gives presses of these keys to no window (R6), the
+ * same rule as the keydown path (`pickHotkeyClip`). The Linux / Windows shell grabs the key, so
+ * the text field never gets it there and it needs no such rule.
+ */
+export const typingFlags = (bindings: { hotkey: SoundHotkey }[], mac: boolean): boolean[] =>
+  bindings.map((binding) => isTypingHotkey(binding.hotkey, mac));
+
+/**
+ * The shell presses that may play a clip here. While a text field of this window has the focus,
+ * presses of typing keys are dropped: the key types there. Covers shells that do not know the
+ * editing report yet; the shell itself also drops them for every window (R6).
+ */
+export const playableNativePresses = (
+  presses: number[],
+  typing: boolean[],
+  editingHere: boolean
+): number[] => (editingHere ? presses.filter((index) => !typing[index]) : presses);

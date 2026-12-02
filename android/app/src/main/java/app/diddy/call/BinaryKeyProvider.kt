@@ -11,10 +11,19 @@ class BinaryKeyProvider(
         keyDerivationAlgorithm = FrameCryptorKeyDerivationAlgorithm.HKDF,
     ),
 ) : KeyProvider by delegate {
-    private val indices = mutableMapOf<String, Int>()
-    override fun getLatestKeyIndex(participantId: String) = indices[participantId] ?: 0
-    fun install(participantId: String, index: Int, key: ByteArray) {
+    private val slots = CallLogic.SenderSlots()
+    override fun getLatestKeyIndex(participantId: String) = slots.latest(participantId)
+    /**
+     * Sets a key. `current` makes `index` the one new senders of `participantId` start with
+     * (LiveKit reads it when a track is published); false for a key that is used later.
+     */
+    fun install(participantId: String, index: Int, key: ByteArray, current: Boolean = true) {
         check(rtcKeyProvider.setKey(participantId, index, key)) { "Could not install a call encryption key." }
-        indices[participantId] = index
+        slots.installed(participantId, index, current)
+    }
+
+    /** New senders of `participantId` start with the key at `index` (see SenderKeyIndex for live ones). */
+    fun use(participantId: String, index: Int) {
+        slots.use(participantId, index)
     }
 }
