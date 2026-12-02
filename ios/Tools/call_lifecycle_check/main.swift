@@ -285,5 +285,43 @@ do {
     check(ScreenCapturePaths.inAppSwitch(wantOn: true, sharingNow: true) == nil, "a second start does nothing")
 }
 
+// Round 5, Q3: the computer taps camera On and Off while the companion start brings the camera
+// up. With toggles the On queued a second start and the Off was dropped (cameraOn still false),
+// so the track kept sending while the computer showed it off. Absolute wishes, set before any
+// await and applied one at a time, end where the last switch says; the display is the track.
+do {
+    @MainActor final class Camera {
+        var wanted = false
+        var trackOn = false
+        var shown = false
+        var starts = 0
+        let queue = SerialTaskQueue()
+        func set(_ on: Bool) async {
+            wanted = on
+            await queue.run { await self.follow() }
+        }
+        func follow() async {
+            let want = wanted
+            if want != trackOn {
+                if want { starts += 1 }
+                await sleepMs(want ? 40 : 5) // setCamera(enabled:)
+                trackOn = want
+            }
+            shown = trackOn
+        }
+    }
+    let camera = Camera()
+    camera.wanted = true // the companion start's target, before its first await
+    async let start: Void = camera.queue.run { await sleepMs(20); await camera.follow() } // microphone first
+    await sleepMs(5)
+    async let on: Void = camera.set(true)
+    await sleepMs(5)
+    async let off: Void = camera.set(false)
+    _ = await (start, on, off)
+    check(!camera.trackOn, "the computer's last switch (off) wins: no camera is sent")
+    check(camera.shown == camera.trackOn, "what is shown is what the track does")
+    check(camera.starts <= 1, "never a second start of the same camera")
+}
+
 if failures > 0 { print("\(failures) call lifecycle check(s) failed"); exit(1) }
 print("call lifecycle checks passed")

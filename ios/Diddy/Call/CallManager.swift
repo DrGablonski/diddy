@@ -345,6 +345,10 @@ final class CallSession: NSObject, ObservableObject {
     @Published private(set) var microphoneOn = true
     @Published private(set) var deafened = false
     @Published private(set) var cameraOn = false
+    /// The camera wanted now; `cameraOn` is what LiveKit's track does (setCamera, Q3).
+    private var cameraWanted = false
+    /// Camera switches, one at a time.
+    private let cameraSwitches = SerialTaskQueue()
     /// The cameras of this device for the camera menu (#201); filled by `loadCameras()`.
     @Published private(set) var cameras: [CameraChoice] = []
     /// The camera picked in the menu (`AVCaptureDevice.uniqueID`), kept for later calls.
@@ -871,23 +875,32 @@ final class CallSession: NSObject, ObservableObject {
     // MARK: Controls
 
     func toggleMicrophone() async {
+        // From the wish, not from LiveKit's state: a second tap while the first switch runs undoes it.
+        await setMicrophone(!micWish.wanted)
+    }
+
+    /// The microphone on or off, absolutely. The wish is set before the permission prompt is
+    /// awaited, so a newer switch (the computer's On and Off in quick succession) wins (Q3).
+    func setMicrophone(_ enable: Bool) async {
         // Push-to-talk owns the microphone: holding Talk opens it.
         if usesPushToTalk {
             lastError = "Push to talk is on: hold Talk to speak."
             return
         }
-        // From the wish, not from LiveKit's state: a second tap while the first switch runs undoes it.
-        let enable = !micWish.wanted
+        guard enable != micWish.wanted else { return }
         if enable, mediaHeldForComputer() { return }
+        let token = requestMicrophone(enable)
         if enable {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                micWish.failed(token: token, inEffect: microphoneOn)
+                applyMicChannel()
                 lastError = "Microphone access is off. Turn it on under Settings > Diddy."
                 return
             }
             if deafened { deafened = false; applyDeafen() }
         }
         do {
-            try await switchMicrophone(enable)
+            try await confirmMicrophone(token)
             Sounds.shared.play(enable ? .unmute : .mute)
         } catch { lastError = error.friendlyMessage }
         refreshMembers()
@@ -1086,15 +1099,39 @@ final class CallSession: NSObject, ObservableObject {
         refreshMembers()
     }
 
+    /// The camera button: the opposite of what is wanted now (not of what LiveKit has done yet).
     func toggleCamera() async {
-        if !cameraOn, mediaHeldForComputer() { return }
-        do {
-            let options = cameraOn ? nil : await pickedCameraOptions()
-            _ = try await liveKitRoom.localParticipant.setCamera(enabled: !cameraOn, captureOptions: options)
-            cameraOn.toggle()
-            Sounds.shared.play(cameraOn ? .cameraOn : .cameraOff)
-        } catch {
-            lastError = "The camera could not be started. Check that Diddy may use it under Settings > Diddy."
+        await setCamera(!cameraWanted)
+    }
+
+    /// The camera on or off, absolutely (Q3): the wish is set before anything is awaited, and the
+    /// queued steps bring LiveKit to the wish as it is in their turn. A quick On and Off (from the
+    /// computer, during the companion start) ends off, and `cameraOn` shows LiveKit's track.
+    func setCamera(_ on: Bool) async {
+        if on, mediaHeldForComputer() { return }
+        cameraWanted = on
+        await cameraSwitches.run { [self] in await self.followCameraWish() }
+    }
+
+    private func followCameraWish() async {
+        guard !closed else { return }
+        let local = liveKitRoom.localParticipant
+        let want = cameraWanted
+        if want != local.isCameraEnabled() {
+            do {
+                let options = want ? await pickedCameraOptions() : nil
+                _ = try await local.setCamera(enabled: want, captureOptions: options)
+            } catch {
+                if want { lastError = "The camera could not be started. Check that Diddy may use it under Settings > Diddy." }
+                // nothing newer wished: the wish is what LiveKit has
+                if cameraWanted == want { cameraWanted = local.isCameraEnabled() }
+            }
+        }
+        guard !closed else { return }
+        let running = local.isCameraEnabled()
+        if running != cameraOn {
+            cameraOn = running
+            Sounds.shared.play(running ? .cameraOn : .cameraOff)
         }
         refreshMembers()
     }
@@ -1614,7 +1651,9 @@ final class CallSession: NSObject, ObservableObject {
         companionControlWish = CompanionProtocol.ControlWish()
         let media = wish.applied(to: companion.media)
         let microphone = media.microphone
-        let camera = media.camera
+        // The camera's target is set before the first await (Q3): a switch of the computer that
+        // arrives during the start below is newer and wins.
+        cameraWanted = media.camera
         if companion.confirmsJoin, microphone {
             micWish.set(true)
             await startMicrophone(allowed: await AVCaptureDevice.requestAccess(for: .audio))
@@ -1622,7 +1661,7 @@ final class CallSession: NSObject, ObservableObject {
             // an older computer: the microphone started with the join; follow its later switch
             try? await switchMicrophone(wanted)
         }
-        if camera, !cameraOn { await toggleCamera() }
+        await cameraSwitches.run { [self] in await self.followCameraWish() }
         if companion.media.screen, !screenSharing {
             if Self.sharesWholeScreen || !BroadcastPicker.isAvailable {
                 await toggleScreenShare()
@@ -1787,8 +1826,9 @@ final class CallSession: NSObject, ObservableObject {
             companionControlWish.take(control)
             return
         }
-        if let wanted = control.microphone, wanted != micWish.wanted { await toggleMicrophone() }
-        if let wanted = control.camera, wanted != cameraOn { await toggleCamera() }
+        // Absolute, never toggled (Q3): each switch sets what the computer shows.
+        if let wanted = control.microphone { await setMicrophone(wanted) }
+        if let wanted = control.camera { await setCamera(wanted) }
     }
 
     private func sendCompanionState(joined: Bool, awaitingConfirm: Bool = false) async {
