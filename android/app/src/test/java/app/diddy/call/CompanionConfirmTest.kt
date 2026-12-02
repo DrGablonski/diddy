@@ -92,10 +92,29 @@ class CompanionConfirmTest {
         media.deafen(true)
         assertFalse("deafened: shown off", media.microphoneShown)
         assertFalse("no voice at the go-ahead", media.afterGoAhead().first)
-        // A newer command (a tap, or the computer's switch) turns it on again, like Unmute.
+        // Only a tap here (Unmute) turns it on again.
         media.wantMicrophone(true)
         assertFalse(media.deafened)
         assertTrue(media.afterGoAhead().first)
+    }
+
+    @Test fun theComputerNeverLiftsADeafenOnThePhone() {
+        val media = CallRules.MediaWishes().also { it.request(microphone = false, camera = false) }
+        media.deafen(true)
+        // The computer turns the microphone on, during the wait or after the go-ahead.
+        media.remoteMicrophone(true)
+        assertTrue("still deafened", media.deafened)
+        assertTrue("the wish is kept", media.microphone)
+        assertFalse("shown off", media.microphoneShown)
+        assertFalse("no voice", media.afterGoAhead().first)
+        // Undeafen here: now the computer's wish opens it.
+        media.deafen(false)
+        assertTrue(media.afterGoAhead().first)
+        // A muted phone too: the computer's "on" wins only as a wish, deafen still decides.
+        media.deafen(true)
+        media.remoteMicrophone(false)
+        media.remoteMicrophone(true)
+        assertFalse(media.afterGoAhead().first)
     }
 
     @Test fun theWishIsKeptWithoutPermissionAndOpensWhenItComes() {

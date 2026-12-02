@@ -90,7 +90,8 @@ object CallRules {
 
     /**
      * The one microphone wish and camera target of a call, and its deafen. Every input changes
-     * them in the order it arrives: a tap on this phone, the computer's command, deafen; the
+     * them in the order it arrives: a tap on this phone, the computer's command, deafen (lifted only
+     * by a tap here: Unmute or Undeafen, never by the computer); the
      * request's values ([request]) only while nothing else was set. The buttons show [microphoneShown]
      * and [camera] and their taps switch exactly these, never the LiveKit track (which may still be
      * publishing). CallSession brings LiveKit to [microphoneTarget] / [cameraTarget] in one routine
@@ -115,11 +116,20 @@ object CallRules {
             this.camera = camera
         }
 
-        /** Microphone on or off (a tap, the computer's command). On lifts a deafen, like Unmute. */
+        /** Microphone on or off by a tap on this phone. On lifts a deafen, like Unmute. */
         fun wantMicrophone(on: Boolean) {
             touched = true
             microphone = on
             if (on) deafened = false
+        }
+
+        /**
+         * The computer's microphone command: changes the wish, never a deafen on this phone. The
+         * voice then goes out only after you undeafen here.
+         */
+        fun remoteMicrophone(on: Boolean) {
+            touched = true
+            microphone = on
         }
 
         /** A tap on the microphone button: switches what it shows. */

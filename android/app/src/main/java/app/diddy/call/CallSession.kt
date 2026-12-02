@@ -984,8 +984,9 @@ class CallSession(private val context: Context, val account: MatrixAccount, priv
     /** The computer switched the microphone or camera. */
     suspend fun applyCompanionControl(control: CompanionProtocol.Control) {
         // The same wishes as your taps, in the order they come, also while waiting for the
-        // go-ahead and without permission yet (it opens once granted).
-        control.microphone?.let { media.wantMicrophone(it) }
+        // go-ahead and without permission yet (it opens once granted). A deafen on this phone
+        // stays: only you lift it here.
+        control.microphone?.let { media.remoteMicrophone(it) }
         control.camera?.let { media.wantCamera(it) }
         wishChanged()
         applyVolumes()
