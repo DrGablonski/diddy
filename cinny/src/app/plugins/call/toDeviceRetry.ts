@@ -215,7 +215,7 @@ export type RtcMemberRef = { userId: string; deviceId: string; memberId: string 
  *   the key is old and must never reach the page;
  * - `ended`: its membership ended and the device has none now. Android and iOS rejoin with the
  *   same `member.id`, so this may be the fresh key of a rejoin whose membership is still on its
- *   way (Q1): it waits for the next membership change or a short time (`createEndedKeyHold`).
+ *   way (Q1): it goes to the page at once, like a current key.
  */
 export type KeyMembership = 'current' | 'replaced' | 'ended';
 
@@ -276,55 +276,6 @@ export const createMembershipHistory = (maxRetired = 500): MembershipHistory => 
     clear: () => {
       current = new Map();
       retired.clear();
-    },
-  };
-};
-
-/** How long a key of an ended membership waits for the device's next membership (Q1). */
-export const ENDED_KEY_HOLD_MS = 4000;
-
-export type EndedKeyHold<T> = {
-  hold: (message: T, now: number) => void;
-  /**
-   * Looks at the held keys again (a membership change, or the timer): a key whose device now runs
-   * another membership is dropped, one whose membership is back or whose wait is over is handed
-   * on, in arrival order. The rest keeps waiting.
-   */
-  release: (now: number, classify: (message: T) => KeyMembership) => { deliver: T[]; drop: T[] };
-  nextDueAt: () => number | undefined;
-  size: () => number;
-  clear: () => void;
-};
-
-/**
- * Keys of an ended membership (see `KeyMembership`). Never dropped just because their membership
- * ended: after the wait they go to the page, which keeps keys of devices without a membership
- * until one arrives.
- */
-export const createEndedKeyHold = <T>(waitMs = ENDED_KEY_HOLD_MS, max = 100): EndedKeyHold<T> => {
-  let held: { message: T; until: number }[] = [];
-  return {
-    hold: (message, now) => {
-      held.push({ message, until: now + waitMs });
-      // a page that never gets memberships must not collect keys forever: the oldest go on early
-      if (held.length > max) held = held.slice(held.length - max);
-    },
-    release: (now, classify) => {
-      const deliver: T[] = [];
-      const drop: T[] = [];
-      held = held.filter((entry) => {
-        const state = classify(entry.message);
-        if (state === 'replaced') drop.push(entry.message);
-        else if (state === 'current' || now >= entry.until) deliver.push(entry.message);
-        else return true;
-        return false;
-      });
-      return { deliver, drop };
-    },
-    nextDueAt: () => (held.length === 0 ? undefined : Math.min(...held.map((e) => e.until))),
-    size: () => held.length,
-    clear: () => {
-      held = [];
     },
   };
 };

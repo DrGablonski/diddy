@@ -14,7 +14,6 @@ vm.runInNewContext(compiled, { exports: mod });
 const {
   createToDeviceRetry,
   createMembershipHistory,
-  createEndedKeyHold,
   callKeySlot,
   isCallKeyForOtherRoom,
   TO_DEVICE_RETRY_DELAYS_MS,
@@ -310,60 +309,27 @@ test('the membership history stays bounded in a long call', () => {
   assert.equal(history.isOutdatedKey(key('@a:x', 'D', 0, 'k', ROOM, 'm0')), false, 'forgotten');
 });
 
-test('a rejoin with the same member.id: the fresh key waits for its membership, never dropped (Q1)', () => {
-  const plain = (v) => JSON.parse(JSON.stringify(v));
+test('a rejoin with the same member.id: the fresh key is never dropped (Q1)', () => {
   const history = createMembershipHistory();
-  const hold = createEndedKeyHold(4000);
-  const classify = (m) => history.classifyKey(m);
   const mobile = { userId: '@a:x', deviceId: 'PHONE', memberId: 'same-id' };
   history.update([mobile]);
-  // the phone leaves; the desktop sees the leave first ...
+  // the phone leaves; the desktop sees the leave first, then the key of the rejoin
   history.update([]);
-  // ... then the key of the rejoin arrives, before the new room state
   const fresh = key('@a:x', 'PHONE', 0, 'fresh', ROOM, 'same-id');
   assert.equal(history.classifyKey(fresh), 'ended');
   assert.equal(history.isOutdatedKey(fresh), false, 'not dropped, not refused from the queue');
-  hold.hold(fresh, 0);
-  assert.deepEqual(plain(hold.release(100, classify)), { deliver: [], drop: [] });
-  assert.equal(hold.size(), 1);
-  // the new membership with the same member.id arrives: the key goes to the page
-  history.update([mobile]);
-  const { deliver, drop } = hold.release(200, classify);
-  assert.deepEqual(plain(deliver), plain([fresh]));
-  assert.deepEqual(plain(drop), []);
-  assert.equal(hold.size(), 0);
-
-  // no membership comes within the wait: the key goes to the page anyway
-  history.update([]);
-  const lonely = key('@a:x', 'PHONE', 0, 'lonely', ROOM, 'same-id');
-  hold.hold(lonely, 1000);
-  assert.equal(hold.nextDueAt(), 5000);
-  assert.deepEqual(plain(hold.release(4999, classify).deliver), []);
-  assert.deepEqual(plain(hold.release(5000, classify).deliver), plain([lonely]));
-
-  // the device came back with another member.id meanwhile: the waiting key is old (R3)
-  const late = key('@a:x', 'PHONE', 0, 'late', ROOM, 'same-id');
-  hold.hold(late, 6000);
+  const retry = createToDeviceRetry(callKeySlot, undefined, undefined, (m) => history.isOutdatedKey(m));
+  const entry = retry.track(fresh);
+  assert.equal(retry.begin(entry), true, 'handed to the page at once');
+  // only a provably different member.id makes a key old (R3)
   history.update([{ ...mobile, memberId: 'new-id' }]);
-  assert.deepEqual(plain(hold.release(6100, classify)), plain({ deliver: [], drop: [late] }));
-
-  // several waiting keys go on in arrival order; the hold is bounded
-  const small = createEndedKeyHold(10, 2);
-  small.hold('a', 0);
-  small.hold('b', 0);
-  small.hold('c', 0);
-  assert.deepEqual(plain(small.release(10, () => 'ended').deliver), ['b', 'c']);
-  small.hold('d', 0);
-  small.clear();
-  assert.equal(small.size(), 0);
+  assert.equal(history.isOutdatedKey(fresh), true);
 });
 
-test('CallEmbed holds keys of an ended membership instead of dropping them (Q1)', () => {
+test('CallEmbed forwards keys at once in arrival order and drops only replaced ones (Q1)', () => {
   const embed = fs.readFileSync(path.join(__dirname, '../src/app/plugins/call/CallEmbed.ts'), 'utf8');
   assert.match(embed, /if \(membership === 'replaced'\) \{/);
-  assert.match(embed, /if \(membership === 'ended'\) \{[\s\S]*?this\.endedKeys\.hold\(message, Date\.now\(\)\);/);
-  // a membership change looks at the waiting keys at once
-  assert.match(embed, /this\.refreshMemberships\(\);\s*\/\/[^\n]*\n\s*this\.releaseEndedKeys\(\);/);
+  assert.doesNotMatch(embed, /membership === 'ended'/, 'no key waits for its membership');
   // the retry queue refuses only keys of a replaced membership
-  assert.match(embed, /return this\.classifyCallKey\(raw\) === 'replaced';/);
+  assert.match(embed, /\(m\) => this\.classifyCallKey\(m\.raw\) === 'replaced'/);
 });
