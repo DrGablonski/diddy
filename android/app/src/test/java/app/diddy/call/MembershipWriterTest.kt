@@ -161,4 +161,22 @@ class MembershipWriterTest {
         assertFalse("its {} follows", CallRules.rewriteNewest(endedSeq = 1, newestSeq = 2, newestIsLeave = false, newestLeft = true))
         assertFalse(CallRules.rewriteNewest(endedSeq = 2, newestSeq = 2, newestIsLeave = false, newestLeft = false))
     }
+
+    @Test fun nothingOfAnEndedCallIsKeptOnceItsRequestsEnded() = runTest {
+        val roomId = newRoom()
+        val key = "_@me:x_D_m.call"
+        val call = MembershipWriter.token(roomId, key)
+        MembershipWriter.write(call, background = this) { "join" }
+        assertFalse("answered in time: no rewrite can be needed", MembershipWriter.holdsIntent(roomId, key))
+        val arrives = CompletableDeferred<Unit>()
+        runCatching { MembershipWriter.write(call, timeoutMs = 1_000, background = this) { arrives.await() } }
+        assertTrue("a timed-out write may still land", MembershipWriter.holdsIntent(roomId, key))
+        MembershipWriter.markLeft(call)
+        MembershipWriter.leave(call, alsoIfUnwritten = false, background = this) {}
+        assertTrue(MembershipWriter.holdsIntent(roomId, key))
+        arrives.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        // The rewrite of the {} ran; then the session's closures are let go.
+        assertFalse(MembershipWriter.holdsIntent(roomId, key))
+    }
 }

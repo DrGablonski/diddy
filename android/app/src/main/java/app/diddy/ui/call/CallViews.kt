@@ -505,15 +505,15 @@ private fun ControlBar(session: CallSession) {
         BarButton(if (session.speakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.Filled.VolumeDown, "Speaker", highlight = session.speakerOn) { session.toggleSpeaker() }
         Box {
             BarButton(
-                if (session.cameraOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff, "Camera", highlight = session.cameraOn,
+                if (session.cameraButtonOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff, "Camera", highlight = session.cameraButtonOn,
                 onLongClick = { if (session.cameraOn) session.flipCamera() },
             ) {
-                if (!session.cameraOn && !CallManager.cameraAllowed) camera.launch(Manifest.permission.CAMERA)
+                if (!session.cameraButtonOn && !CallManager.cameraAllowed) camera.launch(Manifest.permission.CAMERA)
                 else scope.launch { session.toggleCamera(true) }
             }
         }
-        BarButton(if (session.microphoneOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", warn = !session.microphoneOn) {
-            if (!session.microphoneOn && !CallManager.microphoneAllowed) mic.launch(Manifest.permission.RECORD_AUDIO)
+        BarButton(if (session.microphoneButtonOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", warn = !session.microphoneButtonOn) {
+            if (!session.microphoneButtonOn && !CallManager.microphoneAllowed) mic.launch(Manifest.permission.RECORD_AUDIO)
             else scope.launch { session.toggleMicrophone(true) }
         }
         BarButton(if (session.screenSharing) Icons.Filled.StopScreenShare else Icons.Filled.ScreenShare, "Share Screen", highlight = session.screenSharing) {
@@ -626,7 +626,7 @@ fun VoiceStatusBar(account: MatrixAccount, navigator: Navigator, rounded: Boolea
             Text("${session.roomName} · ${session.members.size} in voice", color = Theme.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Box(Modifier.size(40.dp).clip(CircleShape).clickable { scope.launch { session.toggleMicrophone(CallManager.microphoneAllowed) } }, contentAlignment = Alignment.Center) {
-            Icon(if (session.microphoneOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", tint = if (session.microphoneOn) Theme.text else Theme.danger)
+            Icon(if (session.microphoneButtonOn) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", tint = if (session.microphoneButtonOn) Theme.text else Theme.danger)
         }
         Box(Modifier.size(40.dp).clip(CircleShape).clickable { scope.launch { CallManager.leave() } }, contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.CallEnd, "Leave call", tint = Theme.danger)
