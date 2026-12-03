@@ -1586,6 +1586,8 @@
       "rowOff": "{{label}}: off"
     },
     "devicePicker": {
+      "blurBackground": "Blur video background",
+      "backgroundBlurUnavailable": "Background blur is unavailable on this device.",
       "inputDevice": "Input device",
       "allowMicrophoneAccessTo": "Allow microphone access to list devices",
       "inputVolume": "Input volume",

@@ -188,6 +188,29 @@ ${TILE} > div:nth-child(2) > button:first-of-type > svg {
   color: var(--diddy-tag-fg);
 }
 
+/* Keep the remaining call preferences compact and use the Diddy surface. */
+html body [class*="_settingsModal_"] {
+  block-size: auto;
+  inline-size: min(440px, 90vw);
+  max-block-size: min(86vh, 500px);
+  --inset-inline: 440px;
+  --cpd-color-bg-canvas-default: var(--diddy-dialog-bg, #212023);
+  --cpd-color-bg-subtle-secondary: var(--diddy-menu-hover);
+  --cpd-color-text-primary: var(--diddy-menu-fg);
+}
+html body [class*="_settingsModal_"] [class*="_header_"]:has(> h2) {
+  grid-template-columns: 16px 1fr auto 12px;
+  grid-template-rows: auto;
+  padding-block: 10px;
+}
+html body [class*="_settingsModal_"] [class*="_header_"] > h2 {
+  font-size: 16px;
+}
+html body [class*="_settingsModal_"] [class*="_body_"] {
+  padding-inline: 16px;
+  padding-block-end: 16px;
+}
+
 /* --- Element Call's own menus (a tile's "mute for me" / volume menu): the same material,
    radius, header and rows as Diddy's menus in the app window (CallUserMenu). The colours come
    from the app theme (syncAccent); the --cpd-* tokens retint the switch and the slider. --- */
@@ -310,6 +333,7 @@ const varName = (token: string): string | undefined => /var\((--[^,)\s]+)/.exec(
 const SYNCED_VARS: [string | undefined, string][] = [
   [varName(color.Primary.Main), '--diddy-speaking'],
   [varName(color.Surface.OnContainer), '--diddy-menu-fg'],
+  [varName(color.Surface.Container), '--diddy-dialog-bg'],
   ['--diddy-material', '--diddy-menu-bg'],
   ['--diddy-rim', '--diddy-menu-line'],
   ['--diddy-hover', '--diddy-menu-hover'],
