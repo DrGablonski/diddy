@@ -3,6 +3,7 @@ import { UAParser } from 'ua-parser-js';
 export const ua = () => UAParser(window.navigator.userAgent);
 
 export const isMacOS = () => ua().os.name === 'Mac OS';
+export const isWindows = () => ua().os.name === 'Windows';
 
 export const mobileOrTablet = (): boolean => {
   const userAgent = ua();

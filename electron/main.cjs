@@ -47,7 +47,7 @@ const { createAgentVoiceHotkey } = require('./lib/agentVoiceHotkey.cjs');
 const { createSoundboardHotkeys } = require('./lib/soundboardHotkeys.cjs');
 const { createHotkeySlots } = require('./lib/hotkeySlots.cjs');
 const { sanitizeHotkey } = require('./lib/globalHotkey.cjs');
-const { startPortalShortcut } = require('./lib/portalShortcut.cjs');
+const { startPortalShortcut, startShortcutProcess } = require('./lib/portalShortcut.cjs');
 const { installShellInput } = require('./lib/shellInput.cjs');
 const { setUiLanguage } = require('./lib/uiStrings.cjs');
 
@@ -359,7 +359,14 @@ const removeConnectionProfile = (request) => connectionWindows.remove(request);
 const agentVoice = createAgentVoiceTrigger();
 // Global hotkey (#135): portal helper on Wayland / KDE / newer GNOME, Electron globalShortcut on X11.
 const shortcutHelper = process.env.DIDDY_SHORTCUT_HELPER || path.join(process.resourcesPath, 'diddy-global-shortcut');
+const windowsShortcutHelper = path.join(process.resourcesPath, 'diddy-global-shortcut.exe');
 const agentVoiceHotkey = createAgentVoiceHotkey({
+  startWindowsChord: process.platform === 'win32' ? (options) => startShortcutProcess({
+    ...options,
+    command: windowsShortcutHelper,
+    args: [],
+    timeoutMs: 2000,
+  }) : undefined,
   trigger: agentVoice,
   globalShortcut,
   helper: shortcutHelper,

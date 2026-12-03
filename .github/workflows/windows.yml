@@ -110,6 +110,7 @@ jobs:
           ls electron/dist/win-unpacked/resources
           if ls electron/dist/win-unpacked/resources | grep -qxE 'diddy-system-audio|diddy-global-shortcut'; then exit 1; fi
           test -s electron/dist/win-unpacked/resources/diddy-system-audio.exe
+          test -s electron/dist/win-unpacked/resources/diddy-global-shortcut.exe
       - name: Probe the packaged system-audio helper
         run: |
           # Process loopback needs the Windows audio service; server runners may have it stopped.

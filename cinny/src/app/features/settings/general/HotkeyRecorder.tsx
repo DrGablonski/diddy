@@ -3,6 +3,7 @@ import {
   AgentHotkey,
   hotkeyFromEvent,
   isModifierCode,
+  windowsAgentVoiceChord,
 } from '../../../plugins/agentVoice/hotkey';
 
 /**
@@ -12,9 +13,11 @@ import {
 export function HotkeyRecorder({
   onRecord,
   onDone,
+  allowWindowsChord = false,
 }: {
   onRecord: (hotkey: AgentHotkey | undefined) => void;
   onDone: () => void;
+  allowWindowsChord?: boolean;
 }) {
   const recordRef = useRef(onRecord);
   recordRef.current = onRecord;
@@ -24,6 +27,12 @@ export function HotkeyRecorder({
       evt.preventDefault();
       evt.stopPropagation();
       if (evt.code === 'Escape') {
+        onDone();
+        return;
+      }
+      const chord = allowWindowsChord && windowsAgentVoiceChord(evt, pendingModifier === 'MetaLeft');
+      if (chord) {
+        recordRef.current(chord);
         onDone();
         return;
       }
@@ -51,6 +60,6 @@ export function HotkeyRecorder({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
     };
-  }, [onDone]);
+  }, [allowWindowsChord, onDone]);
   return null;
 }

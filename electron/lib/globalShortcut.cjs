@@ -16,7 +16,7 @@ const createGlobalShortcut = ({
   idPrefix,
   /** shown by the desktop for the shortcut */
   description,
-  /** the key went down (true) or up (false); false also when the shortcut goes away */
+  /** the key went down (true), up (false), or the Windows reader stopped (null) */
   onKey,
   /** a press where only presses are known (x11) */
   onPress,
@@ -26,6 +26,7 @@ const createGlobalShortcut = ({
   helper,
   helperAvailable = () => true,
   startPortal,
+  startWindowsChord,
   log = () => {},
 }) => {
   const session = sessionKind(env);
@@ -46,33 +47,34 @@ const createGlobalShortcut = ({
     if (!active) return;
     active.stop();
     // A key still held when the shortcut goes away must not stay "down" in the page.
-    onKey(false);
+    onKey(active.path === 'windows' ? null : false);
+  };
+
+  const attemptHeld = async (start, options, path, own) => {
+    const result = await start({
+      ...options,
+      onKey: (down) => {
+        if (generation === own) onKey(down);
+      },
+      onEnd: (reason) => {
+        if (generation !== own) return;
+        current = undefined;
+        onKey(path === 'windows' ? null : false);
+        setInfo({ path: 'window', reason });
+      },
+    });
+    if (!result.ok) return { reason: result.reason };
+    if (generation !== own) {
+      result.stop();
+      return { stale: true };
+    }
+    current = { stop: result.stop, path };
+    return { info: { path, trigger: result.trigger || options.trigger } };
   };
 
   const attempt = async (path, global, id, own) => {
     if (path === 'portal') {
-      const result = await startPortal({
-        command: helper,
-        id,
-        trigger: global.portal,
-        description,
-        onKey: (down) => {
-          if (generation === own) onKey(down);
-        },
-        onEnd: (reason) => {
-          if (generation !== own) return;
-          current = undefined;
-          onKey(false);
-          setInfo({ path: 'window', reason });
-        },
-      });
-      if (!result.ok) return { reason: result.reason };
-      if (generation !== own) {
-        result.stop();
-        return { stale: true };
-      }
-      current = { stop: result.stop };
-      return { info: { path: 'portal', trigger: result.trigger || global.portal } };
+      return attemptHeld(startPortal, { command: helper, id, trigger: global.portal, description }, path, own);
     }
     let registered = false;
     try {
@@ -88,6 +90,14 @@ const createGlobalShortcut = ({
   const doBind = async (hotkey, own) => {
     release();
     if (generation !== own) return;
+    if (startWindowsChord && hotkey?.code === 'MetaLeft' && hotkey.ctrl
+      && !hotkey.alt && !hotkey.shift && !hotkey.meta) {
+      const result = await attemptHeld(startWindowsChord, { trigger: 'Ctrl + Left Win' }, 'windows', own);
+      if (generation !== own) return;
+      if (!result.info) onKey(null);
+      setInfo(result.info ?? { path: 'window', reason: knownReason(result.reason) });
+      return;
+    }
     const global = describeGlobal(hotkey);
     const paths = planPaths({
       session,
