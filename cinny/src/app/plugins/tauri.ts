@@ -27,23 +27,30 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
 };
 
 /**
- * Lets the user choose where to save `text` (the system "Save as" window), then writes it there.
+ * Lets the user choose where to save a file (the system "Save as" window), then writes it there.
  * Returns the chosen path, or `undefined` when the window was cancelled. The chosen file is
  * allowed for writing by the dialog itself, so no broad file access is needed.
  */
-export const saveTextFileAs = async (
+export const saveFileAs = async (
   defaultName: string,
-  text: string,
-  filter: { name: string; extensions: string[] }
+  content: Blob | Uint8Array,
+  filter?: { name: string; extensions: string[] }
 ): Promise<string | undefined> => {
   const tauri = getTauri();
   if (!tauri) throw new Error('This needs the Diddy desktop app.');
   const chosen = (await tauri.invoke('plugin:dialog|save', {
-    options: { defaultPath: defaultName, filters: [filter] },
+    options: { defaultPath: defaultName, ...(filter && { filters: [filter] }) },
   })) as string | null;
   if (!chosen) return undefined;
-  await tauri.invoke('plugin:fs|write_file', new TextEncoder().encode(text), {
+  const bytes = content instanceof Uint8Array ? content : new Uint8Array(await content.arrayBuffer());
+  await tauri.invoke('plugin:fs|write_file', bytes, {
     headers: { path: encodeURIComponent(chosen), options: '{}' },
   });
   return chosen;
 };
+
+export const saveTextFileAs = (
+  defaultName: string,
+  text: string,
+  filter: { name: string; extensions: string[] }
+): Promise<string | undefined> => saveFileAs(defaultName, new TextEncoder().encode(text), filter);

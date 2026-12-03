@@ -63,21 +63,22 @@ export const selectFile = <M extends boolean | undefined = undefined>(
   new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
+    input.hidden = true;
     if (accept) input.accept = accept;
     if (multiple) input.multiple = true;
 
-    const changeHandler = () => {
-      const fileList = input.files;
-      if (!fileList) {
-        resolve(undefined);
-      } else {
-        const files: File[] = getFilesFromFileList(fileList);
-        resolve((multiple ? files : files[0]) as FilesOrFile<M>);
-      }
-      input.removeEventListener('change', changeHandler);
+    const finish = (event: Event) => {
+      const files = event.type === 'change' && input.files
+        ? getFilesFromFileList(input.files)
+        : [];
+      input.remove();
+      resolve(files.length ? ((multiple ? files : files[0]) as FilesOrFile<M>) : undefined);
     };
 
-    input.addEventListener('change', changeHandler);
+    input.addEventListener('change', finish, { once: true });
+    input.addEventListener('cancel', finish, { once: true });
+    // Keep the control in the document until the native picker reports its result.
+    document.body.append(input);
     input.click();
   });
 

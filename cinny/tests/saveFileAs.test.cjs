@@ -22,7 +22,7 @@ function setup(chosen) {
       },
     },
   };
-  vm.runInNewContext(code, { exports, window, TextEncoder });
+  vm.runInNewContext(code, { exports, window, TextEncoder, Uint8Array });
   return { ...exports, calls };
 }
 
@@ -51,6 +51,15 @@ test('cancelling the window writes nothing', async () => {
   const saved = await env.saveTextFileAs('x.json', '{}', { name: 'x', extensions: ['json'] });
   assert.equal(saved, undefined);
   assert.equal(env.calls.length, 1);
+});
+
+test('a chat attachment goes to the selected file as unchanged binary data', async () => {
+  const env = setup('/Users/x/Downloads/photo.png');
+  const bytes = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x00, 0xff);
+  await env.saveFileAs('photo.png', new Blob([bytes]));
+  assert.equal(env.calls[0].args.options.defaultPath, 'photo.png');
+  assert.equal(env.calls[0].args.options.filters, undefined);
+  assert.deepEqual(env.calls[1].args, bytes);
 });
 
 test('outside the desktop app it refuses instead of writing somewhere', async () => {

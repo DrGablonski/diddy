@@ -47,7 +47,11 @@ type ProfileProps = {
   profile: UserProfile;
   userId: string;
 };
-function ProfileAvatar({ profile, userId }: ProfileProps) {
+function ProfileAvatar({
+  profile,
+  userId,
+  updateAvatar,
+}: ProfileProps & { updateAvatar: (url?: string) => void }) {
   const { t } = useTranslation();
   const mx = useMatrixClient();
   const useAuthentication = useMediaAuthentication();
@@ -69,20 +73,29 @@ function ProfileAvatar({ profile, userId }: ProfileProps) {
       setUploading(true);
       setUploadError(undefined);
       try {
-        await uploadMatrixAvatar(mx, file, await serverUploadLimit(mx));
+        updateAvatar(await uploadMatrixAvatar(mx, file, await serverUploadLimit(mx)));
       } catch (e) {
         setUploadError(avatarErrorMessage(e));
       } finally {
         setUploading(false);
       }
     },
-    [mx]
+    [mx, updateAvatar]
   );
   const pickFile = useFilePicker(handleFile, false);
 
-  const handleRemoveAvatar = () => {
-    mx.setAvatarUrl('');
+  const handleRemoveAvatar = async () => {
     setAlertRemove(false);
+    setUploading(true);
+    setUploadError(undefined);
+    try {
+      await mx.setAvatarUrl('');
+      updateAvatar();
+    } catch (e) {
+      setUploadError(avatarErrorMessage(e));
+    } finally {
+      setUploading(false);
+    }
   };
 
   return (
@@ -292,7 +305,7 @@ export function Profile() {
   return (
     <InsetSection title={t('settings.profile.profile')}>
       <InsetGroup>
-        <ProfileAvatar userId={userId} profile={profile} />
+        <ProfileAvatar userId={userId} profile={profile} updateAvatar={profile.updateAvatar} />
         <ProfileDisplayName userId={userId} profile={profile} />
       </InsetGroup>
     </InsetSection>

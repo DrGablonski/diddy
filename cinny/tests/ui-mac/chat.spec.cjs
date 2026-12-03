@@ -65,6 +65,17 @@ test('testa messages testb in a fresh room', async ({ browser }) => {
   const a = await openApp(browser, 'testa');
   // Open by id: the room list is virtualized and grows with every test run.
   await openRoomById(a, roomId, roomName);
+  const addButton = a.getByRole('button', { name: 'Add attachment or poll' });
+  await addButton.click();
+  const fileChooser = a.waitForEvent('filechooser');
+  await a.getByText('Attach file', { exact: true }).click();
+  await (await fileChooser).setFiles({
+    name: 'attachment-test.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('file picker test'),
+  });
+  await expect(a.getByText('attachment-test.txt').first()).toBeVisible();
+  await a.getByRole('button', { name: /cancel upload/i }).click();
   const composer = a.getByRole('textbox').last();
   await composer.click();
   await composer.pressSequentially(text);
