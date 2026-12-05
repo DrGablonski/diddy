@@ -4,6 +4,7 @@ import {
   IRoomTimelineData,
   MatrixClient,
   MatrixEvent,
+  MatrixEventEvent,
   Room,
   RoomEvent,
   SyncState,
@@ -132,8 +133,17 @@ export const roomToUnreadAtom = atom<RoomToUnread, [RoomToUnreadAction], undefin
       set(baseRoomToUnread, draftRoomToUnread);
       return;
     }
-    if (action.type === 'PUT') {
-      const { unreadInfo } = action;
+    // A notification event whose push evaluation has not counted yet arrives with
+    // count 0: encrypted rooms are counted only after decryption, and the server
+    // count is ignored for them. Storing it would render as a dot without a
+    // message (see UnreadBadge with count 0), so treat it as "nothing unread".
+    // The MatrixEventEvent.Decrypted listener puts the real count once it exists.
+    const unreadAction: RoomToUnreadAction =
+      action.type === 'PUT' && action.unreadInfo.total === 0 && action.unreadInfo.highlight === 0
+        ? { type: 'DELETE', roomId: action.unreadInfo.roomId }
+        : action;
+    if (unreadAction.type === 'PUT') {
+      const { unreadInfo } = unreadAction;
       const currentUnread = get(baseRoomToUnread).get(unreadInfo.roomId);
       if (currentUnread && unreadEqual(currentUnread, unreadInfoToUnread(unreadInfo))) {
         // Do not update if unread data has not changes
@@ -152,14 +162,14 @@ export const roomToUnreadAtom = atom<RoomToUnread, [RoomToUnreadAction], undefin
       );
       return;
     }
-    if (action.type === 'DELETE' && get(baseRoomToUnread).has(action.roomId)) {
+    if (unreadAction.type === 'DELETE' && get(baseRoomToUnread).has(unreadAction.roomId)) {
       set(
         baseRoomToUnread,
         produce(get(baseRoomToUnread), (draftRoomToUnread) =>
           deleteUnreadInfo(
             draftRoomToUnread,
-            getAllParents(get(roomToParentsAtom), action.roomId),
-            action.roomId
+            getAllParents(get(roomToParentsAtom), unreadAction.roomId),
+            unreadAction.roomId
           )
         )
       );
@@ -219,6 +229,27 @@ export const useBindRoomToUnreadAtom = (mx: MatrixClient, unreadAtom: typeof roo
     mx.on(RoomEvent.Timeline, handleTimelineEvent);
     return () => {
       mx.removeListener(RoomEvent.Timeline, handleTimelineEvent);
+    };
+  }, [mx, setUnreadAtom]);
+
+  useEffect(() => {
+    // Encrypted rooms get their notification count only when the event is decrypted:
+    // matrix-js-sdk increments it in fixNotificationCountOnDecryption, after the
+    // Timeline event that carried the (still zero) count already fired. Re-put the
+    // unread info here so the badge shows the real count instead of staying empty.
+    const handleDecrypted = (mEvent: MatrixEvent) => {
+      const roomId = mEvent.getRoomId();
+      if (!roomId) return;
+      const room = mx.getRoom(roomId);
+      if (!room || room.isSpaceRoom()) return;
+      if (mEvent.getSender() === mx.getUserId()) return;
+      if (!isNotificationEvent(mEvent)) return;
+      if (getNotificationType(mx, roomId) === NotificationType.Mute) return;
+      setUnreadAtom({ type: 'PUT', unreadInfo: getUnreadInfo(room) });
+    };
+    mx.on(MatrixEventEvent.Decrypted, handleDecrypted);
+    return () => {
+      mx.removeListener(MatrixEventEvent.Decrypted, handleDecrypted);
     };
   }, [mx, setUnreadAtom]);
 

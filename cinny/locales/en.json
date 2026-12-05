@@ -2225,7 +2225,8 @@
       "invite": "Invite",
       "copyLink": "Copy Link",
       "spaceSettings": "Space Settings",
-      "unnamed": "Unnamed"
+      "unnamed": "Unnamed",
+      "unreadIn": "Unread in {{channels}}"
     },
     "unverified": {
       "unverifiedDevice": "Unverified Device",
