@@ -1081,6 +1081,10 @@
     "pickerCancel": "Abbrechen"
   },
   "common": {
+    "xPost": {
+      "quotedPost": "Zitierter Post",
+      "playVideo": "Video abspielen"
+    },
     "accountDataEditor": {
       "accountData": "Kontodaten",
       "save": "Speichern",

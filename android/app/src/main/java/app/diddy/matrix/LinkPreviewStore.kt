@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,6 +13,11 @@ import okhttp3.Request
 import org.matrix.rustcomponents.sdk.Client
 import java.util.concurrent.TimeUnit
 
+sealed interface MessageLinkPreview {
+    data class Page(val data: LinkPreviewData) : MessageLinkPreview
+    data class Post(val post: XPost) : MessageLinkPreview
+}
+
 /**
  * Link cards like the desktop's `UrlPreviewCard` (ios LinkPreviewStore.swift): chats without
  * encryption ask the homeserver first; encrypted chats never send the link to the homeserver, the
@@ -19,7 +25,7 @@ import java.util.concurrent.TimeUnit
  */
 object LinkPreviewStore {
     private sealed class Outcome {
-        data class Found(val data: LinkPreviewData) : Outcome()
+        data class Found(val data: MessageLinkPreview) : Outcome()
         data object Empty : Outcome()
         data object Failed : Outcome()
     }
@@ -29,7 +35,7 @@ object LinkPreviewStore {
     private val lock = Mutex()
     private const val MAX_ANSWERS = 300
 
-    suspend fun preview(url: String, accountId: String, client: Client, encrypted: Boolean = false): LinkPreviewData? {
+    suspend fun preview(url: String, accountId: String, client: Client, encrypted: Boolean = false): MessageLinkPreview? {
         val key = "$accountId|${if (encrypted) "local" else "server"}|$url"
         val (known, waiting, mine) = lock.withLock {
             answers[key]?.let { return@withLock Triple(it, null, null) }
@@ -39,27 +45,40 @@ object LinkPreviewStore {
             Triple(null, null, deferred)
         }
         val outcome = known ?: waiting?.await() ?: run {
-            var result: Outcome? = null
-            if (!encrypted) {
-                try {
-                    client.getUrlPreview(url, null)?.let(LinkPreviewData::fromJson)?.let { result = Outcome.Found(it) }
-                } catch (_: Exception) {}
-            }
-            val final = result ?: when (val meta = LinkPageFetcher.meta(url)) {
-                null -> Outcome.Failed
-                else -> meta.value?.let { Outcome.Found(it) } ?: Outcome.Empty
-            }
-            lock.withLock {
-                inFlight.remove(key)
-                if (final !is Outcome.Failed) {
-                    if (answers.size >= MAX_ANSWERS) answers.clear()
-                    answers[key] = final
+            var result: Outcome = Outcome.Failed
+            try {
+                result = load(url, client, encrypted)
+                result
+            } finally {
+                withContext(NonCancellable) {
+                    lock.withLock {
+                        inFlight.remove(key)
+                        if (result !is Outcome.Failed) {
+                            if (answers.size >= MAX_ANSWERS) answers.clear()
+                            answers[key] = result
+                        }
+                        mine?.complete(result)
+                    }
                 }
             }
-            mine?.complete(final)
-            final
         }
         return (outcome as? Outcome.Found)?.data
+    }
+
+    private suspend fun load(url: String, client: Client, encrypted: Boolean): Outcome {
+        val id = XPost.idIn(url)
+        if (id != null) LinkPageFetcher.post(id)?.let { return Outcome.Found(MessageLinkPreview.Post(it)) }
+        if (!encrypted) {
+            try {
+                client.getUrlPreview(url, null)?.let(LinkPreviewData::fromJson)?.let {
+                    return Outcome.Found(MessageLinkPreview.Page(it))
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {}
+        }
+        val meta = LinkPageFetcher.meta(url) ?: return Outcome.Failed
+        return meta.value?.let { Outcome.Found(MessageLinkPreview.Page(it)) } ?: Outcome.Empty
     }
 }
 
@@ -81,8 +100,25 @@ object LinkPageFetcher {
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    private val fxClient = client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
+
     /** Holder so "no answer" (null) and "nothing for a card" (Some(null)) differ. */
     class Some<T>(val value: T)
+
+    suspend fun post(id: String): XPost? = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url("https://api.fxtwitter.com/status/$id")
+            .header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+        try {
+            fxClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val bytes = response.body?.byteStream()?.readNBytesCompat(MAX_PAGE_BYTES + 1) ?: return@use null
+                if (bytes.size > MAX_PAGE_BYTES) return@use null
+                XPost.parse(String(bytes, Charsets.UTF_8), id)
+            }
+        } catch (_: java.io.IOException) {
+            null
+        }
+    }
 
     /** Follows up to five redirects, each to a public host only. */
     private fun open(url: String, accept: String?): okhttp3.Response? {

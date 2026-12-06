@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Diddy</string>
+    <string name="app_name" translatable="false">Diddy</string>
+    <string name="x_post_quoted">Quoted post</string>
+    <string name="x_post_play_video">Play video</string>
+    <string name="x_post_video_failed">Unable to play this video</string>
+    <string name="x_post_image">Picture from %1$s</string>
 </resources>

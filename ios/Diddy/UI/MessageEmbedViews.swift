@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import CryptoKit
 import MatrixRustSDK
 import SwiftUI
@@ -34,6 +35,7 @@ struct LinkPreviewStrip: View {
 private struct LinkImageEmbed: View {
     let url: String
     var onImage: ((UIImage) -> Void)?
+    var alt: String? = nil
     @State private var image: UIImage?
 
     var body: some View {
@@ -46,7 +48,7 @@ private struct LinkImageEmbed: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle())
                     .onTapGesture { onImage?(image) }
-                    .accessibilityLabel(L("ios.dynamicUI.pictureFrom", ["name": URL(string: url)?.host ?? url]))
+                    .accessibilityLabel(alt.flatMap { $0.isEmpty ? nil : $0 } ?? L("ios.dynamicUI.pictureFrom", ["name": URL(string: url)?.host ?? url]))
             }
         }
         .task(id: url) { image = await LinkPageFetcher.image(for: url) }
@@ -58,25 +60,35 @@ private struct LinkPreviewCard: View {
     let account: MatrixAccount
     var encrypted = false
     var onImage: ((UIImage) -> Void)?
-    @State private var data: LinkPreviewData?
+    @State private var data: MessageLinkPreview?
     @State private var image: UIImage?
 
     var body: some View {
         Group {
-            if let data { card(data) }
+            switch data {
+            case .page(let page):
+                card(page)
+            case .post(let post):
+                XPostCard(post: post, onImage: onImage)
+            case nil:
+                EmptyView()
+            }
         }
         .task(id: "\(account.id)|\(encrypted)|\(url)") {
             let loaded = await LinkPreviewStore.shared.preview(
                 for: url, accountId: account.id, client: account.client, encrypted: encrypted
             )
-            data = loaded
+            guard !Task.isCancelled else { return }
             image = nil
-            guard let picture = loaded?.imageURL else { return }
+            data = loaded
+            guard case .page(let page) = loaded, let picture = page.imageURL else { return }
+            let loadedImage: UIImage?
             if picture.hasPrefix("mxc://") {
-                image = await MediaLoader.shared.thumbnail(url: picture, size: 512, accountId: account.id, client: account.client)
+                loadedImage = await MediaLoader.shared.thumbnail(url: picture, size: 512, accountId: account.id, client: account.client)
             } else {
-                image = await LinkPageFetcher.image(for: picture)
+                loadedImage = await LinkPageFetcher.image(for: picture)
             }
+            if !Task.isCancelled { image = loadedImage }
         }
     }
 
@@ -129,6 +141,113 @@ private struct LinkPreviewCard: View {
                     .overlay(alignment: .leading) { Rectangle().fill(accent(data)).frame(width: 4) }
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             )
+    }
+}
+
+private struct XPostCard: View {
+    let post: XPost
+    let onImage: ((UIImage) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "X").font(.caption).foregroundStyle(Theme.muted)
+            content(post.content)
+            if let quote = post.quote {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("common.xPost.quotedPost")).font(.caption).foregroundStyle(Theme.muted)
+                    content(quote)
+                }
+                .padding(8)
+                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.muted.opacity(0.35)) }
+            }
+        }
+        .padding(10)
+        .padding(.leading, 4)
+        .frame(maxWidth: 360, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8).fill(Theme.elevated)
+                .overlay(alignment: .leading) { Rectangle().fill(Theme.accent).frame(width: 4) }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        )
+    }
+
+    @ViewBuilder
+    private func content(_ post: XPost.Content) -> some View {
+        if let link = post.link {
+            Link(destination: link) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) { author(post) }
+                    VStack(alignment: .leading, spacing: 2) { author(post) }
+                }
+            }.buttonStyle(.plain)
+        }
+        if !post.text.isEmpty {
+            Text(verbatim: post.text).font(.subheadline).foregroundStyle(Theme.text)
+        }
+        ForEach(Array(post.media.enumerated()), id: \.offset) { _, media in
+            if media.video {
+                XPostVideo(media: media)
+            } else {
+                LinkImageEmbed(url: media.url.absoluteString, onImage: onImage, alt: media.alt)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func author(_ post: XPost.Content) -> some View {
+        Text(verbatim: post.author).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.text)
+        Text(verbatim: "@\(post.handle)").font(.caption).foregroundStyle(Theme.muted)
+    }
+}
+
+private struct XPostVideo: View {
+    let media: XPost.Media
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var poster: UIImage?
+    @State private var player: AVPlayer?
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if failed {
+                Text(L("ios.chatMore.canTPlayThisVideo")).font(.caption).foregroundStyle(.white)
+            } else if let player, let item = player.currentItem {
+                VideoPlayer(player: player)
+                    .onReceive(item.publisher(for: \.status)) { status in
+                        if status == .failed { failed = true }
+                    }
+            } else {
+                Button {
+                    let newPlayer = AVPlayer(url: media.url)
+                    player = newPlayer
+                    newPlayer.play()
+                } label: {
+                    ZStack {
+                        if let poster { Image(uiImage: poster).resizable().scaledToFit() }
+                        Image(systemName: "play.fill").font(.title2).foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .background(.black.opacity(0.72), in: Circle())
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("common.xPost.playVideo"))
+            }
+        }
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: media.poster) {
+            if let url = media.poster { poster = await LinkPageFetcher.image(for: url.absoluteString) }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { player?.pause() }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
     }
 }
 
