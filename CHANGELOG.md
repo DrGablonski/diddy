@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.15.0 (2026-12-06)
+
+- **X-Posts im Chat (macOS, Linux, Windows, iOS, Android):** Bei aktivierten Linkvorschauen zeigt Diddy öffentliche Posts von X und Twitter mit Text, Fotos und zitierten Posts direkt im Chat. Die Daten kommen von FxTwitter. Videos starten erst auf Klick oder Antippen. Schlägt der Abruf fehl, zeigt Diddy die normale Linkvorschau. (#285)
+- **Dateien am Desktop (macOS, Linux, Windows):** Dateiauswahl, das Menü neben dem Nachrichtenfeld und das Speichern von Anhängen wurden korrigiert. (#280)
+- **NixOS:** Diddy verwendet das Electron des Systems zusammen mit dessen Mesa-Bibliotheken. (#281)
+- **Kamera am Desktop (macOS, Linux, Windows):** Die Video-Einstellungen stehen im Kamera-Menü des Calls. (#282)
+- **Windows:** Agent Voice unterstützt die Tastenkombination für Wispr Flow. (#283)
+- **Desktop:** Raum-Erwähnungen, Ungelesen-Zähler, Thread-Updates und die Suche nach Optionsräumen verursachen weniger wiederholte Arbeit. Nachträglich entschlüsselte Nachrichten aktualisieren den Ungelesen-Zähler. Ausgeschlossene Optionsräume bleiben auch bei verspäteten Speicherereignissen ausgeschlossen. (#284)
+
 ## 1.14.0 (2026-12-02)
 
 - **Calls: Fehlersuche im ganzen Call-Code (macOS, Linux, Windows, iOS, Android):** Nach dem Review des Bildschirmton-Wegs haben zwei Code-Reviews den Call-Code aller Plattformen nach ähnlichen versteckten Fehlern durchsucht, danach haben zwei weitere Review-Runden die Fixes geprüft. Behoben ist alles, was dabei gefunden wurde:

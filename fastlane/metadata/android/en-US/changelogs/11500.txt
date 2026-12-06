@@ -1,0 +1,1 @@
+Public X posts appear in chat when link previews are enabled. Diddy loads text, photos, quoted posts and video previews through FxTwitter. Tap a video to play it.
