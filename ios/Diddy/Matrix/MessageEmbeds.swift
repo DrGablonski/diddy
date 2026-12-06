@@ -25,13 +25,15 @@ struct XPost {
         guard let url = URLComponents(string: link), let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme), url.user == nil, url.password == nil, url.port == nil,
               let host = url.host?.lowercased().replacingOccurrences(of: #"^(www|mobile)\."#, with: "", options: .regularExpression),
-              ["x.com", "twitter.com", "fxtwitter.com", "fixupx.com"].contains(host),
-              let match = url.percentEncodedPath.range(
-                of: #"^/(?:[A-Za-z0-9_]+|i/web)/status/[0-9]{1,20}(?:/(?:photo|video)/[0-9]+)?/?$"#,
-                options: .regularExpression
-              ) else { return nil }
-        let path = url.percentEncodedPath[match]
-        return path.components(separatedBy: "/status/").last?.split(separator: "/").first.map(String.init)
+              ["x.com", "twitter.com", "fxtwitter.com", "fixupx.com"].contains(host) else { return nil }
+        // The ID comes from the regex capture group, like the other platforms: splitting the path on
+        // "/status/" would pick the wrong segment when the user name itself is "status".
+        let path = url.percentEncodedPath
+        guard let regex = try? NSRegularExpression(
+                pattern: #"^/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]{1,20})(?:/(?:photo|video)/[0-9]+)?/?$"#),
+              let match = regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)),
+              match.numberOfRanges > 1, let idRange = Range(match.range(at: 1), in: path) else { return nil }
+        return String(path[idRange])
     }
 
     static func parse(_ data: Data, requestedID: String) -> XPost? {

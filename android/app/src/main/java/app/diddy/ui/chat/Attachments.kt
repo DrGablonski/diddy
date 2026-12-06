@@ -457,8 +457,11 @@ private fun XPostBody(post: XPost.Content) {
             } else {
                 var bitmap by remember(media.url) { mutableStateOf<Bitmap?>(null) }
                 LaunchedEffect(media.url) { bitmap = LinkPageFetcher.image(media.url) }
+                // Like iOS: without alt text the picture is announced by its source, not silently.
+                val altLabel = media.alt?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.x_post_image, Uri.parse(media.url).host ?: media.url)
                 bitmap?.let {
-                    Image(it.asImageBitmap(), media.alt, contentScale = ContentScale.Fit,
+                    Image(it.asImageBitmap(), altLabel, contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxWidth()
                             .aspectRatio(MessageMediaSize.aspect(it.width.toDouble(), it.height.toDouble()).toFloat())
                             .clip(RoundedCornerShape(6.dp)).clickable { uri.openUri(media.url) })

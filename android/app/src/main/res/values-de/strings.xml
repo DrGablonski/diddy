@@ -3,4 +3,5 @@
     <string name="x_post_quoted">Zitierter Post</string>
     <string name="x_post_play_video">Video abspielen</string>
     <string name="x_post_video_failed">Dieses Video kann nicht abgespielt werden</string>
+    <string name="x_post_image">Bild von %1$s</string>
 </resources>

@@ -237,6 +237,8 @@ do {
     check(XPost.id(in: "https://x.com/studio/status/\(id)?s=20") == id, "X status links ignore share parameters")
     check(XPost.id(in: "https://twitter.com/i/web/status/\(id)") == id, "Twitter status alias")
     check(XPost.id(in: "https://fxtwitter.com/studio/status/\(id)/video/1") == id, "FxTwitter media link")
+    check(XPost.id(in: "https://x.com/status/status/\(id)") == id, "user name status does not shift the ID")
+    check(XPost.id(in: "https://x.com/status/status/\(id)/photo/1") == id, "user name status with media")
     check(XPost.id(in: "https://x.com.example/studio/status/\(id)") == nil, "unrelated host")
     let json = """
     {"code":200,"tweet":{"id":"\(id)","text":"First line\\nSecond line","author":{"screen_name":"studio"},
