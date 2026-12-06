@@ -14,7 +14,24 @@ const skip = libRs === undefined && 'src-tauri/src/lib.rs not in this source tre
 const mainCjs = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
 
 // Only the macOS updater window (cinny/public/updater.html) calls these; Linux has no native updater.
-const MACOS_ONLY = new Set(['updater_state', 'updater_action', 'updater_open_release_page']);
+// backend_* is the Rust backend (matrix-rust-sdk, docs/rust-backend.md): built into the Tauri shell
+// (macOS) only for now. On Electron it would need a sidecar/NAPI embed first, so the shell does not
+// offer them yet; the frontend bridge (rustBackend.ts) is not wired into the UI either.
+const MACOS_ONLY = new Set([
+  'updater_state',
+  'updater_action',
+  'updater_open_release_page',
+  'backend_login',
+  'backend_restore',
+  'backend_whoami',
+  'backend_rooms',
+  'backend_room_messages',
+  'backend_send_message',
+  'backend_join',
+  'backend_leave',
+  'backend_logout',
+  'backend_wait_sync',
+]);
 // The global agent voice hotkey (#135) is read by the shell only on Linux; on macOS the page never
 // calls these (AgentVoiceSync checks isMacOS), the Tauri side reads Fn/F13-F20 by itself.
 // set_in_call switches background throttling of the Electron window by call state; Tauri keeps its

@@ -20,6 +20,7 @@ mod link_preview;
 mod myinstants;
 mod updater;
 mod window_guard;
+mod backend;
 #[cfg(target_os = "macos")]
 mod audio_tap;
 #[cfg(target_os = "macos")]
@@ -541,10 +542,21 @@ pub fn run() {
             updater::updater_state,
             updater::updater_action,
             updater::updater_open_release_page,
-            updater::updater_set_config
+            updater::updater_set_config,
+            backend::backend_login,
+            backend::backend_restore,
+            backend::backend_whoami,
+            backend::backend_rooms,
+            backend::backend_room_messages,
+            backend::backend_send_message,
+            backend::backend_join,
+            backend::backend_leave,
+            backend::backend_logout,
+            backend::backend_wait_sync
         ])
         .manage(connections::ConnectionState::default())
         .manage(updater::UpdaterState::default())
+        .manage(backend::BackendState::default())
         .plugin(tauri_plugin_dialog::init())
         // Profile export writes the file picked in the save dialog, file paste reads copied files (#179).
         .plugin(tauri_plugin_fs::init())

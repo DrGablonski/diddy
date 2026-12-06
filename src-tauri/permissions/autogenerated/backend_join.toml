@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-backend-join"
+description = "Enables the backend_join command without any pre-configured scope."
+commands.allow = ["backend_join"]
+
+[[permission]]
+identifier = "deny-backend-join"
+description = "Denies the backend_join command without any pre-configured scope."
+commands.deny = ["backend_join"]

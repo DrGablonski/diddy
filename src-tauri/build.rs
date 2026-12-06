@@ -32,6 +32,16 @@ fn main() {
                 "updater_action",
                 "updater_open_release_page",
                 "updater_set_config",
+                "backend_login",
+                "backend_restore",
+                "backend_whoami",
+                "backend_rooms",
+                "backend_room_messages",
+                "backend_send_message",
+                "backend_join",
+                "backend_leave",
+                "backend_logout",
+                "backend_wait_sync",
             ])),
     )
     .expect("failed to run tauri-build");

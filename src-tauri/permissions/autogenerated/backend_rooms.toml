@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-backend-rooms"
+description = "Enables the backend_rooms command without any pre-configured scope."
+commands.allow = ["backend_rooms"]
+
+[[permission]]
+identifier = "deny-backend-rooms"
+description = "Denies the backend_rooms command without any pre-configured scope."
+commands.deny = ["backend_rooms"]

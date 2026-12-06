@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-backend-room-messages"
+description = "Enables the backend_room_messages command without any pre-configured scope."
+commands.allow = ["backend_room_messages"]
+
+[[permission]]
+identifier = "deny-backend-room-messages"
+description = "Denies the backend_room_messages command without any pre-configured scope."
+commands.deny = ["backend_room_messages"]

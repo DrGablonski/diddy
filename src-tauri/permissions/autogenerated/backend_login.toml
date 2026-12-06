@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-backend-login"
+description = "Enables the backend_login command without any pre-configured scope."
+commands.allow = ["backend_login"]
+
+[[permission]]
+identifier = "deny-backend-login"
+description = "Denies the backend_login command without any pre-configured scope."
+commands.deny = ["backend_login"]

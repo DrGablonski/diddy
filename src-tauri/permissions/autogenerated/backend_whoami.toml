@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-backend-whoami"
+description = "Enables the backend_whoami command without any pre-configured scope."
+commands.allow = ["backend_whoami"]
+
+[[permission]]
+identifier = "deny-backend-whoami"
+description = "Denies the backend_whoami command without any pre-configured scope."
+commands.deny = ["backend_whoami"]

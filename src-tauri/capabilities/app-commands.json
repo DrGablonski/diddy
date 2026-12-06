@@ -35,6 +35,16 @@
     "allow-soundboard-hotkeys-bind",
     "allow-soundboard-hotkeys-wait",
     "allow-soundboard-hotkeys-editing",
-    "allow-hotkey-wait"
+    "allow-hotkey-wait",
+    "allow-backend-login",
+    "allow-backend-restore",
+    "allow-backend-whoami",
+    "allow-backend-rooms",
+    "allow-backend-room-messages",
+    "allow-backend-send-message",
+    "allow-backend-join",
+    "allow-backend-leave",
+    "allow-backend-logout",
+    "allow-backend-wait-sync"
   ]
 }
