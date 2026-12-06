@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import CryptoKit
 import MatrixRustSDK
 import SwiftUI

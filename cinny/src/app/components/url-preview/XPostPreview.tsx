@@ -12,8 +12,8 @@ function XVideo({ media }: { media: Extract<XPostMedia, { type: 'video' }> }) {
   if (failed) return <Text size="T200">{t('ios.chatMore.canTPlayThisVideo')}</Text>;
   if (playing) {
     // FxTwitter does not provide caption tracks. Start only after the user presses Play.
-    // eslint-disable-next-line jsx-a11y/media-has-caption
     return (
+      // eslint-disable-next-line jsx-a11y/media-has-caption
       <video
         className={css.video}
         src={media.url}
