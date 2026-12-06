@@ -1,0 +1,7 @@
+[package]
+name = "vodo-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vodozemac = "0.9"
