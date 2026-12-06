@@ -12,6 +12,10 @@
  * commands are not implemented yet and reject (docs/rust-backend.md).
  */
 import { canInvoke, invoke } from '../app/plugins/tauri';
+import type { BackendSyncDelta } from './backendSyncLoop';
+import { runBackendSyncLoop } from './backendSyncLoop';
+
+export type { BackendSyncDelta } from './backendSyncLoop';
 
 export type BackendSession = {
   userId: string;
@@ -36,19 +40,6 @@ export type BackendMessage = {
   utd: boolean;
 };
 
-/**
- * One sync delta from the Rust backend: which rooms changed and how many new
- * events they got. `error` carries a failed sync (the loop keeps running),
- * `stopped` the backend was logged out (the wait loop ends).
- */
-export type BackendSyncDelta = {
-  nextBatch?: string;
-  invites?: number;
-  rooms?: Array<{ roomId: string; newEvents: number; limited: boolean }>;
-  error?: string;
-  stopped?: boolean;
-};
-
 export const backendLogin = (
   homeserver: string,
   user: string,
@@ -57,15 +48,19 @@ export const backendLogin = (
 ): Promise<BackendSession> =>
   invoke('backend_login', { homeserver, user, password, deviceName });
 
-/** Restores the session saved by an earlier `backendLogin` (app start). */
-export const backendRestore = (homeserver: string): Promise<BackendSession> =>
-  invoke('backend_restore', { homeserver });
+/**
+ * Restores the session saved by an earlier `backendLogin` (app start). `user`
+ * is the user id of that session; the backend stores one session per
+ * homeserver and user, so it needs the user to find the store directory.
+ */
+export const backendRestore = (homeserver: string, user: string): Promise<BackendSession> =>
+  invoke('backend_restore', { homeserver, user });
 
 export const backendWhoami = (): Promise<BackendSession> => invoke('backend_whoami');
 
 export const backendRooms = (): Promise<BackendRoom[]> => invoke('backend_rooms');
 
-/** Latest messages of a room, decrypted by the SDK (newest last). */
+/** Latest messages of a room, decrypted by the SDK (chronological: oldest first, newest last). */
 export const backendRoomMessages = (roomId: string, limit?: number): Promise<BackendMessage[]> =>
   invoke('backend_room_messages', { roomId, limit });
 
@@ -83,27 +78,21 @@ export const backendLogout = (): Promise<void> => invoke('backend_logout');
 
 /**
  * Keeps one `backend_wait_sync` call in flight and hands every delta to the
- * handler. Returns an unsubscribe function. The loop ends on `stopped` (the
- * backend logged out) or when the backend rejects (not started); start it
- * again after a new login. A no-op outside the desktop shell.
+ * handler; `idle` answers (the backend's 60 s "nothing to deliver" ceiling)
+ * are ignored and the loop waits again. The loop ends on `stopped` (the
+ * backend logged out, the session was replaced or the token died) or when the
+ * backend rejects (not started); start it again after a new login. The loop
+ * itself lives in `backendSyncLoop.ts` and is tested there. A no-op outside
+ * the desktop shell.
  */
 export const onBackendSync = (handler: (delta: BackendSyncDelta) => void): (() => void) => {
   if (!canInvoke()) return () => undefined;
   let active = true;
-  const loop = async () => {
-    while (active) {
-      let delta: BackendSyncDelta;
-      try {
-        delta = await invoke<BackendSyncDelta>('backend_wait_sync');
-      } catch {
-        break;
-      }
-      if (!active) break;
-      if (delta.stopped) break;
-      handler(delta);
-    }
-  };
-  void loop();
+  void runBackendSyncLoop({
+    wait: () => invoke<BackendSyncDelta>('backend_wait_sync'),
+    onDelta: handler,
+    isActive: () => active,
+  });
   return () => {
     active = false;
   };
