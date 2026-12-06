@@ -22,11 +22,15 @@
 //!   server-side — the frontend wait loop then ends.
 //!
 //! Sessions live in one store directory per homeserver **and** user
-//! (`app_data_dir/backend/<homeserver>__<user>`). The access token, the
-//! refresh token and the sqlite store passphrase never sit in a plaintext
-//! file next to the store: on macOS they go into the Keychain (the `keyring`
-//! crate, `apple-native` feature); on every other target they fall back to a
-//! `secrets.json` file with mode 0600 (docs/rust-backend.md).
+//! (`app_data_dir/backend/<homeserver>__<user>`), keyed by the localpart of
+//! the user id the *server* returned — never by the name typed at login. A
+//! successful login replaces that user's whole directory: the new device gets
+//! a new encrypted crypto store, so the old one cannot be reused (see
+//! [`backend_login`]). The access token, the refresh token and the sqlite
+//! store passphrase never sit in a plaintext file next to the store: on macOS
+//! they go into the Keychain (the `keyring` crate, `apple-native` feature); on
+//! every other target they fall back to a `secrets.json` file with mode 0600
+//! (docs/rust-backend.md).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -36,17 +40,23 @@ use std::time::Duration;
 
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
-    config::SyncSettings,
+    config::{RequestConfig, SyncSettings},
     deserialized_responses::TimelineEvent,
     ruma::{
-        api::client::{error::ErrorKind, filter::FilterDefinition, sync::sync_events::v3::Filter as SyncFilter},
+        api::client::{
+            error::ErrorKind,
+            filter::FilterDefinition,
+            session::login::v3::{LoginInfo, Password},
+            sync::sync_events::v3::Filter as SyncFilter,
+            uiaa::UserIdentifier,
+        },
         events::room::{
             message::RoomMessageEventContent, name::RoomNameEventContent, topic::RoomTopicEventContent,
         },
-        RoomOrAliasId,
+        assign, RoomOrAliasId,
     },
     room::MessagesOptions,
-    Client, EncryptionState, SessionMeta, SessionTokens,
+    Client, ClientBuildError, EncryptionState, SessionMeta, SessionTokens,
 };
 use rand::{rngs::OsRng, TryRngCore};
 use serde::{Deserialize, Serialize};
@@ -275,22 +285,21 @@ fn localpart(user: &str) -> &str {
 }
 
 /// The store directory name of one session: the homeserver and the user, both
-/// sanitised, so two accounts on the same homeserver never share a store. At
-/// login the user part starts out as the typed name; `backend_login` re-keys
-/// the directory by the user id the server returned when they differ.
+/// sanitised, so two accounts on the same homeserver never share a store. The
+/// user part is the localpart of a user id, so `@alice:example.com`, `@alice`
+/// and `alice` all name the same directory — `backend_login` passes the user
+/// id the server returned, `backend_restore` the one stored there.
 fn store_dir_name(homeserver: &str, user: &str) -> String {
     format!("{}__{}", slug(homeserver), slug(localpart(user)))
 }
 
+/// The store directory of a session. It is *not* created here: a login only
+/// learns the canonical user id after the server answered, and creating the
+/// directory before that is what left encrypted stores behind whose passphrase
+/// was never saved (see [`backend_login`]).
 fn store_dir_path(app: &AppHandle, homeserver: &str, user: &str) -> Result<PathBuf, String> {
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     Ok(base.join("backend").join(store_dir_name(homeserver, user)))
-}
-
-fn store_dir(app: &AppHandle, homeserver: &str, user: &str) -> Result<PathBuf, String> {
-    let dir = store_dir_path(app, homeserver, user)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("backend store dir: {e}"))?;
-    Ok(dir)
 }
 
 fn session_path(dir: &Path) -> PathBuf {
@@ -317,16 +326,67 @@ fn new_store_passphrase() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The user agent every backend client sends.
+const USER_AGENT: &str = concat!("Diddy/", env!("CARGO_PKG_VERSION"), " (rust-backend)");
+
+fn client_builder(homeserver: &str) -> matrix_sdk::ClientBuilder {
+    Client::builder().homeserver_url(homeserver).user_agent(USER_AGENT)
+}
+
 /// Builds a client on the persistent sqlite store in `dir`, encrypted with
-/// the session's passphrase.
-async fn build_client(homeserver: &str, dir: &Path, passphrase: &str) -> Result<Client, String> {
-    Client::builder()
-        .homeserver_url(homeserver)
-        .user_agent(concat!("Diddy/", env!("CARGO_PKG_VERSION"), " (rust-backend)"))
+/// the session's passphrase. Only used once a session exists — a login does
+/// not know its directory yet, so it logs in through [`build_login_client`]
+/// and only then builds this client.
+async fn build_client(homeserver: &str, dir: &Path, passphrase: &str) -> Result<Client, ClientBuildError> {
+    client_builder(homeserver)
         .sqlite_store(dir.join("diddy-sdk.db"), Some(passphrase))
         .build()
         .await
+}
+
+/// Builds a client for one thing only: sending the password login request. It
+/// has **no** sqlite store, so the login itself has no side effects on disk
+/// and no crypto state:
+///
+/// * `ClientBuilder` defaults to `StoreConfig::new(...)`, whose state, crypto,
+///   event-cache and media stores are all in-memory
+///   (`matrix-sdk-base-0.16.1/src/store/mod.rs`, `StoreConfig::new`), so
+///   nothing is created under the session directory. In particular no `cipher`
+///   row is written: that row is what ties a store to the passphrase which
+///   encrypted it (`matrix-sdk-sqlite-0.16.1/src/utils.rs`,
+///   `get_or_create_store_cipher`) — the row a wrong password used to orphan.
+/// * `Client::send` only performs the HTTP call: `send_inner` takes the access
+///   token from the in-memory auth context and sends
+///   (`matrix-sdk-0.16.1/src/client/mod.rs`, `send_inner`).
+/// * It never calls `activate`, so no `OlmMachine` exists: `BaseClient::new`
+///   leaves the field as `Arc<RwLock<Option<OlmMachine>>>::default()`, i.e.
+///   `None`, and only `activate` → `regenerate_olm` fills it
+///   (`matrix-sdk-base-0.16.1/src/client.rs`).
+/// * No session is attached and nothing is uploaded: the device keys, the
+///   cross-signing bootstrap, the key backup and the recovery setup all hang
+///   off `Encryption::spawn_initialization_task`, reachable only from
+///   `MatrixAuth::set_session` — i.e. from `receive_login_response` (what
+///   `login_username(..).send()` does *after* `client.send`) or from
+///   `restore_session` (`matrix-sdk-0.16.1/src/encryption/mod.rs`,
+///   `matrix-sdk-0.16.1/src/authentication/matrix/mod.rs`).
+///
+/// The trade-off is that the response is not applied by the SDK: the caller
+/// builds the persistent client and restores the session there
+/// ([`create_session_store`]).
+async fn build_login_client(homeserver: &str) -> Result<Client, String> {
+    client_builder(homeserver)
+        .build()
+        .await
         .map_err(|e| format!("backend client build: {e}"))
+}
+
+/// True when a client build failed while **opening the sqlite store**: the
+/// store on disk cannot be used with the passphrase saved for it (a wrong or
+/// lost passphrase fails here as a store-cipher error). Every other build
+/// failure — a network error during discovery, an unparsable URL — says
+/// nothing about the store, so the session is kept.
+fn store_is_unusable(error: &ClientBuildError) -> bool {
+    matches!(error, ClientBuildError::SqliteStore(_))
 }
 
 fn client_of(state: &BackendState) -> Result<Client, String> {
@@ -348,8 +408,10 @@ fn inner_of(state: &BackendState) -> Result<std::sync::MutexGuard<'_, BackendInn
 /// `{"stopped": true}` instead of hanging on a feed that will never produce
 /// another delta) and drops the client, so login and restore can build a new
 /// client without two of them sharing one sqlite store at the same time.
-/// Returns the dropped client and the store directory in use (logout deletes
-/// it; login and restore keep it — the same user's data survives a re-login).
+/// Returns the dropped client and the store directory in use, which callers
+/// delete once the client is gone: logout always does, and a login does when
+/// the new session is for the same user (its device is replaced). A restore
+/// keeps it — the same user's data survives an app restart.
 fn stop_running(inner: &mut BackendInner) -> (Option<Client>, Option<PathBuf>) {
     if let Some(task) = inner.sync_task.take() {
         task.abort();
@@ -584,28 +646,153 @@ fn room_of(state: &BackendState, room_id: &str) -> Result<matrix_sdk::Room, Stri
         .ok_or_else(|| format!("room not found or not synced: {room_id}"))
 }
 
-/// Moves the store directory of a fresh login to its canonical name
-/// (`<homeserver>__<canonical-user>`), so `backend_restore` finds it by the
-/// user id the server returned even when the server canonicalises the typed
-/// name (e.g. a different case). A directory that already carries the
-/// canonical name is kept aside as `<name>.prev` rather than lost.
-fn move_store_dir(from: &Path, homeserver: &str, canonical: &str) -> Result<PathBuf, String> {
-    let base = from.parent().ok_or("store dir has no parent")?;
-    let to = base.join(store_dir_name(homeserver, canonical));
-    if to == from {
-        return Ok(to);
+/// Deletes a session store: its directory (the sqlite store with its WAL/SHM
+/// files and `session.json`) together with its secrets — the Keychain entry on
+/// macOS, `secrets.json` elsewhere.
+///
+/// Both halves matter. A store encrypted with a passphrase that was never
+/// saved can never be opened again, so leaving one behind breaks every later
+/// login for that user; and a leftover secret would hand the next session a
+/// token that matches nothing on disk.
+///
+/// An already missing directory is not an error. A directory that *survives*
+/// the removal is: building a new session on top of a half-deleted store would
+/// mix two devices' data.
+fn remove_session_store(dir: &Path) -> Result<(), String> {
+    SecretStore::new(dir.to_path_buf()).delete();
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("backend: could not remove {}: {error}", dir.display())),
     }
-    if to.exists() {
-        let prev_name = format!(
-            "{}.prev",
-            to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        );
-        let prev = base.join(prev_name);
-        let _ = std::fs::remove_dir_all(&prev);
-        std::fs::rename(&to, &prev).map_err(|e| format!("backend store dir aside: {e}"))?;
+}
+
+/// The store directories a login for `user_id` replaces.
+///
+/// Always the canonical one: this login just created a new device server-side,
+/// and a new device means a new crypto store, so the old one is dropped instead
+/// of being reused with a fresh passphrase. Plus any leftover directory that
+/// also holds a session for the same user under a different name — an older
+/// build keyed the directory by the name typed at login, and one user must not
+/// end up with two stores. The directory of a *different* user is kept:
+/// switching accounts does not delete the other account's data.
+fn replaced_store_dirs(canonical: &Path, previous: Option<&Path>, user_id: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![canonical.to_path_buf()];
+    if let Some(previous) = previous {
+        let holds_same_user = read_session(previous).map(|session| session.user_id).as_deref() == Some(user_id);
+        if previous != canonical && holds_same_user {
+            dirs.push(previous.to_path_buf());
+        }
     }
-    std::fs::rename(from, &to).map_err(|e| format!("backend store dir move: {e}"))?;
-    Ok(to)
+    dirs
+}
+
+/// The `SessionMeta` of a stored session: the user and device ids the server
+/// handed out.
+fn session_meta_of(stored: &StoredSession) -> Result<SessionMeta, String> {
+    Ok(SessionMeta {
+        user_id: stored.user_id.parse().map_err(|e| format!("user id: {e}"))?,
+        device_id: matrix_sdk::ruma::OwnedDeviceId::from(stored.device_id.as_str()),
+    })
+}
+
+/// The ruma request behind a password login: the identifier and the password
+/// the user typed, plus the display name of the device the server shall create.
+/// No `device_id` is set — the server picks it, and [`backend_login`] keys the
+/// store directory by the user id from the response.
+fn password_login_request(
+    user: &str,
+    password: &str,
+    device_name: &str,
+) -> matrix_sdk::ruma::api::client::session::login::v3::Request {
+    assign!(
+        matrix_sdk::ruma::api::client::session::login::v3::Request::new(LoginInfo::Password(Password::new(
+            UserIdentifier::UserIdOrLocalpart(user.to_owned()),
+            password.to_owned(),
+        ))),
+        { initial_device_display_name: Some(device_name.to_owned()) }
+    )
+}
+
+/// Sends the password login request and returns the server's answer.
+///
+/// This is the whole login: a [`build_login_client`] client — no sqlite store,
+/// no crypto — sends `POST /_matrix/client/v3/login` and nothing else. The
+/// session is deliberately *not* attached to that client, so a wrong password
+/// or any other error costs nothing on disk and leaves the running session
+/// untouched; [`backend_login`] stops it only once the server has answered.
+async fn password_login(
+    homeserver: &str,
+    user: &str,
+    password: &str,
+    device_name: &str,
+) -> Result<matrix_sdk::ruma::api::client::session::login::v3::Response, String> {
+    let client = build_login_client(homeserver).await?;
+    client
+        .send(password_login_request(user, password, device_name))
+        .with_request_config(RequestConfig::short_retry())
+        .await
+        .map_err(|e| format!("login: {e}"))
+}
+
+/// Builds the persistent session of a successful login in `dir`.
+///
+/// The caller has removed any older store of this user already; this creates
+/// the directory fresh, generates a new passphrase, builds the encrypted client
+/// on it, restores the session and writes `session.json` plus the secrets.
+/// Everything from the directory onwards is undone on failure
+/// ([`remove_session_store`]), so a login that fails half way never leaves an
+/// encrypted store behind whose passphrase was never saved — the orphan store
+/// that made every later login for that user fail forever.
+async fn create_session_store(
+    homeserver: &str,
+    dir: &Path,
+    stored: &StoredSession,
+    tokens: SessionTokens,
+) -> Result<Client, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("backend store dir: {e}"))?;
+    match build_persistent_session(homeserver, dir, stored, tokens).await {
+        Ok(client) => Ok(client),
+        Err(error) => {
+            let cleanup = remove_session_store(dir);
+            Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup_error) => format!("{error} (cleanup also failed: {cleanup_error})"),
+            })
+        }
+    }
+}
+
+/// Builds the encrypted client on the store in `dir`, restores `tokens` on it
+/// and writes the session metadata and the secrets. The caller removes `dir`
+/// again when this fails.
+async fn build_persistent_session(
+    homeserver: &str,
+    dir: &Path,
+    stored: &StoredSession,
+    tokens: SessionTokens,
+) -> Result<Client, String> {
+    let passphrase = new_store_passphrase();
+    let client = build_client(homeserver, dir, &passphrase)
+        .await
+        .map_err(|e| format!("backend client build: {e}"))?;
+    client
+        .restore_session(MatrixSession {
+            meta: session_meta_of(stored)?,
+            tokens: SessionTokens {
+                access_token: tokens.access_token.clone(),
+                refresh_token: tokens.refresh_token.clone(),
+            },
+        })
+        .await
+        .map_err(|e| format!("restore: {e}"))?;
+    write_session(dir, stored)?;
+    SecretStore::new(dir.to_path_buf()).save(&SessionSecrets {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        store_passphrase: passphrase,
+    })?;
+    Ok(client)
 }
 
 /// The `via` servers for a join. An alias must be resolved through a server
@@ -625,12 +812,37 @@ fn join_via_servers(
 
 /// Logs in with a password, persists the session and starts the sync loop.
 ///
-/// The store directory is keyed by homeserver and the typed user name; after
-/// a successful login the directory is re-keyed by the user id the server
-/// returned when they differ, so `backend_restore` can find it by the
-/// canonical user id. Any session that was running is stopped first (its sync
-/// task aborted, its feed stopped, its client dropped) before the new client
-/// opens the store.
+/// The order matters, and it is the opposite of the obvious one:
+///
+/// 1. **Log in first, with no store at all.** [`password_login`] sends the
+///    ruma `session::login::v3::Request` through a client built without a
+///    sqlite store and without an attached session, so the request has no
+///    side effects on disk and creates no crypto state (see
+///    [`build_login_client`] for the SDK code paths this rules out). A wrong
+///    password therefore leaves nothing behind.
+/// 2. **Only now the directory is known.** The store directory is keyed by the
+///    homeserver and the *canonical* user id from the response, never by the
+///    name typed at login — so a server that canonicalises the typed name
+///    (different case, a third-party id) cannot leave the session under a name
+///    `backend_restore` never looks for.
+/// 3. **Then stop the running session.** Aborting the old sync task and
+///    dropping its client before the login *succeeded* used to kill a healthy
+///    session on a typo; dropping it before its directory is touched is what
+///    makes the deletion below safe (no sqlite file is open any more).
+/// 4. **Replace, don't reuse.** The login created a new device server-side, so
+///    the old store — encrypted with a passphrase of its own and holding the
+///    old device's crypto state — is deleted together with its secrets
+///    ([`replaced_store_dirs`], [`remove_session_store`]) and a fresh
+///    directory, passphrase and client take its place. Nothing is renamed
+///    while the database is open.
+/// 5. **Restore and persist**, then start the sync loop. Any failure between
+///    step 4's directory creation and the end deletes the directory and the
+///    secrets again ([`create_session_store`]), so no orphan encrypted store
+///    survives a failed login.
+///
+/// The store directory of a *different* user is kept, so switching accounts
+/// does not lose the other account's data. Logging the old device out
+/// server-side is not attempted: the local session is gone either way.
 #[tauri::command]
 pub async fn backend_login(
     app: AppHandle,
@@ -640,47 +852,36 @@ pub async fn backend_login(
     password: String,
     device_name: String,
 ) -> Result<SessionInfo, String> {
-    {
-        let mut inner = inner_of(&state)?;
-        stop_running(&mut inner);
-    }
+    // 1. The login request itself: no store, no session, no crypto.
+    let response = password_login(&homeserver, &user, &password, &device_name).await?;
 
-    let typed_dir = store_dir(&app, &homeserver, &user)?;
-    let passphrase = new_store_passphrase();
-    let client = build_client(&homeserver, &typed_dir, &passphrase).await?;
-    let response = client
-        .matrix_auth()
-        .login_username(&user, &password)
-        .initial_device_display_name(&device_name)
-        .send()
-        .await
-        .map_err(|e| format!("login: {e}"))?;
-
-    // Key the directory by the canonical user id when it differs from the
-    // typed one; the store and everything in it moves with the directory.
-    let dir = if response.user_id.localpart() == localpart(&user) {
-        typed_dir
-    } else {
-        move_store_dir(&typed_dir, &homeserver, response.user_id.localpart())?
-    };
-
+    // 2. Canonical identity from the response.
     let stored = StoredSession {
         homeserver: homeserver.clone(),
         user_id: response.user_id.to_string(),
         device_id: response.device_id.to_string(),
     };
-    write_session(&dir, &stored)?;
-    SecretStore::new(dir.clone()).save(&SessionSecrets {
+    let tokens = SessionTokens {
         access_token: response.access_token.clone(),
         refresh_token: response.refresh_token.clone(),
-        store_passphrase: passphrase,
-    })?;
-
-    let info = SessionInfo {
-        user_id: stored.user_id.clone(),
-        device_id: stored.device_id.clone(),
-        homeserver,
     };
+    let dir = store_dir_path(&app, &homeserver, response.user_id.as_str())?;
+
+    // 3. The server answered: the old session can go, and its database has to
+    //    be closed before its directory is deleted.
+    let (_, previous_dir) = {
+        let mut inner = inner_of(&state)?;
+        stop_running(&mut inner)
+    };
+
+    // 4. This device replaces the stored one.
+    for stale in replaced_store_dirs(&dir, previous_dir.as_deref(), &stored.user_id) {
+        remove_session_store(&stale)?;
+    }
+
+    // 5. Fresh encrypted store, restored session, persisted metadata.
+    let client = create_session_store(&homeserver, &dir, &stored, tokens).await?;
+
     let feed = Arc::new(SyncFeed::default());
     let task = start_sync(client.clone(), feed.clone());
     let mut inner = inner_of(&state)?;
@@ -688,13 +889,25 @@ pub async fn backend_login(
     inner.sync_feed = Some(feed);
     inner.client = Some(client);
     inner.store_dir = Some(dir);
-    Ok(info)
+    Ok(SessionInfo {
+        user_id: stored.user_id.clone(),
+        device_id: stored.device_id.clone(),
+        homeserver,
+    })
 }
 
 /// Restores a persisted session (next app start) and starts the sync loop.
 /// `user` only serves to find the store directory (it is keyed by homeserver
 /// and user); the session itself comes from the files and secrets stored
 /// there. Any session that was running is stopped first.
+///
+/// A store that cannot be opened with the saved passphrase is unusable for
+/// good: every value in it is encrypted with a key derived from a passphrase
+/// nobody has any more. Such a session reports "stored session unusable, log
+/// in again" and its directory and secrets are deleted, so the next login
+/// starts from an empty directory instead of meeting the same store again.
+/// Other build failures (a network error during discovery, an unparsable URL)
+/// say nothing about the store and keep it.
 #[tauri::command]
 pub async fn backend_restore(
     app: AppHandle,
@@ -714,19 +927,23 @@ pub async fn backend_restore(
         stop_running(&mut inner);
     }
 
-    let client = build_client(&stored.homeserver, &dir, &secrets.store_passphrase).await?;
-    let session = MatrixSession {
-        meta: SessionMeta {
-            user_id: stored.user_id.parse().map_err(|e| format!("user id: {e}"))?,
-            device_id: matrix_sdk::ruma::OwnedDeviceId::from(stored.device_id.as_str()),
-        },
-        tokens: SessionTokens {
-            access_token: secrets.access_token.clone(),
-            refresh_token: secrets.refresh_token.clone(),
-        },
+    let client = match build_client(&stored.homeserver, &dir, &secrets.store_passphrase).await {
+        Ok(client) => client,
+        Err(error) if store_is_unusable(&error) => {
+            // The passphrase no longer matches the store: drop both halves.
+            remove_session_store(&dir)?;
+            return Err(format!("stored session unusable, log in again ({error})"));
+        }
+        Err(error) => return Err(format!("backend client build: {error}")),
     };
     client
-        .restore_session(session)
+        .restore_session(MatrixSession {
+            meta: session_meta_of(&stored)?,
+            tokens: SessionTokens {
+                access_token: secrets.access_token.clone(),
+                refresh_token: secrets.refresh_token.clone(),
+            },
+        })
         .await
         .map_err(|e| format!("restore: {e}"))?;
 
@@ -846,12 +1063,13 @@ pub async fn backend_logout(state: State<'_, BackendState>) -> Result<(), String
         stop_running(&mut inner)
     };
     if let Some(client) = client {
-        // Best effort: the local session is gone either way.
+        // Best effort: the local session is gone either way. The client goes
+        // out of scope here, so no sqlite file is still open when the
+        // directory below is deleted.
         let _ = client.matrix_auth().logout().await;
     }
     if let Some(dir) = dir {
-        SecretStore::new(dir.clone()).delete();
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_session_store(&dir)?;
     }
     Ok(())
 }
@@ -860,6 +1078,7 @@ pub async fn backend_logout(state: State<'_, BackendState>) -> Result<(), String
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::AtomicU32;
 
     // --- store directory naming -------------------------------------------------
 
@@ -888,6 +1107,185 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    // --- login request and session store lifecycle ---------------------------------
+
+    /// A unique, empty temporary directory.
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let slot = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("diddy-backend-{tag}-{}-{slot}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        dir
+    }
+
+    fn stored_session(user_id: &str, device_id: &str) -> StoredSession {
+        StoredSession {
+            homeserver: "https://matrix.org".to_owned(),
+            user_id: user_id.to_owned(),
+            device_id: device_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn password_login_request_carries_identifier_password_and_device_name() {
+        let request = password_login_request("alice", "s3cret", "Diddy test device");
+        // The server creates the device: no device id is preset. The store
+        // directory is keyed by the user id from the response instead.
+        assert!(request.device_id.is_none());
+        assert_eq!(request.initial_device_display_name.as_deref(), Some("Diddy test device"));
+        // Same identifier form as `MatrixAuth::login_username`: a typed
+        // localpart or a full user id, never a third-party id.
+        match &request.login_info {
+            LoginInfo::Password(password) => {
+                assert_eq!(password.password, "s3cret");
+                assert_eq!(
+                    password.identifier,
+                    Some(UserIdentifier::UserIdOrLocalpart("alice".to_owned()))
+                );
+            }
+            other => panic!("expected a password login, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replaced_store_dirs_covers_the_canonical_and_same_user_leftovers() {
+        let base = temp_dir("replaced");
+        let canonical = base.join("matrix_org__alice");
+        let typed = base.join("matrix_org__Ali");
+        let other_user = base.join("matrix_org__bob");
+        let empty = base.join("matrix_org__unknown");
+        for dir in [&canonical, &typed, &other_user, &empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_session(&canonical, &stored_session("@alice:example.com", "DEV1")).unwrap();
+        write_session(&typed, &stored_session("@alice:example.com", "DEV0")).unwrap();
+        write_session(&other_user, &stored_session("@bob:example.com", "DEV2")).unwrap();
+
+        // The canonical directory always goes (this login created a new
+        // device), and so does a leftover of the *same* user under the typed
+        // name — one user must not end up with two stores. Another user's
+        // store survives an account switch.
+        assert_eq!(
+            replaced_store_dirs(&canonical, Some(&typed), "@alice:example.com"),
+            vec![canonical.clone(), typed.clone()]
+        );
+        assert_eq!(
+            replaced_store_dirs(&canonical, Some(&other_user), "@alice:example.com"),
+            vec![canonical.clone()]
+        );
+        // A previous session that *is* the canonical directory is listed once.
+        assert_eq!(
+            replaced_store_dirs(&canonical, Some(&canonical), "@alice:example.com"),
+            vec![canonical.clone()]
+        );
+        // No previous session, and a leftover with no session.json.
+        assert_eq!(
+            replaced_store_dirs(&canonical, None, "@alice:example.com"),
+            vec![canonical.clone()]
+        );
+        assert_eq!(
+            replaced_store_dirs(&canonical, Some(&empty), "@alice:example.com"),
+            vec![canonical.clone()]
+        );
+
+        for dir in [&canonical, &typed, &other_user, &empty] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_session_store_deletes_the_directory_and_the_secrets() {
+        let dir = temp_dir("cleanup");
+        std::fs::write(dir.join("matrix-sdk-state.sqlite3"), b"store").unwrap();
+        write_session(&dir, &stored_session("@alice:example.com", "DEV1")).unwrap();
+        let secrets = SecretStore::new(dir.clone());
+        secrets
+            .save(&SessionSecrets {
+                access_token: "tok".to_owned(),
+                refresh_token: None,
+                store_passphrase: "0123456789abcdef".repeat(4),
+            })
+            .expect("the secrets save");
+
+        remove_session_store(&dir).expect("a store directory can be removed");
+        assert!(!dir.exists(), "the directory is gone");
+        // The secrets went with it: the Keychain entry on macOS, the
+        // `secrets.json` file (which lived inside the removed directory)
+        // everywhere else.
+        assert_eq!(SecretStore::new(dir.clone()).load(), None);
+        // Removing a store that is not there is not an error.
+        remove_session_store(&dir).expect("a missing directory is fine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_store_tied_to_one_passphrase_cannot_be_opened_with_another() {
+        let dir = temp_dir("passphrase");
+        // Building a store writes a `cipher` row encrypted with the passphrase
+        // (`get_or_create_store_cipher`), so the store can only ever be opened
+        // with that same passphrase. This is the orphan store a failed login
+        // used to leave behind: its passphrase was never saved, so every later
+        // login for the user failed while building the client — forever.
+        drop(build_client("http://localhost:1", &dir, "passphrase-a")
+            .await
+            .expect("a fresh store builds"));
+
+        let error = build_client("http://localhost:1", &dir, "passphrase-b")
+            .await
+            .expect_err("a wrong passphrase cannot open the store");
+        assert!(
+            store_is_unusable(&error),
+            "a wrong passphrase is a store error, so the session is dropped: {error}"
+        );
+        // And it fails on the cipher, not on something incidental (a locked
+        // database would also be a `SqliteStore` error).
+        assert!(
+            error.to_string().contains("cipher"),
+            "the store cipher rejects the wrong passphrase: {error}"
+        );
+
+        // The store is not corrupt: the right passphrase still opens it.
+        drop(
+            build_client("http://localhost:1", &dir, "passphrase-a")
+                .await
+                .expect("the right passphrase opens the store"),
+        );
+
+        // Removing the store makes the directory usable from scratch again.
+        remove_session_store(&dir).expect("the store is removed");
+        assert!(!dir.exists());
+        drop(
+            build_client("http://localhost:1", &dir, "passphrase-c")
+                .await
+                .expect("a fresh store builds"),
+        );
+        remove_session_store(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_build_failure_that_is_not_the_store_keeps_the_session() {
+        // An unparsable homeserver URL fails the build as well, but says
+        // nothing about the store: `backend_restore` must keep it.
+        let error = client_builder("not a url").build().await.unwrap_err();
+        assert!(!store_is_unusable(&error), "a bad URL is not a store problem: {error}");
+    }
+
+    #[tokio::test]
+    async fn the_login_client_has_no_store_and_writes_nothing() {
+        let dir = temp_dir("login-client");
+        // A client without a sqlite store creates no files — that is what keeps
+        // a failed login from leaving an encrypted store behind.
+        drop(build_login_client("http://localhost:1").await.expect("builds without network"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a storeless client writes nothing");
+        // The persistent client on the very same directory does write its
+        // stores: the difference the login flow relies on.
+        drop(build_client("http://localhost:1", &dir, "passphrase").await.expect("a store builds"));
+        assert!(std::fs::read_dir(&dir).unwrap().count() > 0, "the sqlite stores appear");
+        remove_session_store(&dir).unwrap();
     }
 
     // --- join `via` selection ----------------------------------------------------
@@ -1136,9 +1534,7 @@ mod tests {
 
     #[test]
     fn secrets_file_roundtrip_and_removal() {
-        let dir = std::env::temp_dir().join(format!("diddy-secrets-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("secrets");
         let store = SecretStore::new(dir.clone());
         assert_eq!(store.load(), None);
 

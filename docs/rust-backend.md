@@ -50,6 +50,12 @@ und UI-Rendering bleiben unverändert.
   `backend_login`, `backend_restore`, `backend_whoami`, `backend_rooms`,
   `backend_room_messages`, `backend_send_message`, `backend_join`,
   `backend_leave`, `backend_logout` sowie `backend_wait_sync`.
+- **Login-Reihenfolge**: `backend_login` schickt die Passwort-Anfrage zuerst als
+  reine Ruma-HTTP-Anfrage (`session::login::v3::Request` über `client.send(...)`)
+  an einen Client **ohne** SQLite-Store — keine Session, keine Krypto, keine
+  Datei. Erst danach, mit der kanonischen Benutzer-ID aus der Antwort, wird das
+  Store-Verzeichnis gebildet, der alte Store gelöscht und der permanente
+  verschlüsselte Client gebaut. Details und SDK-Belege: Finding 9.
 - Sync-Deltas laufen über eine Queue (`SyncFeed`) und `backend_wait_sync` —
   bewusst **kein** Tauri-Event-Plugin: Der Frontend-Vertrag ist damit ein
   normaler `invoke`-Aufruf, den die Electron-Shell (`electron/preload.cjs`)
@@ -81,6 +87,9 @@ und UI-Rendering bleiben unverändert.
    eingegebenem Benutzernamen keyt und nach erfolgreichem Login auf die vom
    Server gelieferte ID umkeyt (falls sie abweicht). `backend_restore`
    braucht daher die Benutzer-ID (TS-Brücke angepasst).
+   *Vom zweiten Review-Durchlauf überarbeitet — siehe Finding 9: es wird nur
+   noch nach kanonischer Benutzer-ID keyt, das nachträgliche Umkeytieren per
+   `move_store_dir` ist entfallen.*
 4. **`backend_logout`** löscht `session.json`, die Secrets und das
    komplette Store-Verzeichnis — ein späteres Restore kann kein totes Token
    mehr wiederverwenden.
@@ -100,6 +109,79 @@ und UI-Rendering bleiben unverändert.
 8. **`backend_join`** setzt `via` richtig: bei Aliases der eigene Server,
    bei Raum-IDs der Server aus der Raum-ID (bzw. keiner, wenn die ID keinen
    hat) — nie blind der eigene Server.
+
+### Review-Findings, zweiter Durchlauf (behoben)
+
+9. **`backend_login` baute den permanenten Client *vor* dem Login** — high.
+   Das Store-Verzeichnis wurde mit einer **neuen** Zufalls-Passphrase unter
+   `store_dir(homeserver, tipper Name)` erzeugt und der Client darauf gebaut;
+   gefragt wurde erst danach. Folgen:
+
+   a) ein falsches Passwort (oder jeder andere Login-Fehler) liess einen
+      SQLite-Store zurück, dessen Passphrase nie gespeichert wurde. Jeder
+      spätere Login für diesen Benutzer öffnete denselben Store mit einer
+      weiteren neuen Passphrase und scheiterte für immer an `build_client` —
+      der Store lässt sich nur mit der Passphrase öffnen, mit der seine
+      `cipher`-Zeile verschlüsselt wurde;
+   b) ein erneuter Login ohne vorherigen Logout stiess auf dieselbe
+      Passphrase-Abweichung; und selbst bei passender Passphrase gehörte der
+      Krypto-Store der **alten** Device-ID, während der Login eine **neue**
+      erzeugt;
+   c) `move_store_dir` benannte das Verzeichnis um, während der Client die
+      SQLite-Dateien noch offen hatte (WAL/SHM, spätere Öffnungen über den
+      alten Pfad);
+   d) `stop_running` lief **vor** dem erfolgreichen Login: ein fehlgeschlagener
+      Login beendete eine gesunde Session.
+
+   **Fix — der Login ist eine Anfrage ohne Store-Nebenwirkungen.**
+   `password_login` baut einen Client **ohne** `.sqlite_store()` und schickt den
+   Ruma-`session::login::v3::Request` über `client.send(...)`. Verifiziert in
+   matrix-sdk 0.16.1 (Quelltexte unter `~/.cargo/registry`):
+
+   | Behauptung | Beleg |
+   |---|---|
+   | Ohne `.sqlite_store()` sind alle Stores In-Memory, es entsteht keine Datei und keine `cipher`-Zeile | `matrix-sdk-base-0.16.1/src/store/mod.rs`, `StoreConfig::new` (State/Crypto/EventCache/Media = `MemoryStore`); `matrix-sdk-0.16.1/src/client/builder/mod.rs`, `ClientBuilder::new` nutzt genau diese Config |
+   | Die Passphrase bindet den Store über eine `cipher`-Zeile im DB-File | `matrix-sdk-sqlite-0.16.1/src/utils.rs`, `get_or_create_store_cipher`: existiert die Zeile, wird `StoreCipher::import(passphrase, …)` versucht — falsche Passphrase ⇒ `OpenStoreError::InitCipher` beim Öffnen |
+   | `client.send(...)` macht nur den HTTP-Aufruf | `matrix-sdk-0.16.1/src/client/mod.rs`, `send_inner`: liest das Access-Token aus dem In-Memory-Auth-Kontext und sendet; sonst nur `set_access_token_expired` bei `M_UNKNOWN_TOKEN` |
+   | Es entsteht kein `OlmMachine` | `matrix-sdk-base-0.16.1/src/client.rs`: `BaseClient::new` lässt `olm_machine: Arc<RwLock<Option<OlmMachine>>>` auf `None`; gefüllt wird es nur in `activate` → `regenerate_olm`, und `activate` wird von `send` nie aufgerufen |
+   | Keine Schlüssel, kein Cross-Signing, kein Backup, keine Recovery | `matrix-sdk-0.16.1/src/encryption/mod.rs`, `spawn_initialization_task` (Bootstrap von Cross-Signing, `backups().setup_and_resume()`, `recovery().setup()`) wird nur aus `MatrixAuth::set_session` gestartet (`src/authentication/matrix/mod.rs`) — und das wird nur von `receive_login_response` (der Teil von `login_username().send()` **nach** `client.send`) und von `restore_session` aufgerufen |
+
+   **Neue Reihenfolge in `backend_login`:**
+   1. `password_login` — Anfrage ohne Store, ohne Session, ohne Krypto.
+   2. Aus `user_id`/`device_id` der Antwort das endgültige Verzeichnis bilden
+      (Homeserver + **kanonische** Benutzer-ID, nie der tippte Name).
+   3. **Erst jetzt** `stop_running`: alter Sync-Task abgebrochen, alter Client
+      verworfen — damit ist die SQLite-Datei zu, bevor ihr Verzeichnis weg ist.
+   4. `replaced_store_dirs` + `remove_session_store`: alle alten Store-Verzeichnisse
+      dieses Benutzers löschen (das Gerät ist ersetzt), je mit Keychain-Eintrag
+      bzw. `secrets.json`. Ein Verzeichnis eines **anderen** Benutzers bleibt
+      (Kontowechsel löscht die Daten des anderen nicht); ein Server-Logout des
+      alten Geräts ist nicht nötig.
+   5. Verzeichnis neu anlegen (`create_session_store`), neue Passphrase,
+      permanenten Client bauen, `restore_session` mit den neuen Tokens, dann
+      `session.json` + Secrets schreiben, Sync starten.
+   6. Scheitert ein Schritt ab (4), werden Verzeichnis **und** Secrets wieder
+      gelöscht — ein verwaister verschlüsselter Store bleibt nie übrig.
+
+   `move_store_dir` ist entfallen; Verzeichnisse werden nur noch nach
+   kanonischer Benutzer-ID (plus Homeserver) keyt.
+
+   *Bekannte Differenz:* Früher lief der Login über
+   `matrix_auth().login_username()`, womit die SDK das Passwort als UI-Auth-Daten
+   an den Cross-Signing-Bootstrap weitergab. Jetzt läuft er über
+   `restore_session`, das diese Daten nicht hat
+   (`MatrixAuth::restore_session` setzt `login_info` fest auf `None`) — wie
+   schon `backend_restore` beim App-Start. Gegen einen echten Server ist das
+   noch nicht geprüft; falls Synapse UI-Auth für Cross-Signing-Keys verlangt,
+   muss die Passwort-UI-Auth später wieder eingebaut werden.
+
+10. **`backend_restore`** liess einen nicht öffnbaren Store stehen und meldete
+    nur den Rohfehler. Lässt sich der Store mit der gespeicherten Passphrase
+    nicht öffnen, meldet es jetzt klar `stored session unusable, log in again`
+    und löscht Verzeichnis + Secrets (`store_is_unusable`:
+    `ClientBuildError::SqliteStore`, also genau das Öffnen des Stores). Jeder
+    andere Build-Fehler — Netzwerk bei der Discovery, unparsbare URL — sagt
+    nichts über den Store aus und lässt die Session unberührt.
 
 ## Plattformen — wichtigstes Finding
 
@@ -132,10 +214,13 @@ und UI-Rendering bleiben unverändert.
 
 ## Status und Offene Punkte
 
-- `cargo check --lib --tests` und `cargo test --lib backend::` grün (17
+- `cargo check --lib --tests` und `cargo test --lib backend::` grün (23
   Unit-Tests: Store-Verzeichnis-Namen, Feed-Queue/Stop/Timeout,
   Zusammenfassungs-Reihenfolge, Auth-Fehlerkennung, Secrets-Datei,
-  Join-`via`); `tsc` und `npm test` grün (1044 Tests).
+  Join-`via`, Login-Request, Store-Aufräumen und — als Regression auf
+  Finding 9 — ein Store, der sich nur mit seiner eigenen Passphrase öffnen
+  lässt); `tsc` und `npm test` grün (1044 Tests), `electron` `npm test`
+  grün (125 Tests).
 - **Nicht gegen einen echten Server getestet** (keine Synapse-Instanz in der
   Build-Umgebung). Erster Schritt bei Fortsetzung: die Kommandos gegen einen
   Homeserver als Integration-Testbett durchspielen.
