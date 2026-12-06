@@ -1,0 +1,15 @@
+[package]
+name = "matrix-crypto-bench"
+version = "0.1.0"
+edition = "2021"
+
+# Nativer OlmMachine-Durchsatz (matrix-sdk-crypto), wie Diddy ihn in Stufe 1
+# über matrix-rust-sdk nutzt. Gleicher Zwei-Geräte-Flow ohne Server wie
+# perf/bench-wasm.mjs. Eigenes Crate mit eigener Lockfile (wie vodo-bench):
+# Workspace-Mitglieder müssten unterhalb der src-tauri-Wurzel liegen.
+[dependencies]
+# Dieselbe Versionslinie wie das Backend (matrix-sdk 0.16.1 -> matrix-sdk-crypto 0.16.1).
+matrix-sdk-crypto = "0.16.1"
+ruma = { version = "0.14", features = ["client-api-c"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

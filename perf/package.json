@@ -1,0 +1,9 @@
+{
+  "name": "diddy-perf",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Benchmarks for the Rust backend (docs/rust-backend.md, perf/README.md)",
+  "dependencies": {
+    "@matrix-org/matrix-sdk-crypto-wasm": "^18.3.1"
+  }
+}
