@@ -89,16 +89,20 @@ export function ThreadDrawer({ room, rootId }: ThreadDrawerProps) {
   const [sendError, setSendError] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // new events of the room (replies, edits, decrypted messages) refresh the view
+  // new events of the room (replies, edits, decrypted messages) refresh the view.
+  // Event.decrypted is re-emitted client-wide; only this room's events should refresh.
   useEffect(() => {
     const refresh = () => setVersion((v) => v + 1);
+    const refreshDecrypted = (ev: MatrixEvent) => {
+      if (ev.getRoomId() === room.roomId) refresh();
+    };
     room.on(RoomEvent.Timeline, refresh);
     room.on(RoomEvent.Redaction, refresh);
-    mx.on('Event.decrypted' as any, refresh);
+    mx.on('Event.decrypted' as any, refreshDecrypted);
     return () => {
       room.off(RoomEvent.Timeline, refresh);
       room.off(RoomEvent.Redaction, refresh);
-      mx.off('Event.decrypted' as any, refresh);
+      mx.off('Event.decrypted' as any, refreshDecrypted);
     };
   }, [mx, room]);
 

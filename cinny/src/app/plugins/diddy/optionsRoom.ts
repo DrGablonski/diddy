@@ -433,13 +433,15 @@ export const joinOptionsRoomOfSpace = async (mx: MatrixClient, spaceId: string):
   for (let page = 0; page < MAX_PAGES; page += 1) {
     // eslint-disable-next-line no-await-in-loop
     const hierarchy = await getHierarchyPage(mx, spaceId, fromToken);
+    // Read after each await so the scan sees exclusions saved while the page was loading.
+    const left = new Set(getLeftRoomIds());
     space = space ?? hierarchy.rooms.find((r) => r.room_id === spaceId);
     const candidate = hierarchy.rooms.find((r) => {
       if (r.room_id === spaceId) return false;
       if (!(r.name === OPTIONS_ROOM_NAME || (r.topic ?? '').includes(TOPIC_TAG))) return false;
       const membership = mx.getRoom(r.room_id)?.getMyMembership();
       if (membership === 'join' || membership === 'ban') return false;
-      if (wasLeftOnPurpose(r.room_id)) return false;
+      if (left.has(r.room_id)) return false;
       return true;
     });
     if (candidate) {
@@ -465,12 +467,14 @@ export const joinOptionsRoomOfSpace = async (mx: MatrixClient, spaceId: string):
  * Never changes a room's settings. Returns how many rooms were connected.
  */
 export const connectMarkedRooms = (mx: MatrixClient): number => {
+  // Read once per scan so exclusions from another tab apply before its storage event arrives.
+  const left = new Set(getLeftRoomIds());
   let connected = 0;
   mx.getRooms().forEach((room) => {
     if (room.getMyMembership() !== 'join' || room.isSpaceRoom() || isOptionsRoom(room)) return;
     // the room's state is not loaded yet: a marker could still be missing only here
     if (!room.currentState.getStateEvents(EventType.RoomPowerLevels, '')) return;
-    if (wasLeftOnPurpose(room.roomId)) return;
+    if (left.has(room.roomId)) return;
     const name = room.currentState.getStateEvents(EventType.RoomName, '')?.getContent()?.name;
     const topic = room.currentState.getStateEvents(EventType.RoomTopic, '')?.getContent()?.topic;
     const named = typeof name === 'string' && name.trim().toLowerCase() === OPTIONS_ROOM_NAME.toLowerCase();

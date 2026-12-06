@@ -181,13 +181,6 @@ export const useBindRoomToUnreadAtom = (mx: MatrixClient, unreadAtom: typeof roo
   const setUnreadAtom = useSetAtom(unreadAtom);
   const roomsNotificationPreferences = useRoomsNotificationPreferencesContext();
 
-  useEffect(() => {
-    setUnreadAtom({
-      type: 'RESET',
-      unreadInfos: getUnreadInfos(mx),
-    });
-  }, [mx, setUnreadAtom]);
-
   useSyncState(
     mx,
     useCallback(
@@ -268,6 +261,8 @@ export const useBindRoomToUnreadAtom = (mx: MatrixClient, unreadAtom: typeof roo
     };
   }, [mx, setUnreadAtom]);
 
+  // Also the initial RESET on mount: this effect's deps are a superset of a mount-only effect's,
+  // and RESET is idempotent, so running it once here saves a full getUnreadInfos pass at startup.
   useEffect(() => {
     setUnreadAtom({
       type: 'RESET',
