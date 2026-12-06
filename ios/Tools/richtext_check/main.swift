@@ -230,6 +230,28 @@ do {
     check(LinkPreviewData(json: "{\"og:title\":\"   \"}") == nil, "blank title is none")
 }
 
+// MARK: X post previews
+
+do {
+    let id = "2129500561070526734"
+    check(XPost.id(in: "https://x.com/studio/status/\(id)?s=20") == id, "X status links ignore share parameters")
+    check(XPost.id(in: "https://twitter.com/i/web/status/\(id)") == id, "Twitter status alias")
+    check(XPost.id(in: "https://fxtwitter.com/studio/status/\(id)/video/1") == id, "FxTwitter media link")
+    check(XPost.id(in: "https://x.com.example/studio/status/\(id)") == nil, "unrelated host")
+    let json = """
+    {"code":200,"tweet":{"id":"\(id)","text":"First line\\nSecond line","author":{"screen_name":"studio"},
+    "media":{"photos":[{"type":"photo","url":"https://pbs.twimg.com/media/frame.jpg","altText":"A greenhouse"},
+    {"type":"photo","url":"https://pbs.twimg.com.example/image.jpg"}]},
+    "quote":{"id":"124","text":"The original clip","author":{"screen_name":"garden"},
+    "media":{"all":[{"type":"video","url":"https://video.twimg.com/clip.mp4"}]}}}}
+    """
+    let post = XPost.parse(Data(json.utf8), requestedID: id)
+    check(post?.content.text == "First line\nSecond line", "post text keeps line breaks")
+    check(post?.content.media.count == 1 && post?.content.media.first?.alt == "A greenhouse", "approved photo hosting and alt text")
+    check(post?.quote?.media.first?.video == true, "quoted post keeps the video")
+    check(XPost.parse(Data(json.utf8), requestedID: "125") == nil, "different post rejected")
+}
+
 // MARK: Locations and sizes
 
 do {

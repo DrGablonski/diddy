@@ -1081,6 +1081,10 @@
     "pickerCancel": "Cancel"
   },
   "common": {
+    "xPost": {
+      "quotedPost": "Quoted post",
+      "playVideo": "Play video"
+    },
     "accountDataEditor": {
       "accountData": "Account Data",
       "save": "Save",

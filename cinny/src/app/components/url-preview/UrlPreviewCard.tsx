@@ -17,7 +17,9 @@ import { ImageViewer } from '../image-viewer';
 import { onEnterOrSpace } from '../../utils/keyboard';
 import { useOptionalRoom } from '../../hooks/useRoom';
 import { LinkMeta, displayHost, isImageLink, metaFromServer } from '../../plugins/linkEmbeds';
-import { canFetchLinks, fetchLinkMeta } from '../../plugins/linkEmbedFetch';
+import { canFetchLinks, fetchLinkMeta, fetchXPost } from '../../plugins/linkEmbedFetch';
+import { XPost } from '../../plugins/xPost';
+import { XPostPreview } from './XPostPreview';
 
 const linkStyles = { color: color.Success.Main };
 
@@ -60,7 +62,9 @@ const useLinkMeta = (url: string, ts: number) => {
   const room = useOptionalRoom();
   const encrypted = room?.hasEncryptionStateEvent() ?? false;
   return useAsyncCallback(
-    useCallback(async (): Promise<LinkMeta | undefined> => {
+    useCallback(async (): Promise<LinkMeta | { post: XPost } | undefined> => {
+      const post = await fetchXPost(url);
+      if (post) return { post };
       if (!encrypted) {
         try {
           const fromServer = metaFromServer(
@@ -176,16 +180,16 @@ const LinkCard = as<'div', { url: string; ts: number }>(({ url, ts, style, ...pr
     );
   };
 
-  const accent =
-    previewStatus.status === AsyncStatus.Success ? previewStatus.data?.color : undefined;
+  const data = previewStatus.status === AsyncStatus.Success ? previewStatus.data : undefined;
+  const accent = data && !('post' in data) ? data.color : undefined;
   return (
     <UrlPreview
       {...props}
       style={accent ? { ...style, borderLeftColor: accent } : style}
       ref={ref}
     >
-      {previewStatus.status === AsyncStatus.Success && previewStatus.data ? (
-        renderContent(previewStatus.data)
+      {data ? (
+        'post' in data ? <XPostPreview post={data.post} /> : renderContent(data)
       ) : (
         <Box
           ref={probeRef}

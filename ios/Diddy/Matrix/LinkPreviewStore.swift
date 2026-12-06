@@ -2,6 +2,11 @@ import Foundation
 import MatrixRustSDK
 import UIKit
 
+enum MessageLinkPreview {
+    case page(LinkPreviewData)
+    case post(XPost)
+}
+
 /// Link cards like the desktop's `UrlPreviewCard` (#197):
 /// - chats without encryption ask the homeserver (`/_matrix/client/v1/media/preview_url`, which
 ///   the SDK asks with the account's access token); when it has nothing, the app reads the page;
@@ -12,7 +17,7 @@ actor LinkPreviewStore {
     static let shared = LinkPreviewStore()
 
     private enum Outcome {
-        case found(LinkPreviewData)
+        case found(MessageLinkPreview)
         /// The answer came, but there is nothing to show for this link.
         case empty
         case failed
@@ -23,7 +28,7 @@ actor LinkPreviewStore {
     private static let maxAnswers = 300
 
     /// Nil when there is nothing to show for the link.
-    func preview(for url: String, accountId: String, client: Client, encrypted: Bool = false) async -> LinkPreviewData? {
+    func preview(for url: String, accountId: String, client: Client, encrypted: Bool = false) async -> MessageLinkPreview? {
         let key = "\(accountId)|\(encrypted ? "local" : "server")|\(url)"
         let outcome: Outcome
         if let known = answers[key] {
@@ -32,15 +37,18 @@ actor LinkPreviewStore {
             outcome = await running.value
         } else {
             let task = Task<Outcome, Never> {
+                if let id = XPost.id(in: url), let post = await LinkPageFetcher.post(id: id) {
+                    return .found(.post(post))
+                }
                 if !encrypted {
                     // `ts` is deprecated since Matrix 1.11 and left out.
                     if let json = try? await client.getUrlPreview(url: url, ts: nil),
                        let data = LinkPreviewData(json: json) {
-                        return Outcome.found(data)
+                        return .found(.page(data))
                     }
                 }
                 return await LinkPageFetcher.meta(for: url)
-                    .map { $0.map(Outcome.found) ?? Outcome.empty } ?? Outcome.failed
+                    .map { $0.map { .found(.page($0)) } ?? .empty } ?? .failed
             }
             inFlight[key] = task
             outcome = await task.value
@@ -68,7 +76,8 @@ enum LinkPageFetcher {
     private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            let allowed = request.url.map { LinkEmbedRules.isFetchable($0.absoluteString) } ?? false
+            let allowed = task.originalRequest?.url?.host != "api.fxtwitter.com"
+                && (request.url.map { LinkEmbedRules.isFetchable($0.absoluteString) } ?? false)
             completionHandler(allowed ? request : nil)
         }
     }
@@ -83,6 +92,17 @@ enum LinkPageFetcher {
         ]
         return URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
     }()
+
+    static func post(id: String) async -> XPost? {
+        guard let target = URL(string: "https://api.fxtwitter.com/status/\(id)") else { return nil }
+        var request = URLRequest(url: target, timeoutInterval: 6)
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await limitedData(for: request, limit: maxPageBytes, stopAtHead: false),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              data.count < maxPageBytes else { return nil }
+        return XPost.parse(data, requestedID: id)
+    }
 
     /// `nil` when the page could not be read, `.some(nil)` when it has nothing for a card.
     static func meta(for url: String) async -> LinkPreviewData?? {
@@ -107,13 +127,13 @@ enum LinkPageFetcher {
     }
 
     /// The start of a page up to `</head>`: the head holds the OpenGraph tags.
-    private static func limitedData(for request: URLRequest, limit: Int) async throws -> (Data, URLResponse) {
+    private static func limitedData(for request: URLRequest, limit: Int, stopAtHead: Bool = true) async throws -> (Data, URLResponse) {
         let (bytes, response) = try await session.bytes(for: request)
         var data = Data()
         data.reserveCapacity(min(Int(max(response.expectedContentLength, 0)), limit))
         for try await byte in bytes {
             data.append(byte)
-            if data.count >= limit || (byte == UInt8(ascii: ">") && endsWithHeadTag(data)) { break }
+            if data.count >= limit || (stopAtHead && byte == UInt8(ascii: ">") && endsWithHeadTag(data)) { break }
         }
         return (data, response)
     }

@@ -43,6 +43,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -53,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -63,6 +65,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,9 +74,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import app.diddy.R
 import app.diddy.app.ChatSettings
 import app.diddy.app.VoiceWaveform
 import app.diddy.matrix.LinkEmbedRules
@@ -83,7 +91,9 @@ import app.diddy.matrix.LinkPreviewStore
 import app.diddy.matrix.LocationAttachment
 import app.diddy.matrix.MatrixAccount
 import app.diddy.matrix.MessageMediaSize
+import app.diddy.matrix.MessageLinkPreview
 import app.diddy.matrix.VideoAttachment
+import app.diddy.matrix.XPost
 import app.diddy.media.AudioAttachment
 import app.diddy.media.MediaLoader
 import app.diddy.media.MxcImage
@@ -369,9 +379,18 @@ private fun LinkPreviewCard(url: String, account: MatrixAccount, encrypted: Bool
         }
         return
     }
-    var data by remember(url) { mutableStateOf<LinkPreviewData?>(null) }
-    LaunchedEffect(url, encrypted) { data = LinkPreviewStore.preview(url, account.id, account.client, encrypted) }
-    val preview = data ?: return
+    var data by remember(url, account.id, encrypted) { mutableStateOf<MessageLinkPreview?>(null) }
+    LaunchedEffect(url, account.id, encrypted) { data = LinkPreviewStore.preview(url, account.id, account.client, encrypted) }
+    when (val preview = data) {
+        is MessageLinkPreview.Page -> WebPageCard(preview.data, url, account)
+        is MessageLinkPreview.Post -> XPostCard(preview.post)
+        null -> Unit
+    }
+}
+
+@Composable
+private fun WebPageCard(preview: LinkPreviewData, url: String, account: MatrixAccount) {
+    val uri = LocalUriHandler.current
     val stripe = diddyColor(preview.color?.lowercase()?.let { if (it.length == 4) "#" + it.drop(1).map { c -> "$c$c" }.joinToString("") else it }) ?: Theme.accent
     Row(
         Modifier.widthIn(max = 340.dp).clip(RoundedCornerShape(8.dp)).background(Theme.elevated).clickable { uri.openUri(url) }
@@ -392,6 +411,99 @@ private fun LinkPreviewCard(url: String, account: MatrixAccount, encrypted: Bool
                     bitmap?.let {
                         Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)))
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun XPostCard(post: XPost) {
+    val stripe = Theme.accent
+    Column(
+        Modifier.widthIn(max = 340.dp).fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .background(Theme.elevated).drawBehind { drawRect(stripe, size = Size(4.dp.toPx(), size.height)) }
+            .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text("X", fontSize = 12.sp, color = Theme.muted)
+        XPostBody(post.content)
+        post.quote?.let { quote ->
+            Column(
+                Modifier.fillMaxWidth().border(1.dp, Theme.muted.copy(alpha = 0.35f), RoundedCornerShape(6.dp)).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(stringResource(R.string.x_post_quoted), fontSize = 12.sp, color = Theme.muted)
+                XPostBody(quote)
+            }
+        }
+    }
+}
+
+@Composable
+private fun XPostBody(post: XPost.Content) {
+    val uri = LocalUriHandler.current
+    Row(Modifier.clickable { uri.openUri(post.link) }, verticalAlignment = Alignment.CenterVertically) {
+        Text(post.author, Modifier.weight(1f, fill = false), color = Theme.text, fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.width(6.dp))
+        Text("@${post.handle}", color = Theme.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (post.text.isNotEmpty()) Text(post.text, color = Theme.text, fontSize = 14.sp)
+    post.media.forEachIndexed { index, media ->
+        androidx.compose.runtime.key(index, media.url) {
+            if (media.video) {
+                XPostVideo(media)
+            } else {
+                var bitmap by remember(media.url) { mutableStateOf<Bitmap?>(null) }
+                LaunchedEffect(media.url) { bitmap = LinkPageFetcher.image(media.url) }
+                bitmap?.let {
+                    Image(it.asImageBitmap(), media.alt, contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth()
+                            .aspectRatio(MessageMediaSize.aspect(it.width.toDouble(), it.height.toDouble()).toFloat())
+                            .clip(RoundedCornerShape(6.dp)).clickable { uri.openUri(media.url) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun XPostVideo(media: XPost.Media) {
+    val context = LocalContext.current
+    var playing by remember(media.url) { mutableStateOf(false) }
+    var failed by remember(media.url) { mutableStateOf(false) }
+    var poster by remember(media.poster) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(media.poster) { poster = media.poster?.let { LinkPageFetcher.image(it) } }
+    val playLabel = stringResource(R.string.x_post_play_video)
+    Box(
+        Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)).background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            failed -> Text(stringResource(R.string.x_post_video_failed), color = Color.White, fontSize = 12.sp)
+            playing -> {
+                val player = remember(media.url) { ExoPlayer.Builder(context).build() }
+                DisposableEffect(player) {
+                    val listener = object : Player.Listener {
+                        override fun onPlayerError(error: PlaybackException) { failed = true }
+                    }
+                    player.addListener(listener)
+                    player.setMediaItem(MediaItem.fromUri(media.url))
+                    player.prepare()
+                    player.play()
+                    onDispose {
+                        player.removeListener(listener)
+                        player.release()
+                    }
+                }
+                LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause() }
+                AndroidView(factory = { PlayerView(it) }, update = { it.player = player }, modifier = Modifier.fillMaxSize())
+            }
+            else -> Box(Modifier.fillMaxSize().clickable(onClickLabel = playLabel) { playing = true }, contentAlignment = Alignment.Center) {
+                poster?.let { Image(it.asImageBitmap(), null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                Box(Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.72f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, playLabel, tint = Color.White, modifier = Modifier.size(28.dp))
                 }
             }
         }

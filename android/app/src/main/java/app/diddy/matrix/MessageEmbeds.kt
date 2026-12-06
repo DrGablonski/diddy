@@ -1,8 +1,81 @@
 package app.diddy.matrix
 
 import app.diddy.util.Json
+import app.diddy.util.arr
+import app.diddy.util.int
+import app.diddy.util.obj
 import app.diddy.util.str
 import java.net.URI
+
+data class XPost(val content: Content, val quote: Content?) {
+    data class Content(
+        val id: String,
+        val author: String,
+        val handle: String,
+        val text: String,
+        val media: List<Media>,
+    ) {
+        val link: String get() = "https://x.com/i/status/$id"
+    }
+
+    data class Media(val url: String, val video: Boolean, val poster: String? = null, val alt: String? = null)
+
+    companion object {
+        private val hosts = setOf("x.com", "twitter.com", "fxtwitter.com", "fixupx.com")
+        private val postPath = Regex("/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]{1,20})(?:/(?:photo|video)/[0-9]+)?/?")
+        private val postId = Regex("[0-9]{1,20}")
+        private val handle = Regex("[A-Za-z0-9_]{1,50}")
+
+        fun idIn(link: String): String? {
+            val url = runCatching { URI(link) }.getOrNull() ?: return null
+            val host = url.host?.lowercase()?.removePrefix("www.")?.removePrefix("mobile.")
+            if (url.scheme?.lowercase() !in listOf("https", "http") || host !in hosts ||
+                url.userInfo != null || url.port != -1) return null
+            return postPath.matchEntire(url.rawPath.orEmpty())?.groupValues?.get(1)
+        }
+
+        fun parse(json: String, requestedId: String): XPost? {
+            val response = Json.obj(json) ?: return null
+            val tweet = response["tweet"].obj() ?: return null
+            if (response["code"].int() != 200 || tweet["id"].str() != requestedId) return null
+            val content = parseContent(tweet) ?: return null
+            val quote = tweet["quote"].obj()?.let(::parseContent)
+            if (content.text.isEmpty() && content.media.isEmpty() && quote == null) return null
+            return XPost(content, quote)
+        }
+
+        private fun parseContent(tweet: Map<String, Any?>): Content? {
+            val id = tweet["id"].str()?.takeIf(postId::matches) ?: return null
+            val author = tweet["author"].obj() ?: return null
+            val screenName = author["screen_name"].str()?.takeIf(handle::matches) ?: return null
+            return Content(id, text(author["name"], 100).ifEmpty { screenName }, screenName, text(tweet["text"], 25000), parseMedia(tweet["media"]))
+        }
+
+        private fun parseMedia(value: Any?): List<Media> {
+            val media = value.obj() ?: return emptyList()
+            val entries = media["all"].arr() ?: (media["photos"].arr().orEmpty() + media["videos"].arr().orEmpty())
+            return entries.take(4).mapNotNull { entry ->
+                val item = entry.obj() ?: return@mapNotNull null
+                when (item["type"].str()) {
+                    "photo" -> mediaUrl(item["url"], "pbs.twimg.com")?.let { Media(it, video = false, alt = text(item["altText"], 1000)) }
+                    "video", "gif" -> mediaUrl(item["url"], "video.twimg.com")?.let { Media(it, video = true, poster = mediaUrl(item["thumbnail_url"], "pbs.twimg.com")) }
+                    else -> null
+                }
+            }
+        }
+
+        private fun text(value: Any?, limit: Int): String = value.str().orEmpty().trim().take(limit)
+
+        private fun mediaUrl(value: Any?, host: String): String? {
+            val link = value.str()?.takeIf { it.length <= 4096 } ?: return null
+            val url = runCatching { URI(link) }.getOrNull() ?: return null
+            return link.takeIf {
+                url.scheme.equals("https", ignoreCase = true) && url.host.equals(host, ignoreCase = true) &&
+                    url.port == -1 && url.userInfo == null
+            }
+        }
+    }
+}
 
 /** Link previews, locations and sticker sizes the way the desktop app shows them (ios MessageEmbeds.swift). */
 object LinkPreviewUrls {

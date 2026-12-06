@@ -1,5 +1,87 @@
 import Foundation
 
+struct XPost {
+    struct Content {
+        let id: String
+        let author: String
+        let handle: String
+        let text: String
+        let media: [Media]
+
+        var link: URL? { URL(string: "https://x.com/i/status/\(id)") }
+    }
+
+    struct Media {
+        let url: URL
+        let video: Bool
+        let poster: URL?
+        let alt: String?
+    }
+
+    let content: Content
+    let quote: Content?
+
+    static func id(in link: String) -> String? {
+        guard let url = URLComponents(string: link), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased().replacingOccurrences(of: #"^(www|mobile)\."#, with: "", options: .regularExpression),
+              ["x.com", "twitter.com", "fxtwitter.com", "fixupx.com"].contains(host),
+              let match = url.percentEncodedPath.range(
+                of: #"^/(?:[A-Za-z0-9_]+|i/web)/status/[0-9]{1,20}(?:/(?:photo|video)/[0-9]+)?/?$"#,
+                options: .regularExpression
+              ) else { return nil }
+        let path = url.percentEncodedPath[match]
+        return path.components(separatedBy: "/status/").last?.split(separator: "/").first.map(String.init)
+    }
+
+    static func parse(_ data: Data, requestedID: String) -> XPost? {
+        guard let response = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              response["code"] as? Int == 200, let tweet = response["tweet"] as? [String: Any],
+              let content = parseContent(tweet), content.id == requestedID else { return nil }
+        let quote = (tweet["quote"] as? [String: Any]).flatMap(parseContent)
+        guard !content.text.isEmpty || !content.media.isEmpty || quote != nil else { return nil }
+        return XPost(content: content, quote: quote)
+    }
+
+    private static func parseContent(_ tweet: [String: Any]) -> Content? {
+        guard let id = tweet["id"] as? String, id.range(of: #"^[0-9]{1,20}$"#, options: .regularExpression) != nil,
+              let author = tweet["author"] as? [String: Any], let handle = author["screen_name"] as? String,
+              handle.range(of: #"^[A-Za-z0-9_]{1,50}$"#, options: .regularExpression) != nil else { return nil }
+        let name = text(author["name"], limit: 100)
+        return Content(id: id, author: name.isEmpty ? handle : name, handle: handle,
+                       text: text(tweet["text"], limit: 25000), media: parseMedia(tweet["media"]))
+    }
+
+    private static func parseMedia(_ value: Any?) -> [Media] {
+        guard let media = value as? [String: Any] else { return [] }
+        let entries = (media["all"] as? [Any]) ?? ((media["photos"] as? [Any] ?? []) + (media["videos"] as? [Any] ?? []))
+        return entries.prefix(4).compactMap { entry in
+            guard let item = entry as? [String: Any], let type = item["type"] as? String else { return nil }
+            switch type {
+            case "photo":
+                guard let url = mediaURL(item["url"], host: "pbs.twimg.com") else { return nil }
+                return Media(url: url, video: false, poster: nil, alt: text(item["altText"], limit: 1000))
+            case "video", "gif":
+                guard let url = mediaURL(item["url"], host: "video.twimg.com") else { return nil }
+                return Media(url: url, video: true, poster: mediaURL(item["thumbnail_url"], host: "pbs.twimg.com"), alt: nil)
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static func text(_ value: Any?, limit: Int) -> String {
+        String((value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
+    }
+
+    private static func mediaURL(_ value: Any?, host: String) -> URL? {
+        guard let value = value as? String, value.utf8.count <= 4096,
+              let url = URLComponents(string: value), url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == host, url.port == nil, url.user == nil, url.password == nil else { return nil }
+        return url.url
+    }
+}
+
 /// Link previews, locations and sticker sizes the way the desktop app shows them. Foundation only,
 /// so `Tools/richtext_check` can test it.
 
