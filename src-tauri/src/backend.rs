@@ -380,13 +380,17 @@ async fn build_login_client(homeserver: &str) -> Result<Client, String> {
         .map_err(|e| format!("backend client build: {e}"))
 }
 
-/// True when a client build failed while **opening the sqlite store**: the
-/// store on disk cannot be used with the passphrase saved for it (a wrong or
-/// lost passphrase fails here as a store-cipher error). Every other build
-/// failure — a network error during discovery, an unparsable URL — says
-/// nothing about the store, so the session is kept.
+/// True only when the sqlite store on disk cannot be decrypted with the
+/// passphrase saved for it (`OpenStoreError::InitCipher`): then the store is
+/// useless and `backend_restore` deletes it. Every other failure — a full
+/// disk, a locked database, a pool or migration error, a network error during
+/// discovery, an unparsable URL — may be transient, and deleting the store
+/// would throw away the device's E2EE keys, so the session is kept.
 fn store_is_unusable(error: &ClientBuildError) -> bool {
-    matches!(error, ClientBuildError::SqliteStore(_))
+    matches!(
+        error,
+        ClientBuildError::SqliteStore(matrix_sdk_sqlite::OpenStoreError::InitCipher(_))
+    )
 }
 
 fn client_of(state: &BackendState) -> Result<Client, String> {

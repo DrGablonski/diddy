@@ -1269,6 +1269,7 @@ dependencies = [
  "block2",
  "keyring",
  "matrix-sdk",
+ "matrix-sdk-sqlite",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

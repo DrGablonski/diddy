@@ -178,10 +178,12 @@ und UI-Rendering bleiben unverändert.
 10. **`backend_restore`** liess einen nicht öffnbaren Store stehen und meldete
     nur den Rohfehler. Lässt sich der Store mit der gespeicherten Passphrase
     nicht öffnen, meldet es jetzt klar `stored session unusable, log in again`
-    und löscht Verzeichnis + Secrets (`store_is_unusable`:
-    `ClientBuildError::SqliteStore`, also genau das Öffnen des Stores). Jeder
-    andere Build-Fehler — Netzwerk bei der Discovery, unparsbare URL — sagt
-    nichts über den Store aus und lässt die Session unberührt.
+    und löscht Verzeichnis + Secrets. Gelöscht wird nur bei
+    `OpenStoreError::InitCipher` (Passphrase passt nicht zum Store,
+    `store_is_unusable`). Alle anderen Fehler — volle Platte, gesperrte
+    Datenbank, Pool-/Migrationsfehler, Netzwerk bei der Discovery,
+    unparsbare URL — können vorübergehend sein; dort bleibt die Session
+    stehen, sonst gingen die E2EE-Schlüssel des Geräts verloren.
 
 ## Plattformen — wichtigstes Finding
 
