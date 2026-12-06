@@ -121,7 +121,22 @@ const getLeftRoomIds = (): string[] => {
   }
 };
 
+// wasLeftOnPurpose runs for every joined room on every sync, join and space-child pass, so
+// reading and parsing localStorage each time was the bulk of that work (same as lightRoomCache
+// above). The set is kept in memory and dropped when it changes here or in another window.
+let leftRoomCache: Set<string> | undefined;
+const leftRoomSet = (): Set<string> => {
+  if (!leftRoomCache) leftRoomCache = new Set(getLeftRoomIds());
+  return leftRoomCache;
+};
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === null || e.key === LEFT_ROOMS_KEY) leftRoomCache = undefined;
+  });
+}
+
 const setLeftRoomIds = (ids: string[], share = true) => {
+  leftRoomCache = undefined;
   try {
     localStorage.setItem(LEFT_ROOMS_KEY, JSON.stringify(ids));
   } catch {
@@ -143,7 +158,7 @@ const forgetLeftOptionsRoom = (roomId: string): void => {
   if (ids.includes(roomId)) setLeftRoomIds(ids.filter((id) => id !== roomId), false);
 };
 
-export const wasLeftOnPurpose = (roomId: string): boolean => getLeftRoomIds().includes(roomId);
+export const wasLeftOnPurpose = (roomId: string): boolean => leftRoomSet().has(roomId);
 
 // --- the same lists on every device of the account (roomListSync.ts) ----------------------------
 

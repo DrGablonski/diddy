@@ -1,4 +1,9 @@
-import React, { KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect } from 'react';
+import React, {
+  KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+} from 'react';
 import { Editor } from 'slate';
 import { Avatar, Icon, Icons, MenuItem, Text } from 'folds';
 import { JoinRule, MatrixClient } from 'matrix-js-sdk';
@@ -81,7 +86,12 @@ export function RoomMentionAutocomplete({
   const mx = useMatrixClient();
   const mDirects = useAtomValue(mDirectAtom);
 
-  const allRooms = useAtomValue(allRoomsAtom).sort(factoryRoomIdByActivity(mx));
+  const rooms = useAtomValue(allRoomsAtom);
+  // Copy before sorting: .sort() on the atom's array would reorder it in place for every other
+  // reader. The copy is memoized because useAsyncSearch resets its result whenever the list gets
+  // a new identity; a fresh array per render would restart the search on every keystroke. The
+  // activity order is frozen while the autocomplete is open, which is fine for a short-lived menu.
+  const allRooms = useMemo(() => [...rooms].sort(factoryRoomIdByActivity(mx)), [rooms, mx]);
 
   const [result, search, resetSearch] = useAsyncSearch(
     allRooms,
