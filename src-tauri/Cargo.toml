@@ -35,6 +35,11 @@ tauri-plugin-dialog = "2.7.1"
 matrix-sdk = "0.16.1"
 # Only for `OpenStoreError` (not re-exported by matrix-sdk); same version as its dependency.
 matrix-sdk-sqlite = "0.16.1"
+# Store directory keys (backend.rs): sha256 over the normalised homeserver URL
+# and the canonical user id, so two accounts never share a store directory or
+# a Keychain entry. Both crates are already in the dependency tree.
+sha2 = "0.10"
+url = "2.5.8"
 
 [features]
 # by default Tauri runs in production mode

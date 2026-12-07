@@ -56,6 +56,12 @@ und UI-Rendering bleiben unverändert.
   Datei. Erst danach, mit der kanonischen Benutzer-ID aus der Antwort, wird das
   Store-Verzeichnis gebildet, der alte Store gelöscht und der permanente
   verschlüsselte Client gebaut. Details und SDK-Belege: Finding 9.
+- **Store-Keying**: ein Verzeichnis (und Keychain-Eintrag) pro
+  normalisiertem Homeserver + kanonischer voller Benutzer-ID, keyt über
+  `slug-Präfix-SHA-256-Hash` (Finding 11). **Lebenszyklus-Lock**: Login,
+  Restore und Logout serialisieren über ein `tokio::sync::Mutex` in
+  `BackendState`; `stop_running` awartet den Sync-Task, bevor ein Store
+  gelöscht oder wieder geöffnet wird (Finding 12).
 - Sync-Deltas laufen über eine Queue (`SyncFeed`) und `backend_wait_sync` —
   bewusst **kein** Tauri-Event-Plugin: Der Frontend-Vertrag ist damit ein
   normaler `invoke`-Aufruf, den die Electron-Shell (`electron/preload.cjs`)
@@ -185,6 +191,72 @@ und UI-Rendering bleiben unverändert.
     unparsbare URL — können vorübergehend sein; dort bleibt die Session
     stehen, sonst gingen die E2EE-Schlüssel des Geräts verloren.
 
+### Review-Findings, dritter Durchlauf (behoben)
+
+11. **Store-Key-Kollisionen** — high. Das Verzeichnis hiess
+    `slug(homeserver) + "__" + slug(localpart)`, und `slug` bildet jedes
+    nicht-alkumerische Zeichen auf `_` ab: `@alice-bob:hs` und `@alice_bob:hs`
+    (beide gültige Matrix-IDs) teilten sich also **ein** Verzeichnis **und ein**
+    Keychain-Eintrag (der über den Verzeichnisnamen keyt). Der Login des einen
+    Benchandelte den Store des anderen als denselben Account und löschte ihn
+    mit samt E2EE-Schlüsseln.
+
+    **Fix — Keying über kanonische Identität + Hash:**
+    - `normalize_homeserver`: Kleinbuchstaben für Schema und Host, Port nur
+      wenn explizit und nicht schematischer Default, kein Pfad/Query/Trailing
+      Slash; ein nackter Hostname bedeutet `https`.
+    - `canonical_user_id`: volle kanonische Benutzer-ID `@local:server` —
+      Localpart case-sensitiv (`@Alice:hs` ≠ `@alice:hs`), Servername
+      kleingeschrieben. Ein nackter Localpart (`alice`) ist **nicht** kanonisch
+      und wird abgelehnt.
+    - Verzeichnisname = lesbarer Slug-Präfix (nur Debugging) + SHA-256
+      (16 Bytes hex) über `"<normalisierte homeserver>\n<kanonische user id>"`
+      (`sha2`-Crate, war schon im Lockfile). Der Hash garantiert die
+      Eindeutigkeit; derselbe Name keyt auch den Keychain-Eintrag.
+    - `backend_restore` verlangt jetzt die **volle** Benutzer-ID und prüft,
+      dass die `session.json` am Pfad **genau** diese Benutzer-ID und diesen
+      Homeserver nennt — bei Abweichung ein Fehler, ohne dass etwas
+      angefasst wird. Der `InitCipher`-Löschpfad läuft erst nach dieser
+      Prüfung (inkl. Device-ID-Verifikation über `session_meta_of`).
+    - Der Login löscht ein Verzeichnis nur noch, wenn dessen `session.json`
+      dieselbe kanonische Benutzer-ID + denselben Homeserver nennt
+      (`session_matches`, `replaced_store_dirs`) — ein reiner Pfad-Treffer
+      löscht nie mehr.
+
+12. **Races im Session-Lebenszyklus** — high. Die `BackendInner`-`std::Mutex`
+    wurde zwischen `stop_running` und dem Installieren der neuen Session
+    freigegeben; Login löschte/erzeugte Stores und baute Clients ausserhalb
+    jedes Locks, Restore öffnete seinen Store ausserhalb, und Logout holte
+    Client+Verzeichnis, wartete auf den Server-Logout und löschte dann das
+    Verzeichnis — in der Zwischenzeit hatte ein neuer Login möglicherweise
+    schon einen Store an diesem Pfad erzeugt, den der Logout dann löschte.
+    Zudem stoppt `JoinHandle::abort()` den Sync-Task nicht sofort
+    (Cancellung erst an der nächsten Await-Stelle), also konnte der Store
+    noch in Gebrauch sein, während ihn jemand löschte/wieder öffnete.
+
+    **Fix — ein Lebenszyklus-Lock + Await vor jedem Store-Zugriff:**
+    - `BackendState` hat jetzt `lifecycle: tokio::sync::Mutex<()>`. Login,
+      Restore und Logout halten ihn für die **gesamte** Operation —
+      Verzeichnis-Löscherzeugung/-Löschung und Client-Bau inbegriffen.
+      Daten-Kommandos (rooms, messages, send, …) laufen weiter über den
+      günstigen `std::Mutex`-Snapshot.
+    - `stop_running` ist async: Task herausschnappen (std-Mutex nur bis dahin,
+      nie über einen `.await`), `abort()`, dann den JoinHandle **awaiten**
+      (Cancel-Fehler ignorieren) — erst dann ist der Store ruhig. Der alte
+      Client wird vor jeder Löschung verworfen.
+    - Logout löscht ausschliesslich das Verzeichnis, das er aus dem State
+      geholt hat; weil der Lebenszyklus-Lock bis zur Löschung gehalten wird,
+      kann sich ein paralleler Login nicht mehr einhängen.
+    - Regressionstests: `run_login`/`run_restore`/`run_logout` sind
+      auf Dateiebene testbar (Base-Pfad statt AppHandle, `LifecycleHooks` mit
+      `LogoutPause`-Gate). Ein Mini-Homeserver (`MockHomeserver`, ein
+      HTTP-Thread) beantwortet Login/`/versions`/`/sync`. Getestet werden:
+      ein pausierter Logout löscht den Store eines parallelen Logins nicht
+      und die Login-Session ist die aktive; überlappende Login/Restore-Aufrufe
+      enden mit genau einer aktiven Session und einem surviving Store;
+      Login/Restore/Logout eines Kontos lassen die Dateien des anderen
+      unberührt.
+
 ## Plattformen — wichtigstes Finding
 
 - `src-tauri` ist die Tauri-Shell und betrifft praktisch nur **macOS**.
@@ -214,28 +286,57 @@ und UI-Rendering bleiben unverändert.
   Token und Widget-Brücke funktionieren.
 - Auf Electron ändert sich nichts (matrix-js-sdk bleibt).
 
+### Manuelle Abnahme auf einem Mac — **noch nicht durchgeführt**
+
+Checkliste für einen echten Mac mit Homeserver (Store-Keying und
+Lebenszyklus-Lock sind nur Unit-Tests gegen einen Mini-Homeserver, nicht
+gegen Synapse und nicht im Keychain gegengeprüft):
+
+1. Mit Konto **A** einloggen (`backend_login`) und in einem
+   End-to-END-verschlüsselten Raum eine verschlüsselte Nachricht lesen
+   (`backend_rooms` + `backend_room_messages` — der Klartext muss da sein).
+2. Mit Konto **B** einloggen (Kontowechsel; A's Store-Verzeichnis muss
+   bestehen bleiben).
+3. App beenden und neu starten.
+4. **A** wiederherstellen (`backend_restore` mit A's voller Benutzer-ID
+   `@local:server` — nicht mit dem bloßen Localpart).
+5. Die verschlüsselte Nachricht aus Schritt 1 muss **noch lesbar** sein
+   (E2EE-Schlüssel haben den Neustart überlebt).
+6. **B** ausloggen (`backend_logout`).
+7. **A** muss weiterhin wiederherstellbar sein (Neustart + Restore,
+   Nachricht aus Schritt 5 lesbar) — B's Logout darf A's Store nicht
+   angefasst haben.
+
 ## Status und Offene Punkte
 
-- `cargo check --lib --tests` und `cargo test --lib backend::` grün (23
-  Unit-Tests: Store-Verzeichnis-Namen, Feed-Queue/Stop/Timeout,
+- `cargo check --lib --tests` und `cargo test --lib backend::` grün (32
+  Unit-Tests: Store-Keying (Normalisierung, kanonische IDs,
+  Kollisions-freiheit), Feed-Queue/Stop/Timeout,
   Zusammenfassungs-Reihenfolge, Auth-Fehlerkennung, Secrets-Datei,
-  Join-`via`, Login-Request, Store-Aufräumen und — als Regression auf
-  Finding 9 — ein Store, der sich nur mit seiner eigenen Passphrase öffnen
-  lässt); `tsc` und `npm test` grün (1044 Tests), `electron` `npm test`
-  grün (125 Tests).
+  Join-`via`, Login-Request, Store-Aufräumen, Restore-Verifikation,
+  `stop_running` mit Task-Await — und als Regressionen auf Finding 9/11/12:
+  ein Store, der sich nur mit seiner eigenen Passphrase öffnen lässt,
+  der pausierte Logout gegen einen parallelen Login, überlappende
+  Login/Restore-Aufrufe und Konto-Isolation, alles gegen den
+  `MockHomeserver`); `tsc` und `npm test` grün, `electron` `npm test` grün.
 - **Nicht gegen einen echten Server getestet** (keine Synapse-Instanz in der
-  Build-Umgebung). Erster Schritt bei Fortsetzung: die Kommandos gegen einen
-  Homeserver als Integration-Testbett durchspielen.
+  Build-Umgebung); die Checkliste oben ist deshalb offen. Erster Schritt bei
+  Fortsetzung: die Kommandos gegen einen Homeserver als
+  Integration-Testbett durchspielen.
 - Keychain-Zugriff (macOS) und das Nicht-macOS-Secrets-Fallback-Verhalten
   sind nur durch Unit-Tests bzw. Code-Pfade abgesichert, nicht auf einem
   echten Mac/Linux-Desktop gegengeprüft.
+- Alte Store-Verzeichnisse (Schlüsselung `slug(homeserver)__slug(localpart)`)
+  werden nicht migriert: der nächste Login erzeugt das Hash-Verzeichnis neu.
+  Stufe 1 ohne Nutzerdaten, deshalb bewusst keine Migration.
 - Nicht enthalten (ab Stufe 2): UI-Facade, Medien-Upload/-Download,
   To-Device für Calls, Lesebestätigungen/Tippen, Mitgliederlisten,
   Pagination über `limit` hinaus, Entscheidung Long-Polling vs. Sliding Sync,
   Fehler-UX.
 - Zusatzabhängigkeiten: `matrix-sdk 0.16.1`, `tokio` (time/sync/macros/rt),
-  `rand` (Store-Passphrase) und `keyring` (nur macOS, `apple-native`) —
-  längere Builds und eine grössere Binärdatei; Nutzen nur auf macOS.
+  `rand` (Store-Passphrase), `keyring` (nur macOS, `apple-native`), `sha2`
+  und `url` (Store-Key-Hash/-Normalisierung; beide schon im Abhängigkeitsbaum)
+  — längere Builds und eine grössere Binärdatei; Nutzen nur auf macOS.
 
 ## Empfehlung
 

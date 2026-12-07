@@ -49,9 +49,14 @@ export const backendLogin = (
   invoke('backend_login', { homeserver, user, password, deviceName });
 
 /**
- * Restores the session saved by an earlier `backendLogin` (app start). `user`
- * is the user id of that session; the backend stores one session per
- * homeserver and user, so it needs the user to find the store directory.
+ * Restores the session saved by an earlier `backendLogin` (app start).
+ * `user` must be the **full canonical user id** (`@local:server`) of that
+ * session — a bare localpart is rejected, because the backend keys its store
+ * directories (and Keychain entries) by the full id and cannot resolve an
+ * unambiguous one from a localpart alone. The backend verifies that the saved
+ * `session.json` names exactly this user id and homeserver before it touches
+ * anything, and rejects on a mismatch; one session lives per homeserver and
+ * user. `backendLogin` resolves to the user id to store for this call.
  */
 export const backendRestore = (homeserver: string, user: string): Promise<BackendSession> =>
   invoke('backend_restore', { homeserver, user });
