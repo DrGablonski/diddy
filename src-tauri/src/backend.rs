@@ -1029,6 +1029,18 @@ async fn run_login(
     };
     let dir = store_dir_at(base, &homeserver, &user_id)?;
 
+    // A directory at this path whose session.json does not prove this
+    // account (corrupt or foreign) is never reused or deleted: opening it with
+    // a fresh passphrase would fail and the cleanup would delete it. Refuse
+    // before anything — the running session included — is touched.
+    if dir.exists() && !session_matches(&dir, &user_id, &homeserver) {
+        return Err(format!(
+            "store directory {} exists but does not hold a session of {user_id} on {homeserver}; \
+             refusing to touch it",
+            dir.display()
+        ));
+    }
+
     // 3. The server answered: the old session can go, its sync task is
     //    awaited (the sqlite store is quiescent) and its client is dropped.
     let (_, previous_dir) = stop_running(state).await?;
@@ -2089,6 +2101,27 @@ mod tests {
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.store_dir.as_deref(), Some(alice_dir.as_path()));
         assert!(inner.client.is_some());
+    }
+
+    #[tokio::test]
+    async fn login_refuses_a_store_dir_that_does_not_prove_the_account() {
+        let mock = MockHomeserver::start(vec![login_response("@alice:example.com", "DEV-A1")]);
+        let base = temp_dir("login-foreign-dir");
+        let state = BackendState::default();
+
+        // Something already sits at alice's path, but its session.json is
+        // unreadable: it must survive the login untouched.
+        let alice_dir = store_dir_at(&base, &mock.url, "@alice:example.com").unwrap();
+        std::fs::create_dir_all(&alice_dir).unwrap();
+        std::fs::write(alice_dir.join("session.json"), b"not json").unwrap();
+        std::fs::write(alice_dir.join("marker"), b"keep").unwrap();
+
+        let error = run_login(&state, &base, &mock.url, "@alice:example.com", "pw", "device A")
+            .await
+            .unwrap_err();
+        assert!(error.contains("refusing to touch it"), "unexpected error: {error}");
+        assert!(alice_dir.join("marker").exists(), "the foreign directory was kept");
+        assert!(state.inner.lock().unwrap().client.is_none(), "no session was started");
     }
 
     #[tokio::test]
