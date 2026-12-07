@@ -22,12 +22,12 @@ permissions:
   contents: read
 
 env:
-  # The throwaway Synapse and the persistent store base of the acceptance.
-  ACCEPTANCE_DATA: ${{ runner.temp }}/synapse-acceptance
+  # ACCEPTANCE_DATA (the throwaway Synapse) and DIDDY_ACCEPTANCE_BASE (the
+  # persistent store base) live under $RUNNER_TEMP; the `runner` context is not
+  # available in workflow-level env, so the first step sets them.
   DIDDY_ACCEPTANCE_HS: http://127.0.0.1:8008
   DIDDY_ACCEPTANCE_A_USER: alice
   DIDDY_ACCEPTANCE_B_USER: bob
-  DIDDY_ACCEPTANCE_BASE: ${{ runner.temp }}/diddy-acceptance
   # Exact version verified on PyPI (pip index versions matrix-synapse).
   MATRIX_SYNAPSE_VERSION: "1.166.0"
 
@@ -37,6 +37,11 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
+      - name: Set the acceptance paths
+        run: |
+          echo "ACCEPTANCE_DATA=$RUNNER_TEMP/synapse-acceptance" >> "$GITHUB_ENV"
+          echo "DIDDY_ACCEPTANCE_BASE=$RUNNER_TEMP/diddy-acceptance" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
