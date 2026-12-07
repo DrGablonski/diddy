@@ -1,6 +1,7 @@
 # Rust-Backend (matrix-rust-sdk) — Findings und Stufe-1-Entwurf
 
-**Status: Stufe 1 implementiert, Review-Findings behoben — pausiert.**
+**Status: Stufe 1 implementiert, Review-Findings behoben,
+automatisierte Abnahme auf macOS — Ergebnis siehe CI-Lauf / Mac-Lauf.**
 Dieser Zweig enthält Messungen, das Backend und eine TS-Brücke —
 angebunden ist noch keine UI (das wäre Stufe 2). Fortsetzung später möglich.
 
@@ -286,15 +287,19 @@ und UI-Rendering bleiben unverändert.
   Token und Widget-Brücke funktionieren.
 - Auf Electron ändert sich nichts (matrix-js-sdk bleibt).
 
-### Manuelle Abnahme auf einem Mac — **noch nicht durchgeführt**
+### Abnahme auf einem Mac — automatisiert
 
 Checkliste für einen echten Mac mit Homeserver (Store-Keying und
-Lebenszyklus-Lock sind nur Unit-Tests gegen einen Mini-Homeserver, nicht
+Lebenszyklus-Lock waren nur Unit-Tests gegen einen Mini-Homeserver, nicht
 gegen Synapse und nicht im Keychain gegengeprüft):
 
-1. Mit Konto **A** einloggen (`backend_login`) und in einem
-   End-to-END-verschlüsselten Raum eine verschlüsselte Nachricht lesen
-   (`backend_rooms` + `backend_room_messages` — der Klartext muss da sein).
+1. Mit Konto **A** einloggen (`backend_login`), in einem
+   End-to-END-verschlüsselten Raum eine verschlüsselte Nachricht
+   **senden** und sie wieder lesen (`backend_room_messages` — der
+   Klartext muss da sein). *Die Nachricht muss nach A's Login entstehen:*
+   Ein frisch eingeloggtes Gerät hat keine Schlüssel für Nachrichten, die
+   vor seinem Login verschlüsselt wurden (in Stufe 1 gibt es kein
+   Key-Backup/-Sharing) — sie wären unentschlüsselbar (UTD).
 2. Mit Konto **B** einloggen (Kontowechsel; A's Store-Verzeichnis muss
    bestehen bleiben).
 3. App beenden und neu starten.
@@ -307,10 +312,97 @@ gegen Synapse und nicht im Keychain gegengeprüft):
    Nachricht aus Schritt 5 lesbar) — B's Logout darf A's Store nicht
    angefasst haben.
 
+Diese Checkliste ist die automatisierte Abnahme
+`src-tauri/src/backend_acceptance.rs` (Workflow
+`.github/workflows/backend-acceptance.yml`): Sie läuft auf einem GitHub-
+`macos-latest`-Runner gegen ein echtes, Wegwerf-Synapse und die echte
+macOS-Keychain — und dieselben Schritte lassen sich auf einem
+Entwickler-MacBook 1:1 nachstellen (siehe unten).
+
+**Phasen.** „App neu starten" ist ein echter neuer Prozess: Die Abnahme
+ist in drei Phasen geteilt, jede ein eigener `cargo test`-Aufruf. Geteilt
+werden die persistente Basis (`DIDDY_ACCEPTANCE_BASE`) und eine kleine
+JSON-Datei (`acceptance-state.json` mit Raum-ID, Event-ID,
+Nachrichtentext) darin:
+
+- **Phase 1** — A loggt sich ein (neues Gerät), ein verschlüsselter Raum
+  (`m.room.encryption`, `m.megolm.v1.aes-sha2`) wird über den SDK-Client
+  der laufenden Session erzeugt, die Sync-Schleife wird abgewartet, die
+  Nachricht „Abnahme \<git sha\>" über den Send-Kern geschickt und über
+  den Room-Messages-Kern wieder gelesen (Klartext, `utd: false`). Dann
+  loggt sich B ein (Kontowechsel in derselben Session): A's
+  Store-Verzeichnis und seine Dateien müssen bestehen bleiben; auf macOS
+  müssen die Secrets in der Keychain liegen — keine `secrets.json` im
+  Verzeichnis **und** der Keychain-Eintrag lesbar (so fällt ein stiller
+  Fallback auf die Datei auf), sonst `secrets.json` mit Mode 0600.
+- **Phase 2** (neuer Prozess = Neustart) — A wird über die volle
+  Benutzer-ID wiederhergestellt; die Nachricht aus Phase 1 ist noch
+  lesbar (Klartext, `utd: false` — die E2EE-Schlüssel haben den
+  Neustart überlebt). Dann wird B wiederhergestellt und ausgeloggt: B's
+  Verzeichnis (und auf macOS B's Keychain-Eintrag) ist weg, A's bleibt
+  unangetastet.
+- **Phase 3** (neuer Prozess) — A wird wiederhergestellt, die Nachricht
+  ist erneut lesbar; zum Schluss wird A ausgeloggt: Verzeichnis und
+  Keychain-Eintrag sind weg, ein späteres Restore scheitert sauber.
+
+Jeder Check druckt `ACCEPTANCE STEP <n> <name>: OK` oder
+`... FAILED <detail>` — das CI-Log ist damit die Aufzeichnung der
+Abnahme. Warten sind Polls mit Timeout (≤ 30 s), keine festen Sleeps.
+
+**Was die Abnahme beweist** — Login/-Restore/-Logout und Kontowechsel
+gegen ein echtes Synapse, E2EE-Verschlüsselung und -Entschlüsselung über
+einen echten Neustart hinweg, Store-Keying und Lebenszyklus-Lock gegen
+einen echten Server, und (auf macOS) die echte Keychain statt des
+Datei-Fallbacks. Die Tests treiben dieselben Kerne, die die
+Tauri-Kommandos benutzen (`run_login`, `run_restore`, `run_logout`,
+`room_messages_core`, `send_message_core`).
+
+**Was sie nicht beweist** — es gibt keine GUI-Klicks: Die Kommandos sind
+noch nicht in die UI eingebunden (das wäre Stufe 2), die Abnahme fährt
+die Kommando-Kerne direkt. Auch Medien-Upload/-Download,
+Mitgliederlisten, Pagination über `limit` hinaus und To-Device für Calls
+sind nicht abgedeckt.
+
+**Lokal auf einem Mac nachstellen.** Der Workflow lässt sich Schritt für
+Schritt auf einem echten MacBook ausführen (dasselbe Skript, andere
+Umgebung):
+
+1. Python 3.12 installieren, `pip install matrix-synapse==1.166.0`
+   (am besten in ein venv).
+2. `homeserver.yaml` schreiben: `server_name: "localhost"`, HTTP-Listener
+   auf `127.0.0.1:8008` ohne TLS, `registration_shared_secret`
+   (irgendein Zufallswert), `enable_registration: false`, sehr hohe
+   `rc_login`/`rc_message`/`rc_registration`/`rc_joins`-Limits
+   (`per_second: 1000`, `burst_count: 10000`).
+3. Synapse im Hintergrund starten (Log in eine Datei) und auf
+   `/_matrix/client/versions` warten.
+4. Zwei Konten anlegen: `register_new_matrix_user --config
+   homeserver.yaml --user alice --password <zufällig> --no-admin` (und
+   `bob`).
+5. Placeholder-Web-Build: `mkdir -p cinny/dist && echo '<!doctype html>'
+   > cinny/dist/index.html` (von `tauri::generate_context!` nötig).
+6. Die drei Phasen als getrennte `cargo test`-Aufrufe, mit gemeinsamer
+   Basis:
+
+   ```sh
+   export DIDDY_ACCEPTANCE_HS=http://127.0.0.1:8008
+   export DIDDY_ACCEPTANCE_A_USER=alice DIDDY_ACCEPTANCE_A_PASS=…
+   export DIDDY_ACCEPTANCE_B_USER=bob   DIDDY_ACCEPTANCE_B_PASS=…
+   export DIDDY_ACCEPTANCE_BASE=/tmp/diddy-acceptance   # überlebt alle drei
+   export DIDDY_ACCEPTANCE_PHASE=1
+   cd src-tauri && cargo test --locked --lib backend_acceptance \
+       -- --ignored --nocapture --test-threads=1
+   # dann DIDDY_ACCEPTANCE_PHASE=2 und =3, je ein neuer Aufruf (= Neustart)
+   ```
+
+   Auf macOS prüft Schritt 6 die echte Keychain; auf Linux/Windows
+   greift der `secrets.json`-Fallback (Mode 0600), den die Abnahme
+   entsprechend prüft.
+
 ## Status und Offene Punkte
 
-- `cargo check --lib --tests` und `cargo test --lib backend::` grün (32
-  Unit-Tests: Store-Keying (Normalisierung, kanonische IDs,
+- `cargo check --lib --tests` und `cargo test --lib backend::` grün (33
+  Unit-Tests plus die `#[ignore]`te Abnahme; Store-Keying (Normalisierung, kanonische IDs,
   Kollisions-freiheit), Feed-Queue/Stop/Timeout,
   Zusammenfassungs-Reihenfolge, Auth-Fehlerkennung, Secrets-Datei,
   Join-`via`, Login-Request, Store-Aufräumen, Restore-Verifikation,
@@ -319,13 +411,18 @@ gegen Synapse und nicht im Keychain gegengeprüft):
   der pausierte Logout gegen einen parallelen Login, überlappende
   Login/Restore-Aufrufe und Konto-Isolation, alles gegen den
   `MockHomeserver`); `tsc` und `npm test` grün, `electron` `npm test` grün.
-- **Nicht gegen einen echten Server getestet** (keine Synapse-Instanz in der
-  Build-Umgebung); die Checkliste oben ist deshalb offen. Erster Schritt bei
-  Fortsetzung: die Kommandos gegen einen Homeserver als
-  Integration-Testbett durchspielen.
-- Keychain-Zugriff (macOS) und das Nicht-macOS-Secrets-Fallback-Verhalten
-  sind nur durch Unit-Tests bzw. Code-Pfade abgesichert, nicht auf einem
-  echten Mac/Linux-Desktop gegengeprüft.
+- **Automatisierte Abnahme auf macOS — Ergebnis siehe CI-Lauf / Mac-Lauf**
+  (Workflow `Backend acceptance`, `.github/workflows/backend-acceptance.yml`):
+  die Checkliste oben läuft als `src-tauri/src/backend_acceptance.rs`
+  gegen ein echtes Synapse auf einem `macos-latest`-Runner, drei
+  Phasen = drei Prozesse. Der Nicht-macOS-Zweig (Secrets-Datei mit
+  Mode 0600) ist zusätzlich lokal gegen ein echtes Synapse durchgespielt
+  worden; der Keychain-Zweig wird von der CI auf dem Mac-Runner
+  gegengeprüft — fällt die Keychain still auf die Datei zurück, schlägt
+  Phase 1 fehl, weil dann `secrets.json` neben dem Store liegt.
+- Ein echten Mac-Desktop mit geklickter UI gibt die Abnahme weiterhin
+  nicht: Die Kommandos sind das Integration-Testbett, die UI-Anbindung
+  ist Stufe 2.
 - Alte Store-Verzeichnisse (Schlüsselung `slug(homeserver)__slug(localpart)`)
   werden nicht migriert: der nächste Login erzeugt das Hash-Verzeichnis neu.
   Stufe 1 ohne Nutzerdaten, deshalb bewusst keine Migration.
@@ -340,6 +437,7 @@ gegen Synapse und nicht im Keychain gegengeprüft):
 
 ## Empfehlung
 
-Pausiert auf Wunsch. Falls fortgesetzt: 1) Kommandos gegen echten Homeserver
-testen, 2) Electron-Strategie entscheiden (Sidecar/NAPI vs. JS-Backend
-behalf), 3) dann Stufe-2-Facade inkl. Element-Call-Abhängigkeiten.
+Pausiert auf Wunsch. Die Kommandos laufen gegen einen echten Homeserver
+(automatisierte Abnahme, siehe oben). Falls fortgesetzt: 1)
+Electron-Strategie entscheiden (Sidecar/NAPI vs. JS-Backend behalf),
+2) dann Stufe-2-Facade inkl. Element-Call-Abhängigkeiten.

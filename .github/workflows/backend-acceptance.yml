@@ -1,0 +1,195 @@
+name: Backend acceptance
+# The documented Mac acceptance of the Rust backend (docs/rust-backend.md,
+# "Abnahme auf einem Mac — automatisiert") executed for real: a throwaway
+# Synapse, the real macOS Keychain and three separate `cargo test` processes —
+# one per phase, which is what makes "the app restarts" a real restart. The
+# same steps mirror the workflow on a developer's MacBook (docs/rust-backend.md).
+on:
+  pull_request:
+    paths:
+      - "src-tauri/src/backend*.rs"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - ".github/workflows/backend-acceptance.yml"
+  workflow_dispatch:
+
+# Only a newer run of the same PR/branch supersedes an acceptance run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The throwaway Synapse and the persistent store base of the acceptance.
+  ACCEPTANCE_DATA: ${{ runner.temp }}/synapse-acceptance
+  DIDDY_ACCEPTANCE_HS: http://127.0.0.1:8008
+  DIDDY_ACCEPTANCE_A_USER: alice
+  DIDDY_ACCEPTANCE_B_USER: bob
+  DIDDY_ACCEPTANCE_BASE: ${{ runner.temp }}/diddy-acceptance
+  # Exact version verified on PyPI (pip index versions matrix-synapse).
+  MATRIX_SYNAPSE_VERSION: "1.166.0"
+
+jobs:
+  acceptance:
+    name: Mac acceptance (Synapse + Keychain)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          key: backend-acceptance-${{ runner.arch }}
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Synapse
+        run: python -m pip install "matrix-synapse==${MATRIX_SYNAPSE_VERSION}"
+
+      - name: Generate the Synapse config
+        run: |
+          mkdir -p "$ACCEPTANCE_DATA"
+          SHARED_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$SHARED_SECRET"
+          # server_name localhost, a plain HTTP listener on 127.0.0.1:8008,
+          # registration only through the shared secret, and rate limits high
+          # enough that the acceptance never trips one.
+          cat > "$ACCEPTANCE_DATA/homeserver.yaml" <<EOF
+          server_name: "localhost"
+          pid_file: "$ACCEPTANCE_DATA/homeserver.pid"
+          media_store_path: "$ACCEPTANCE_DATA/media"
+          report_stats: false
+          registration_shared_secret: "$SHARED_SECRET"
+          enable_registration: false
+          database:
+            name: sqlite3
+            args:
+              database: "$ACCEPTANCE_DATA/homeserver.db"
+          listeners:
+            - port: 8008
+              tls: false
+              type: http
+              x_forwarded: false
+              resources:
+                - names:
+                    - client
+                    - federation
+                  compress: false
+          rc_login:
+            address:
+              per_second: 1000
+              burst_count: 10000
+            account:
+              per_second: 1000
+              burst_count: 10000
+          rc_message:
+            per_second: 1000
+            burst_count: 10000
+          rc_registration:
+            per_second: 1000
+            burst_count: 10000
+          rc_joins:
+            local:
+              per_second: 1000
+              burst_count: 10000
+            remote:
+              per_second: 1000
+              burst_count: 10000
+          EOF
+          echo "Synapse config written to $ACCEPTANCE_DATA/homeserver.yaml"
+
+      - name: Start Synapse
+        run: |
+          cd "$ACCEPTANCE_DATA"
+          nohup python -m synapse.app.homeserver \
+            --config-path "$ACCEPTANCE_DATA/homeserver.yaml" \
+            > "$ACCEPTANCE_DATA/synapse.log" 2>&1 &
+          echo $! > "$ACCEPTANCE_DATA/synapse.pid"
+
+      - name: Wait for Synapse
+        run: |
+          for i in $(seq 1 120); do
+            if curl -sf http://127.0.0.1:8008/_matrix/client/versions > /dev/null; then
+              echo "Synapse is up after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Synapse did not come up within 120 s"
+          tail -n 60 "$ACCEPTANCE_DATA/synapse.log"
+          exit 1
+
+      - name: Create the acceptance accounts
+        id: users
+        run: |
+          A_PASS="$(openssl rand -hex 16)"
+          B_PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$A_PASS"
+          echo "::add-mask::$B_PASS"
+          echo "a_pass=$A_PASS" >> "$GITHUB_OUTPUT"
+          echo "b_pass=$B_PASS" >> "$GITHUB_OUTPUT"
+          for USER in alice bob; do
+            if [ "$USER" = "alice" ]; then PASS="$A_PASS"; else PASS="$B_PASS"; fi
+            register_new_matrix_user \
+              --config "$ACCEPTANCE_DATA/homeserver.yaml" \
+              --user "$USER" \
+              --password "$PASS" \
+              --no-admin > /dev/null
+          done
+          # Prove both accounts can log in before the acceptance starts.
+          for USER in alice bob; do
+            if [ "$USER" = "alice" ]; then PASS="$A_PASS"; else PASS="$B_PASS"; fi
+            TOKEN="$(curl -sf http://127.0.0.1:8008/_matrix/client/v3/login \
+              -d "{\"type\": \"m.login.password\", \"identifier\": {\"type\": \"m.id.user\", \"user\": \"$USER\"}, \"password\": \"$PASS\"}" \
+              | python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
+            test -n "$TOKEN"
+            echo "$USER can log in"
+          done
+
+      - name: Placeholder web build
+        # tauri::generate_context! needs frontendDist at compile time; the
+        # acceptance test does not use it (same as the native job in test.yml).
+        run: mkdir -p cinny/dist && echo '<!doctype html>' > cinny/dist/index.html
+
+      - name: Acceptance phase 1 — A logs in, sends and reads an encrypted message, B logs in
+        env:
+          DYLD_LIBRARY_PATH: /usr/lib/swift
+          DIDDY_ACCEPTANCE_A_PASS: ${{ steps.users.outputs.a_pass }}
+          DIDDY_ACCEPTANCE_B_PASS: ${{ steps.users.outputs.b_pass }}
+          DIDDY_ACCEPTANCE_PHASE: "1"
+        run: cd src-tauri && cargo test --locked --lib backend_acceptance -- --ignored --nocapture --test-threads=1
+
+      - name: "Acceptance phase 2 — restart (new process): A restored, message readable, B logged out"
+        env:
+          DYLD_LIBRARY_PATH: /usr/lib/swift
+          DIDDY_ACCEPTANCE_A_PASS: ${{ steps.users.outputs.a_pass }}
+          DIDDY_ACCEPTANCE_B_PASS: ${{ steps.users.outputs.b_pass }}
+          DIDDY_ACCEPTANCE_PHASE: "2"
+        run: cd src-tauri && cargo test --locked --lib backend_acceptance -- --ignored --nocapture --test-threads=1
+
+      - name: "Acceptance phase 3 — restart (new process): A restored again, message readable, A logged out"
+        env:
+          DYLD_LIBRARY_PATH: /usr/lib/swift
+          DIDDY_ACCEPTANCE_A_PASS: ${{ steps.users.outputs.a_pass }}
+          DIDDY_ACCEPTANCE_B_PASS: ${{ steps.users.outputs.b_pass }}
+          DIDDY_ACCEPTANCE_PHASE: "3"
+        run: cd src-tauri && cargo test --locked --lib backend_acceptance -- --ignored --nocapture --test-threads=1
+
+      - name: Upload the Synapse log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synapse-log
+          path: ${{ env.ACCEPTANCE_DATA }}/synapse.log
+          if-no-files-found: warn
