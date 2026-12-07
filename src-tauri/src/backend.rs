@@ -154,7 +154,7 @@ pub struct RoomSummary {
 }
 
 /// One timeline event, reduced to what the UI can display directly.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageSummary {
     event_id: String,
@@ -1219,23 +1219,46 @@ pub async fn backend_rooms(state: State<'_, BackendState>) -> Result<Vec<RoomSum
     Ok(rooms)
 }
 
-/// The latest messages of a room, decrypted by the SDK, in chronological
-/// order (oldest first, newest last). The SDK paginates backward from the end
-/// of the timeline and returns newest first; this reverses that so callers
-/// get timeline order.
-#[tauri::command]
-pub async fn backend_room_messages(
-    state: State<'_, BackendState>,
-    room_id: String,
+/// The body of `backend_room_messages`: the latest messages of a room,
+/// decrypted by the SDK, in chronological order (oldest first, newest last).
+/// The SDK paginates backward from the end of the timeline and returns newest
+/// first; this reverses that so callers get timeline order. Split out from
+/// the command so the acceptance test drives the same code path.
+async fn room_messages_core(
+    state: &BackendState,
+    room_id: &str,
     limit: Option<u32>,
 ) -> Result<Vec<MessageSummary>, String> {
-    let room = room_of(&state, &room_id)?;
+    let room = room_of(state, room_id)?;
     let mut options = MessagesOptions::backward();
     let limit = limit.unwrap_or(30).clamp(1, 100);
     options.limit = matrix_sdk::ruma::UInt::try_from(i64::from(limit))
         .map_err(|e| format!("limit: {e}"))?;
     let messages = room.messages(options).await.map_err(|e| format!("messages: {e}"))?;
     Ok(chronological(messages.chunk.iter().map(summarize_event).collect()))
+}
+
+/// The latest messages of a room, decrypted by the SDK, in chronological
+/// order (oldest first, newest last).
+#[tauri::command]
+pub async fn backend_room_messages(
+    state: State<'_, BackendState>,
+    room_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<MessageSummary>, String> {
+    room_messages_core(&state, &room_id, limit).await
+}
+
+/// The body of `backend_send_message`: sends a plain-text message and returns
+/// the event id. Split out from the command so the acceptance test drives the
+/// same code path.
+async fn send_message_core(state: &BackendState, room_id: &str, body: &str) -> Result<String, String> {
+    let room = room_of(state, room_id)?;
+    let response = room
+        .send(RoomMessageEventContent::text_plain(body))
+        .await
+        .map_err(|e| format!("send: {e}"))?;
+    Ok(response.event_id.to_string())
 }
 
 /// Sends a plain-text message; returns the event id.
@@ -1245,12 +1268,7 @@ pub async fn backend_send_message(
     room_id: String,
     body: String,
 ) -> Result<String, String> {
-    let room = room_of(&state, &room_id)?;
-    let response = room
-        .send(RoomMessageEventContent::text_plain(body))
-        .await
-        .map_err(|e| format!("send: {e}"))?;
-    Ok(response.event_id.to_string())
+    send_message_core(&state, &room_id, &body).await
 }
 
 /// Joins by room id or alias; returns the canonical room id.
@@ -1315,6 +1333,14 @@ async fn run_logout(state: &BackendState, hooks: LifecycleHooks) -> Result<(), S
 pub async fn backend_logout(state: State<'_, BackendState>) -> Result<(), String> {
     run_logout(&state, LifecycleHooks::default()).await
 }
+
+/// The automated acceptance test of the documented Mac acceptance
+/// (docs/rust-backend.md): three phases, each a separate `cargo test` process
+/// (= an app restart), against a real Synapse homeserver and the real macOS
+/// Keychain. See `.github/workflows/backend-acceptance.yml`.
+#[cfg(test)]
+#[path = "backend_acceptance.rs"]
+mod backend_acceptance;
 
 #[cfg(test)]
 mod tests {
